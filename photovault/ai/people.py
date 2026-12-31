@@ -130,7 +130,10 @@ def recluster(conn, min_cluster_size=4):
     if len(ids) < min_cluster_size:
         return 0
     x = x / (np.linalg.norm(x, axis=1, keepdims=True) + 1e-9)
-    labels = HDBSCAN(min_cluster_size=min_cluster_size, min_samples=2, metric="euclidean").fit_predict(x)
+    # Search trees don't help in 512 dimensions: comparing all pairs takes seconds instead of minutes. It needs about
+    # 16 bytes per pair, so very large libraries stay with the tree.
+    labels = HDBSCAN(min_cluster_size=min_cluster_size, min_samples=2, metric="euclidean", copy=True,
+                     algorithm="brute" if len(ids) <= 25_000 else "auto").fit_predict(x)
     base = (conn.execute("SELECT COALESCE(MAX(cluster),0) FROM face").fetchone()[0] or 0) + 1
     conn.executemany("UPDATE face SET cluster=? WHERE id=?",
                      [(int(l) + base if l >= 0 else -1, int(i)) for i, l in zip(ids, labels)])
