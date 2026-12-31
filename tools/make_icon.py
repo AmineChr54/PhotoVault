@@ -1,47 +1,36 @@
-"""Draws the app icon (icon.ico + icon-256.png) - an indigo camera aperture on a near-black rounded tile."""
+"""Draws the app icon (icon.ico + icon-256.png): the shutter from the interface, dark on an olive tile."""
 import math
-import os
+from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-S = 1024  # drawn at 4x and downsampled for smooth edges
-INDIGO = (70, 80, 240)
-INDIGO_LIGHT = (139, 147, 255)
-INDIGO_MID = (110, 120, 250)
-TILE = (10, 10, 14)
-GAP = (10, 10, 16)
+ROOT = Path(__file__).resolve().parent.parent
+TILE, DARK, WARM = "#c3dc6a", "#232c05", "#ef9a6a"  # same as --accent, --on-accent and --second in app.css
+SIZES = [16, 20, 24, 32, 40, 48, 64, 128, 256]
 
 
-def point(r, deg):
-    a = math.radians(deg)
-    return (S / 2 + r * math.cos(a), S / 2 + r * math.sin(a))
+def draw(size: int) -> Image.Image:
+    n = size * 8  # drawn large and reduced, so the edges are smooth
+    k = n / 64
+    img = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([0, 0, n - 1, n - 1], radius=15 * k, fill=TILE)
+    small = size < 32  # tiny icons: a larger shutter with fewer details
+    r = (23 if small else 20) * k
+    c = n / 2
+    d.ellipse([c - r, c - r, c + r, c + r], fill=DARK)
+
+    def turn(x, y, a):
+        s = r / (20 * k)
+        x, y, t = (x - 32) * k * s, (y - 32) * k * s, math.radians(a)
+        return c + x * math.cos(t) - y * math.sin(t), c + x * math.sin(t) + y * math.cos(t)
+    for a in range(0, 360, 60):  # a blade edge runs from a corner of the opening out to the rim
+        d.line([turn(32, 22.5, a), turn(44.24, 15.43, a)], fill=TILE, width=round((3.6 if small else 3) * k))
+    d.polygon([turn(32, 22.5, a) for a in range(0, 360, 60)], fill=WARM)
+    return img.resize((size, size), Image.Resampling.LANCZOS)
 
 
-def draw_icon():
-    img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    tile = Image.new("L", (S, S), 0)
-    ImageDraw.Draw(tile).rounded_rectangle((0, 0, S - 1, S - 1), int(S * 0.22), fill=255)
-    img.paste(Image.new("RGBA", (S, S), TILE + (255,)), (0, 0), tile)
-
-    blades = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    d = ImageDraw.Draw(blades)
-    r_in, r_out, twist, sweep = S * 0.16, S * 0.37, 24, 62
-    colors = [INDIGO_LIGHT, INDIGO, INDIGO_MID]
-    for i in range(6):
-        th = i * 60
-        poly = [point(r_in, th), point(r_out, th + twist), point(r_out, th + twist + sweep), point(r_in, th + 60)]
-        d.polygon(poly, fill=colors[i % 3] + (255,))
-        d.line(poly + [poly[0]], fill=GAP + (255,), width=int(S * 0.012))
-    c = S / 2
-    d.ellipse((c - r_out, c - r_out, c + r_out, c + r_out), outline=INDIGO_LIGHT + (255,), width=int(S * 0.014))
-    img = Image.alpha_composite(img, blades)
-    img.putalpha(tile)
-    return img
-
-
-root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-big = draw_icon().resize((256, 256), Image.LANCZOS)
-big.save(os.path.join(root, "icon-256.png"))
-out = os.path.join(root, "icon.ico")
-big.save(out, sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
-print("icon:", out)
+if __name__ == "__main__":
+    pics = [draw(s) for s in SIZES]
+    pics[-1].save(ROOT / "icon.ico", sizes=[(s, s) for s in SIZES], append_images=pics[:-1])
+    pics[-1].save(ROOT / "icon-256.png")

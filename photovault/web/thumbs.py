@@ -10,24 +10,25 @@ from PIL import Image, ImageOps
 from ..core import config
 
 SIZE = 360
+LARGER = {"m": 800, "l": 2000}  # m: square like the small one; l: the whole picture, for covers across the window
 _slots = threading.Semaphore(max(2, (os.cpu_count() or 4) - 2))  # leave room for the window itself
 _locks = [threading.Lock() for _ in range(64)]                    # two requests never build the same preview
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
-def cache_path(row) -> str:
+def cache_path(row, size="") -> str:
     key = xxhash.xxh3_128_hexdigest(f"{row['name'].lower()}|{row['size']}|{row['mtime']:.0f}")
-    return os.path.join(config.APP_DIR, "previews", key[:2], key + ".webp")
+    return os.path.join(config.APP_DIR, "previews", key[:2], key + (f"-{size}" if size else "") + ".webp")
 
 
-def _video_frame(path):
+def _video_frame(path, width=SIZE * 2):
     exe = shutil.which("ffmpeg")
     if not exe:
         return None
     for start in ("1", "0"):  # very short clips have no frame at one second
         try:
             r = subprocess.run([exe, "-v", "error", "-ss", start, "-i", path, "-frames:v", "1", "-vf",
-                                f"scale={SIZE * 2}:-2", "-f", "image2pipe", "-c:v", "bmp", "-"],
+                                f"scale={width}:-2", "-f", "image2pipe", "-c:v", "bmp", "-"],
                                capture_output=True, timeout=20, creationflags=_NO_WINDOW)
         except (OSError, subprocess.TimeoutExpired):
             return None
@@ -37,9 +38,11 @@ def _video_frame(path):
     return None
 
 
-def get(row) -> str | None:
+def get(row, size="") -> str | None:
     """Path of the preview, built on first use. None if the file can't be shown."""
-    out = cache_path(row)
+    size = size if size in LARGER else ""
+    side = LARGER.get(size, SIZE)
+    out = cache_path(row, size)
     if os.path.exists(out):
         return out
     with _locks[int(os.path.basename(out)[:2], 16) % len(_locks)], _slots:
@@ -48,14 +51,17 @@ def get(row) -> str | None:
         tmp = f"{out}.{threading.get_ident()}.tmp"
         try:
             os.makedirs(os.path.dirname(out), exist_ok=True)
-            img = _video_frame(row["path"]) if row["kind"] == "video" else Image.open(row["path"])
+            img = _video_frame(row["path"], min(side * 2, 2000)) if row["kind"] == "video" else Image.open(row["path"])
             if img is None:
                 return None
             with img:
-                img.draft("RGB", (SIZE * 2, SIZE * 2))
+                img.draft("RGB", (side * 2, side * 2) if size != "l" else (side, side))
                 img = ImageOps.exif_transpose(img).convert("RGB")
-                ImageOps.fit(img, (SIZE, SIZE), Image.Resampling.BILINEAR, centering=(0.5, 0.4)).save(
-                    tmp, "WEBP", quality=78, method=2)
+                if size == "l":
+                    img.thumbnail((side, side), Image.Resampling.BILINEAR, reducing_gap=2)
+                else:
+                    img = ImageOps.fit(img, (side, side), Image.Resampling.BILINEAR, centering=(0.5, 0.4))
+                img.save(tmp, "WEBP", quality=78, method=2)
             os.replace(tmp, out)
             return out
         except Exception:  # damaged file: the page shows an empty tile

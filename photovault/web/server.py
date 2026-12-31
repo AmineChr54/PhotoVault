@@ -415,7 +415,7 @@ class Handler(BaseHTTPRequestHandler):
             if parts[0] in ("thumb", "file") and len(parts) == 2:
                 row = self.app.file_row(parts[1])
                 if row and parts[0] == "thumb":
-                    p = thumbs.get(row)
+                    p = thumbs.get(row, q.get("s", ""))
                     if p:
                         with open(p, "rb") as f:
                             keep = q.get("v") == str(file_version(row))

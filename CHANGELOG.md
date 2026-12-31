@@ -4,6 +4,9 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 
 ## Unreleased
 ### Added
+- New look (#45): dark olive, pictures from edge to edge, controls that float above them and a new shutter icon. A photo grows out of its place and shrinks back, zooming moves every photo to its new spot, photos lean towards the pointer and glow in their own colour. Windows' setting for less motion is respected.
+- On this day (#45): the start page opens with photos from this day in earlier years. Hidden photos and photos of hidden people are left out.
+- Every photo has a details panel (#45) with date and where it comes from, camera, size, folder and people, a caption, and feedback about exactly this photo.
 - Timeline tools (#42): zoom with Ctrl and the mouse wheel, the slider or + and -; select with ticks, Shift, dragging, whole months or Ctrl+A; then favourite, hide, change the date (also moving a whole series from a camera with a wrong clock), copy to a folder or set aside. Photos zoom with the wheel or a double click. None of this edits a photo file.
 - Feedback button on every page (#36): write, paste screenshots or record a voice message. Notes stay on this PC until they are done.
 - People page in the new interface (#34): the largest unnamed face groups on one page, to name or hide. Hiding removes the name and the face group, never the photos.
