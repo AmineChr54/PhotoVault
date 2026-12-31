@@ -132,6 +132,37 @@ CREATE INDEX IF NOT EXISTS ix_lightened_stage ON lightened(stage);
 CREATE INDEX IF NOT EXISTS ix_lightened_qpath ON lightened(qpath);
 CREATE TABLE IF NOT EXISTS lighten_kept (hash TEXT PRIMARY KEY, why TEXT NOT NULL);
 
+-- Files seen on a phone (core/phone.py). A changed file is a new row. `phone` is a short hash, `path` is below the phone's
+-- storage, `hash` is the one used everywhere else here. Where the originals are is in `originals`, under size and hash.
+-- state: new, copying (cut off, goes on next time), done, known (was here already), left (the user does not want it).
+-- offered: on the last list of what may be cleared. cleared: when it was removed from the phone.
+CREATE TABLE IF NOT EXISTS phone_files (
+    id INTEGER PRIMARY KEY,
+    phone TEXT NOT NULL,
+    model TEXT NOT NULL,
+    path TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime INTEGER NOT NULL,
+    sha256 TEXT,
+    hash TEXT,
+    library TEXT,
+    state TEXT NOT NULL DEFAULT 'new',
+    first_seen REAL NOT NULL,
+    last_seen REAL NOT NULL,
+    offered REAL,
+    cleared REAL,
+    UNIQUE (phone, path, size, mtime)
+);
+CREATE INDEX IF NOT EXISTS ix_phone_files_hash ON phone_files(size, hash);
+-- The same content under both kinds of hash: a phone can only calculate SHA-256.
+CREATE TABLE IF NOT EXISTS checksums (
+    hash TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    PRIMARY KEY (hash, size)
+);
+CREATE INDEX IF NOT EXISTS ix_checksums_sha256 ON checksums(sha256);
+
 CREATE TABLE IF NOT EXISTS ignored_groups (key TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 """
