@@ -353,7 +353,7 @@ class BackupPage(Page):
                           f"{len(s['removed']):,} to archive" for s in p["sources"])
             big_result(self.result, f"Next backup: {p['new']:,} new files, {p['changed']:,} changed, {p['removed']:,} "
                                     f"moved to the archive · {human(p['bytes'])} to copy.{per}",
-                       WARN if p["new"] + p["changed"] + p["removed"] or p["missing_sources"] else GOOD)
+                       WARN if p["new"] + p["changed"] + p["removed"] or p["problems"] else GOOD)
             self.result.setTextFormat(Qt.RichText)
 
         ok, msg = backup.target_ready(self.ctx.settings)
@@ -389,10 +389,12 @@ class BackupPage(Page):
 
         def done(v):
             bad = len(v["missing"]) + len(v["different"])
-            if v["missing_sources"] or not v["checked"] and not bad:
-                big_result(self.result, "✖ Not verified: " + (f"folder not found: {', '.join(v['missing_sources'])}"
-                                                              if v["missing_sources"] else "there were no files to check"), BAD)
-                self.details.hide()
+            if v["problems"]:
+                big_result(self.result, f"✖ Not fully verified: {len(v['problems']):,} problems, {len(v['missing']):,} files "
+                                        f"missing, {len(v['different']):,} different.", BAD)
+                self.details.setPlainText("\n".join(v["problems"] + ["MISSING: " + x for x in v["missing"][:300]] +
+                                                    ["DIFFERENT: " + x for x in v["different"][:300]]))
+                self.details.show()
             elif bad == 0:
                 big_result(self.result, f"✔ Backup verified ({'contents' if full else 'names and sizes'}): "
                                         f"all {v['checked']:,} files are on the backup and match.", GOOD)

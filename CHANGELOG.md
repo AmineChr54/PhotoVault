@@ -16,7 +16,8 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 - Added docs/USER_GUIDE.md (linked from the README).
 
 ### Fixed
-- Backup no longer reports "ok" when a source folder is missing (#30): the run is marked "incomplete", names the folder and does not count as the last backup; with no usable source it refuses to run. The Backup page and verify also name missing folders and library folders the backup does not cover.
+- Backup no longer reports "ok" when a source folder is missing (#30): the run is marked "incomplete", names the folder and does not count as the last backup; with no usable source it refuses to run. The Backup page and verify also name missing folders and library folders the backup does not cover. The same holds for a folder that drops out during the run, is suddenly empty or can't be read: its existing backup is left alone.
+- Backup refuses two source folders with the same name (they shared one mirror) and a target inside a source, gives a whole drive its own folder, and always archives a target file before replacing it.
 - "Enable AI features" did nothing when clicked (#1); it now starts the AI setup, and a start failure is shown instead of leaving the button stuck.
 - AI Index page crashed on open when the AI environment was already set up (#35).
 - CI: UI smoke no longer hangs headless (Search page shows an inline "AI not set up" message instead of a modal dialog).

@@ -4,6 +4,7 @@ The backup folder ends up identical to the library, but nothing on the backup di
 files that were removed or changed on the laptop are moved into _Deleted_Archive\\<date> first.
 """
 import os
+import re
 import shutil
 import sqlite3
 import time
@@ -20,11 +21,14 @@ def _noop(*a):
     pass
 
 
-def _listing(root, cancel=None):
+def _listing(root, cancel=None, errors=None):
+    """{relative path: (size, mtime)}. Whatever could not be read is added to `errors`: a file that is
+    merely unreadable must never be mistaken for a deleted one."""
     out = {}
+    errors = [] if errors is None else errors
     if not os.path.isdir(root):
         return out
-    for dp, dns, fns in os.walk(root):
+    for dp, dns, fns in os.walk(root, onerror=lambda e: errors.append(str(e))):
         if cancel is not None and cancel.is_set():
             raise InterruptedError
         for n in fns:
@@ -33,7 +37,8 @@ def _listing(root, cancel=None):
             p = os.path.join(dp, n)
             try:
                 st = os.stat(p)
-            except OSError:
+            except OSError as e:
+                errors.append(str(e))
                 continue
             out[os.path.relpath(p, root)] = (st.st_size, st.st_mtime)
     return out
@@ -50,7 +55,32 @@ def target_ready(settings):
 
 
 def dest_for(settings, source):
-    return os.path.join(settings.backup_target, os.path.basename(source.rstrip("\\/")))
+    """Mirror folder of a source. A whole drive gets its own folder too, never the target folder itself."""
+    path = os.path.abspath(source)
+    name = os.path.basename(path.rstrip("\\/")) or "Drive_" + re.sub(r"\W", "", os.path.splitdrive(path)[0])
+    return os.path.join(settings.backup_target, name)
+
+
+def _norm(p):
+    return os.path.normcase(os.path.abspath(p)).rstrip("\\/") + os.sep
+
+
+def layout_problem(settings) -> str:
+    """Why these folders can't be backed up together safely, or an empty string."""
+    seen = {}
+    target = _norm(settings.backup_target)
+    for src in settings.backup_sources:
+        dst = _norm(dest_for(settings, src))
+        if dst in (_norm(os.path.join(settings.backup_target, d)) for d in (ARCHIVE, DB_DIR)):
+            return f"{src} has a name the backup uses itself. Rename that folder first"
+        if target.startswith(_norm(src)):
+            return f"The backup folder is inside {src}, so it would back up itself"
+        if _norm(src).startswith(dst) or dst.startswith(_norm(src)):
+            return f"{src} is part of the backup itself"
+        if dst in seen and seen[dst] != _norm(src):
+            return f"Two backup folders are both called {os.path.basename(dst.rstrip(os.sep))}. Rename one of them first"
+        seen[dst] = _norm(src)
+    return ""
 
 
 def missing_sources(settings) -> list:
@@ -60,30 +90,45 @@ def missing_sources(settings) -> list:
 
 def uncovered_roots(settings) -> list:
     """Library folders (and the organized folder) that no backup source includes."""
-    def norm(p):
-        return os.path.normcase(os.path.abspath(p)).rstrip("\\/") + os.sep
-    sources = [norm(s) for s in settings.backup_sources]
+    sources = [_norm(s) for s in settings.backup_sources]
     out = []
     for root in [*settings.library_roots, settings.organized_root]:
-        if root and os.path.isdir(root) and not any(norm(root).startswith(s) for s in sources) \
-                and norm(root) not in [norm(o) for o in out]:
+        if root and os.path.isdir(root) and not any(_norm(root).startswith(s) for s in sources) \
+                and _norm(root) not in [_norm(o) for o in out]:
             out.append(root)
     return out
 
 
 def plan(settings, progress=_noop, cancel=None) -> dict:
     result = {"sources": [], "new": 0, "changed": 0, "removed": 0, "bytes": 0,
-              "missing_sources": missing_sources(settings), "uncovered": uncovered_roots(settings)}
+              "missing_sources": [], "problems": [], "uncovered": uncovered_roots(settings)}
+    problem = layout_problem(settings)
+    if problem:
+        raise RuntimeError(problem)
     for src in settings.backup_sources:
         if not os.path.isdir(src):
+            result["missing_sources"].append(src)
+            result["problems"].append(f"Folder not found, not backed up: {src}")
             continue
         progress(0, 0, f"Comparing {src} with backup...")
         dst = dest_for(settings, src)
-        s = _listing(src, cancel)
+        unreadable = []
+        s = _listing(src, cancel, unreadable)
         t = _listing(dst, cancel)
+        if not os.path.isdir(src):  # the drive dropped out while it was being listed
+            result["missing_sources"].append(src)
+            result["problems"].append(f"Folder disappeared, not backed up: {src}")
+            continue
+        if not s and t:
+            result["problems"].append(f"{src} is empty but its backup is not, so the backup was left as it is. "
+                                      "If you emptied it on purpose, take it off the backup list")
+            continue
         new = [r for r in s if r not in t]
         changed = [r for r in s if r in t and (s[r][0] != t[r][0] or abs(s[r][1] - t[r][1]) > MTIME_SLACK)]
         removed = [r for r in t if r not in s]
+        if unreadable:  # can't tell deleted from unreadable: archive nothing this time
+            removed = []
+            result["problems"] += [f"Could not read: {u}" for u in unreadable[:50]]
         nbytes = sum(s[r][0] for r in new + changed)
         result["sources"].append({"src": src, "dst": dst, "new": new, "changed": changed,
                                   "removed": removed, "bytes": nbytes, "files": len(s)})
@@ -102,7 +147,7 @@ def run(conn, settings, progress=_noop, cancel=None) -> dict:
         raise RuntimeError("No folders to back up - add one under Backup")
     p = plan(settings, progress, cancel)
     if not p["sources"]:
-        raise RuntimeError("Nothing was backed up - folder not found: " + ", ".join(p["missing_sources"]))
+        raise RuntimeError("Nothing was backed up. " + ". ".join(p["problems"]))
     os.makedirs(settings.backup_target, exist_ok=True)
     free = shutil.disk_usage(settings.backup_target).free
     if p["bytes"] > free - 512 * 1024**2:
@@ -153,8 +198,9 @@ def run(conn, settings, progress=_noop, cancel=None) -> dict:
                     if hashing.full_hash(tmp, cancel) != h:
                         raise OSError("verification failed (copy differs from original)")
                     os.utime(tmp, (st.st_atime, st.st_mtime))
-                    if rel in changed and os.path.exists(dst):
+                    if os.path.exists(dst):  # also when it was not listed: never replace without archiving
                         archive(dst_root, src_name, rel)
+                    if rel in changed:
                         updated += 1
                     else:
                         copied += 1
@@ -172,6 +218,12 @@ def run(conn, settings, progress=_noop, cancel=None) -> dict:
                             os.remove(tmp)
                         except OSError:
                             pass
+                    if not os.path.isdir(settings.backup_target):
+                        raise RuntimeError("The backup disk was disconnected") from e
+                    if not os.path.isdir(src_root):
+                        p["missing_sources"].append(src_root)
+                        p["problems"].append(f"Folder disappeared during the backup: {src_root}")
+                        break
                 n = copied + updated
                 if n % 20 == 0 or done_bytes == p["bytes"]:
                     el = time.time() - t0
@@ -187,10 +239,10 @@ def run(conn, settings, progress=_noop, cancel=None) -> dict:
         status = f"failed: {e}"
         error_list.append(str(e))
         errors += 1
-    if p["missing_sources"]:
-        errors += len(p["missing_sources"])
-        error_list[:0] = [f"Folder not found, not backed up: {m}" for m in p["missing_sources"]]
-    if status == "ok" and p["missing_sources"]:
+    if p["problems"]:
+        errors += len(p["problems"])
+        error_list[:0] = p["problems"]
+    if status == "ok" and p["problems"]:
         status = "incomplete"  # never "ok", and last_backup stays as it was
     elif status == "ok" and errors:
         status = "done with errors"
@@ -233,15 +285,20 @@ def verify(settings, full=False, progress=_noop, cancel=None) -> dict:
     ok, msg = target_ready(settings)
     if not ok:
         raise RuntimeError(msg)
-    missing, different, extra = [], [], []
+    missing, different, extra, problems = [], [], [], []
     checked = 0
     for src in settings.backup_sources:
         if not os.path.isdir(src):
+            problems.append(f"Folder not found: {src}")
             continue
         dst = dest_for(settings, src)
         progress(0, 0, f"Listing {src}...")
-        s = _listing(src, cancel)
-        t = _listing(dst, cancel)
+        unreadable = []
+        s = _listing(src, cancel, unreadable)
+        t = _listing(dst, cancel, unreadable)
+        problems += [f"Could not read: {u}" for u in unreadable[:50]]
+        if not s:
+            problems.append(f"{src} is empty, so there was nothing to check")
         extra += [os.path.join(dst, r) for r in t if r not in s]
         items = list(s.items())
         for i, (rel, (size, mtime)) in enumerate(items, 1):
@@ -262,7 +319,7 @@ def verify(settings, full=False, progress=_noop, cancel=None) -> dict:
             if full and i % 50 == 0:
                 progress(i, len(items), f"Checking file contents {i:,}/{len(items):,}")
     return {"checked": checked, "missing": missing, "different": different, "extra": extra, "full": full,
-            "missing_sources": missing_sources(settings), "uncovered": uncovered_roots(settings)}
+            "missing_sources": missing_sources(settings), "problems": problems, "uncovered": uncovered_roots(settings)}
 
 
 def restore(settings, backup_path: str) -> str:
