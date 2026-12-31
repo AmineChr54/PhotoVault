@@ -1,0 +1,190 @@
+"use strict";
+/* Search, map, tidying up and editing. Loaded after app.js. */
+const positions = () => new Map(lib.id.map((id, i) => [id, i]));
+
+/* ---------- search ---------- */
+let turn = 0;
+draw.search = async start => {
+  const here = view; await load(); if (view !== here) return;
+  const input = h("input", { type: "search", id: "q", placeholder: "Beach with Sam, summer 2023", "aria-label": "Search your photos", autocomplete: "off", spellcheck: "false" });
+  const chips = h("div", { class: "found" }), box = h("form", { id: "find", role: "search" }, icon("search"), input, chips);
+  input.value = decodeURIComponent(start || ""); tools.replaceChildren(box);
+  const empty = async () => {
+    const d = await api("hints"); if (input.value.trim() || view !== here) return;
+    const group = (title, list) => list.length ? [h("h2", {}, title), h("div", { class: "chips" }, ...list.map(t => h("button", { onclick: () => { input.value = t + " "; input.focus(); run(); } }, t)))] : [];
+    view.tl?.destroy(); view.tl = null; drawZoom(); where("Photo Vault");
+    main.replaceChildren(h("div", { class: "page hints" }, h("h1", {}, "What are you looking for?"), ...group("People", d.people), ...group("Places", d.places), ...group("Periods", d.periods),
+      ...group("Try", ["sunset", "food", "last summer", "videos from this year", "screenshots", "favourites"])));
+  };
+  const run = async () => {
+    const text = input.value.trim(), my = ++turn, home = view;
+    history.replaceState(null, "", "#search" + (text ? "/" + encodeURIComponent(text) : ""));
+    if (!text) { chips.replaceChildren(); return empty(); }
+    const r = await api("search?q=" + encodeURIComponent(text)); if (my !== turn || view !== home) return;
+    const at = positions(), items = r.ids.map(i => at.get(i)).filter(i => i !== undefined);
+    const drop = c => h("button", { type: "button", title: "Remove", onclick: () => { input.value = input.value.replace(c.text, " ").replace(/\s+/g, " ").trim(); run(); input.focus(); } }, c.text, icon("close"));
+    chips.replaceChildren(...r.understood.map(drop), h("span", {}, count(items.length, "result", "results") + (r.pending ? ", still comparing the pictures" : r.rest && !r.semantic ? ", by words only" : "")));
+    if (viewer.hidden && !picked.size) {
+      const y = main.scrollTop, same = view.asked === text; view.asked = text;
+      showTimeline(items, null, null, null, { plain: true, flat: !!r.rest, top: 150 }); if (same) main.scrollTop = y;
+      if (!items.length) main.replaceChildren(h("div", { class: "page hints" }, h("p", { class: "dim" }, r.pending ? "Comparing the pictures. The first search takes a moment." : "Nothing found. Try fewer or other words.")));
+    }
+    if (r.pending) setTimeout(() => { if (my === turn && view === home) run().catch(() => {}); }, 1000);
+  };
+  let wait = 0; input.oninput = () => { clearTimeout(wait); wait = setTimeout(act(run), 260); };
+  box.onsubmit = e => { e.preventDefault(); clearTimeout(wait); act(run)(); };
+  input.onkeydown = e => { if (e.key === "Escape") { if (input.value) { input.value = ""; act(run)(); } else input.blur(); } };
+  view.redraw = () => run(); await run(); input.focus();
+};
+
+/* ---------- map ---------- */
+let there = null;
+draw.map = async () => {
+  const here = view; await load(); const [{ points }, outline] = await Promise.all([api("map"), fetch("/outline").then(r => r.json())]); if (view !== here) return;
+  if (!points.length) return main.replaceChildren(h("div", { class: "page" }, h("h1", {}, "No places yet"), h("p", { class: "dim" }, "Photo Vault reads where a photo was taken from the photo itself. This happens when it looks for new photos."),
+    h("button", { class: "main-btn", onclick: act(async () => { await api("scan", {}); poll(); }) }, "Look for places")));
+  const at = positions(), box = h("div", { id: "map" }); main.replaceChildren(box); where("Photo Vault");
+  const names = new Map(points.map(p => [p[0], p[3]]));
+  view.map = new PhotoMap(box, { points: points.filter(p => at.has(p[0])), outline, thumbUrl: id => thumb(id, lib.v[at.get(id)]), onOpen: ids => {
+    const n = {}; ids.forEach(i => { const p = names.get(i); if (p) n[p] = (n[p] || 0) + 1; }); const top = Object.entries(n).sort((a, b) => b[1] - a[1]);
+    there = { ids, lib: lib.version, name: top.length ? top[0][0] + (top.length > 1 ? ` and ${count(top.length - 1, "place", "places")} nearby` : "") : "This place" }; go("spot");
+  } });
+};
+draw.spot = async () => {
+  const here = view; await load(); if (view !== here) return; if (!there || there.lib !== lib.version) return go("map");
+  const at = positions(), items = there.ids.map(i => at.get(i)).filter(i => i !== undefined), days = items.map(i => lib.day[i]).filter(Boolean).sort();
+  const c = items.find(i => !lib.hidden[i] && !lib.video[i]) ?? items[0];
+  showTimeline(items, there.name, days.length ? `${monthName(days[0])} – ${monthName(days.at(-1))}` : "", c !== undefined && { id: lib.id[c], v: lib.v[c] });
+  tools.prepend(h("button", { class: "btn", onclick: () => history.back() }, "Back to the map"));
+};
+
+/* ---------- tidying up: suggestions, the user decides ---------- */
+let looked = false;  // starts by itself once, not again after Stop
+draw.tidy = async kind => {
+  const here = view; await load(); const d = await api("suggestions"); if (view !== here) return;  // in this order, see server.suggestions
+  const again = () => h("button", { class: "btn", onclick: act(async () => { await api("find_suggestions", {}); poll(); }) }, "Look again");
+  if (!d.ready) {
+    if (looked) return main.replaceChildren(h("div", { class: "page" }, h("h1", {}, "Tidy up"), h("p", { class: "dim" }, "There are no suggestions yet."), again()));
+    looked = true; main.replaceChildren(h("div", { class: "page" }, h("h1", {}, "Tidy up"), h("p", { class: "dim" }, "Looking for near-identical photos, screenshots, blurry pictures and more. The first time takes a few minutes. Nothing is moved.")));
+    try { await api("find_suggestions", {}); poll(); } catch (e) { main.firstChild.append(h("p", {}, e.message), again()); }
+    return;
+  }
+  const at = positions();
+  if (kind === "series") return series(d.series, at);
+  const k = d.kinds.find(k => k.kind === kind);
+  if (k) {
+    view.keep = true; const items = k.ids.map(i => at.get(i)).filter(i => i !== undefined);
+    showTimeline(items, k.title, k.why, null, { plain: true }); tools.replaceChildren(h("button", { class: "btn", onclick: () => go("tidy") }, "All suggestions")); return;
+  }
+  tools.replaceChildren(again());
+  const card = (id, title, sub, to) => { const i = at.get(id); return h("div", { class: "card" }, h("button", { onclick: () => go("tidy", to) }, i !== undefined && h("img", { src: thumb(id, lib.v[i], "m"), alt: "" }), h("div", { class: "over" }, h("b", {}, title), h("span", {}, sub)))); };
+  const extra = d.series.reduce((n, s) => n + s.ids.length - 1, 0);
+  main.replaceChildren(h("div", { class: "tidy" }, h("div", { class: "page" }, h("h1", {}, d.series.length || d.kinds.length ? "Tidy up" : "Nothing to tidy up"), h("p", { class: "dim" }, "These are only suggestions. What you set aside waits in quarantine and can be brought back.")),
+    h("div", { class: "slab" }, d.series.length ? card(d.series[0].best, "Near-identical photos", `${count(d.series.length, "series", "series")}, ${num(extra)} could go`, "series") : "",
+      ...d.kinds.map(k => card(k.ids[0], k.title, count(k.ids.length, "item", "items"), k.kind)))));
+};
+function series(list, at) {
+  const page = 30, going = new Set(), version = lib.version, shots = h("div", { class: "page wide" }), decide = h("div", { id: "decide" }), shows = new Map();
+  const later = () => { decide.replaceChildren(h("button", { class: "main-btn", disabled: !going.size, onclick: () => setAside({ ids: [...going], lib: version }) }, `Set aside ${count(going.size, "photo", "photos")}`)); decide.hidden = !list.length; };
+  const block = s => {
+    const ids = s.ids, sec = h("section", { class: "same" });
+    ids.forEach(i => { if (i !== s.best && !lib.favorite[at.get(i)]) going.add(i); });
+    const tl = { items: ids.map(i => at.get(i)), scrollToItem() {} }, day = lib.day[at.get(ids[0])];
+    sec.append(h("div", { class: "top" }, h("h2", {}, day ? dayName(day) : "No date"), h("button", { class: "btn", onclick: act(async () => { await api("keep", { ids, lib: version, series: true }); ids.forEach(i => going.delete(i)); view.busy = true; sec.remove(); later(); }) }, "Keep all")),
+      h("div", { class: "shots" }, ...ids.map((i, n) => {
+        const img = h("img", { src: thumb(i, lib.v[at.get(i)], "m"), alt: "" }), tag = h("b"), fig = h("figure");
+        const show = () => { const out = going.has(i);  fig.className = out ? "out" : ""; tag.textContent = i === s.best ? "Best" : out ? "Goes" : "Stays"; pick.setAttribute("aria-pressed", out); };
+        const pick = h("button", { "aria-label": `Photo ${n + 1} of ${ids.length}: set aside or keep`, onclick: () => { going.has(i) ? going.delete(i) : going.add(i); view.busy = true; show(); later(); } }, img, tag);
+        shows.set(i, show); fig.append(pick, ico("grow", "See it large", () => openViewer(tl, n, img)), h("figcaption", {}, s.reasons[i] || "")); show(); return fig;
+      })));
+    return sec;
+  };
+  view.redraw = () => { for (const [i, show] of shows) if (lib.favorite[at.get(i)] && going.delete(i)) show(); later(); };  // a favourite stays
+  let shownTo = 0;
+  const more = () => { more.btn?.remove(); shots.append(...list.slice(shownTo, shownTo += page).map(block)); if (shownTo < list.length) shots.append(more.btn = h("button", { class: "btn", onclick: () => { more(); } }, `Show more (${num(list.length - shownTo)} left)`)); later(); };
+  shots.append(h("h1", {}, "Near-identical photos"), h("p", { class: "dim" }, "The suggested best one stays. It is chosen by sharpness, light and size only, so look at the faces yourself. Click a photo to change your mind."));
+  tools.replaceChildren(h("button", { class: "btn", onclick: () => go("tidy") }, "All suggestions")); main.replaceChildren(shots, decide); where("Photo Vault"); more();
+}
+
+/* ---------- a spoken caption, written down on this PC ---------- */
+function speakInto(note) {
+  let rec = null;
+  const b = ico("mic", "Speak the caption", act(async () => {
+    if (rec) return rec.stop();
+    let stream; try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch (e) { throw new Error(e.name === "NotFoundError" ? "No microphone found" : "The microphone is blocked. Allow it in the Windows privacy settings."); }
+    const parts = []; rec = new MediaRecorder(stream, { mimeType: "audio/webm;codecs=opus", audioBitsPerSecond: 48000 });
+    rec.ondataavailable = e => parts.push(e.data);
+    rec.onstop = act(async () => {
+      stream.getTracks().forEach(t => t.stop()); rec = null; b.classList.remove("rec"); if (!note.isConnected) return; const hint = note.placeholder;
+      b.disabled = true; note.placeholder = "Writing it down. This takes a few seconds.";
+      try { const { text } = await api("say", { voice: await asBase64(new Blob(parts, { type: "audio/webm" })) }); if (!text) throw new Error("Nothing was understood"); note.value = `${note.value} ${text}`.trim(); note.dispatchEvent(new Event("change")); }
+      finally { b.disabled = false; note.placeholder = hint; }
+    });
+    rec.start(); b.classList.add("rec"); toast("Listening. Press again when you are done.");
+  }));
+  return b;
+}
+
+/* ---------- editing: a preview here, the full picture is made by core/edits.py with the same formulas ---------- */
+const PLAIN = { rotate: 0, flip: false, straighten: 0, crop: [0, 0, 1, 1], light: 0, contrast: 0, warmth: 0, colour: 0 };
+function innerSize(w, h, degrees) {  // the largest upright rectangle inside the turned picture
+  const a = degrees * Math.PI / 180, s = Math.abs(Math.sin(a)), c = Math.abs(Math.cos(a));
+  if (Math.min(w, h) <= 2 * s * c * Math.max(w, h) || Math.abs(s - c) < 1e-9) { const m = Math.min(w, h) / 2; return w >= h ? [m / s, m / c] : [m / c, m / s]; }
+  const d = c * c - s * s; return [(w * c - h * s) / d, (h * c - w * s) / d];
+}
+function toneTables(e) {
+  const lim = x => Math.min(1, Math.max(0, x)), t = e.warmth / 100, gain = [1 + .2 * t, 1 - .1 * Math.abs(t), 1 - .2 * t], power = 2 ** (-e.light / 100), k = 1 + e.contrast / 200;
+  return gain.map(g => Array.from({ length: 256 }, (_, i) => Math.floor(lim((lim(lim(i / 255 * g) ** power) - .5) * k + .5) * 255 + .5) / 255).join(" "));
+}
+async function editPhoto(ix, sel) {
+  if (!(await api("item?id=" + sel.ids[0])).editable) throw new Error("This kind of picture can't be edited here"); if (!shown) return;
+  const edit = structuredClone(PLAIN), img = h("img", { src: thumb(lib.id[ix], lib.v[ix], "l"), alt: "", draggable: "false" });
+  await img.decode().catch(() => { throw new Error("This photo can't be edited here"); }); if (!shown) return;
+  const W = img.naturalWidth, H = img.naturalHeight, area = h("div", { class: "area" }, ...["nw", "ne", "sw", "se"].map(k => h("i", { "data-k": k }))), box = h("div", { class: "crop" }, img, area), stage = h("div", { class: "stage" }, box), panel = h("aside", { "aria-label": "Edit" });
+  const t = document.createElement("template"); t.innerHTML = '<svg class="off" aria-hidden="true"><filter id="tone" color-interpolation-filters="sRGB" x="0" y="0" width="1" height="1"><feComponentTransfer><feFuncR type="table"/><feFuncG type="table"/><feFuncB type="table"/></feComponentTransfer><feColorMatrix type="saturate"/></filter></svg>';
+  const filter = t.content.firstChild, funcs = filter.querySelectorAll("feFuncR, feFuncG, feFuncB"), colour = filter.querySelector("feColorMatrix");
+  let lock = 0, size = [W, H];
+  const changed = () => JSON.stringify(edit) !== JSON.stringify(PLAIN);
+  const show = () => {
+    const [w, hh] = edit.rotate % 180 ? [H, W] : [W, H]; size = innerSize(w, hh, edit.straighten); if (!edit.straighten) size = [w, hh];
+    const s = Math.min(stage.clientWidth * .9 / size[0], (stage.clientHeight - 150) / size[1]);
+    box.style.width = size[0] * s + "px"; box.style.height = size[1] * s + "px"; img.style.width = W * s + "px"; img.style.height = H * s + "px";
+    img.style.transform = `translate(-50%,-50%) rotate(${edit.straighten}deg) ${edit.flip ? "scaleX(-1)" : ""} rotate(${edit.rotate}deg)`;
+    const [x, y, cw, ch] = edit.crop; Object.assign(area.style, { left: x * 100 + "%", top: y * 100 + "%", width: cw * 100 + "%", height: ch * 100 + "%" });
+    toneTables(edit).forEach((v, i) => funcs[i].setAttribute("tableValues", v)); colour.setAttribute("values", 1 + edit.colour / 100);
+    img.style.filter = edit.light || edit.contrast || edit.warmth || edit.colour ? "url(#tone)" : ""; save.disabled = !changed();
+  };
+  const shape = r => { lock = r; const own = size[0] / size[1], k = r ? r / own : 1; edit.crop = !r ? [0, 0, 1, 1] : k > 1 ? [0, (1 - 1 / k) / 2, 1, 1 / k] : [(1 - k) / 2, 0, k, 1]; show(); };
+  area.onpointerdown = e => {
+    if (e.button) return; e.preventDefault(); area.setPointerCapture(e.pointerId); const k = e.target.dataset.k, b = box.getBoundingClientRect(), [x, y, w, hh] = edit.crop, r = x + w, d = y + hh, MIN = .08, lim = (v, a, z) => Math.max(a, Math.min(z, v));
+    area.onpointermove = m => {
+      const dx = (m.clientX - e.clientX) / b.width, dy = (m.clientY - e.clientY) / b.height;
+      if (!k) edit.crop = [lim(x + dx, 0, 1 - w), lim(y + dy, 0, 1 - hh), w, hh];
+      else {
+        const west = k[1] === "w", north = k[0] === "n"; let nw = lim(west ? w - dx : w + dx, MIN, west ? r : 1 - x), nh = lim(north ? hh - dy : hh + dy, MIN, north ? d : 1 - y);
+        if (lock) { const f = size[0] / size[1] / lock; nh = nw * f; const max = north ? d : 1 - y; if (nh > max) { nh = max; nw = nh / f; } }
+        edit.crop = [west ? r - nw : x, north ? d - nh : y, nw, nh];
+      }
+      show();
+    };
+    area.onpointerup = area.onpointercancel = () => { area.onpointermove = null; };
+  };
+  const slider = (label, key, max, stepBy = 1) => {
+    const out = h("output", {}, "0"), r = h("input", { type: "range", min: -max, max, step: stepBy, value: 0, "aria-label": label });
+    r.oninput = () => { if (Math.abs(+r.value) < max * .03) r.value = 0; edit[key] = +r.value; out.textContent = r.value; show(); }; r.ondblclick = () => { r.value = 0; r.oninput(); };
+    slider.all.push(() => { r.value = edit[key]; out.textContent = Math.round(edit[key] * 10) / 10; }); return h("label", { class: "slide" }, h("span", {}, label), out, r);
+  }; slider.all = [];
+  const sync = () => { slider.all.forEach(f => f()); show(); };
+  const done = () => { viewer.classList.remove("editing"); removeEventListener("resize", show); showItem(); };
+  const save = h("button", { class: "main-btn", onclick: act(async () => { save.disabled = true; try { await api("save_edit", { ...sel, edit }); } catch (e) { save.disabled = false; throw e; } done(); poll(); }) }, "Save as new photo");
+  const btn = (label, fn, name) => h("button", { class: "btn", onclick: act(fn) }, name ? icon(name) : "", label);
+  panel.append(h("h2", {}, "Edit"), h("p", { class: "dim" }, "You get a second photo next to the original. The original stays as it is."),
+    h("div", { class: "chips" }, btn("Auto", async () => { const a = await api("auto_edit", sel); for (const k of ["light", "contrast", "warmth", "colour"]) edit[k] = a[k]; sync(); }), btn("Turn", () => { edit.rotate = (edit.rotate + 270) % 360; edit.crop = [0, 0, 1, 1]; show(); if (lock) shape(lock); }, "turn"), btn("Mirror", () => { edit.flip = !edit.flip; show(); }, "flip")),
+    slider("Light", "light", 100), slider("Contrast", "contrast", 100), slider("Warmth", "warmth", 100), slider("Colour", "colour", 100), slider("Straighten", "straighten", 20, .1),
+    h("h3", {}, "Crop"), h("div", { class: "chips" }, ...[["Free", 0], ["Square", 1], ["4:3", 4 / 3], ["3:4", 3 / 4], ["16:9", 16 / 9]].map(([l, r]) => btn(l, () => shape(r)))),
+    h("div", { class: "end" }, btn("Reset", () => { Object.assign(edit, structuredClone(PLAIN)); lock = 0; sync(); }), btn("Cancel", done), save));
+  shown.cancel = done; viewer.classList.add("editing", "open"); viewer.classList.remove("idle"); viewer.replaceChildren(stage, panel, filter);
+  addEventListener("resize", show); show(); setTimeout(() => panel.isConnected && show(), 480);
+}
+
+route(); poll();

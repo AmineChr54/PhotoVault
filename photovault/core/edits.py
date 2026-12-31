@@ -18,6 +18,7 @@ import math
 import os
 import re
 import threading
+import time
 
 from PIL import Image, ImageCms, ImageOps, UnidentifiedImageError
 
@@ -26,6 +27,7 @@ from . import dates, db, marks, scanner  # dates also lifts Pillow's size limit
 TONES = ("light", "contrast", "warmth", "colour")
 NEUTRAL = {"rotate": 0, "flip": False, "straighten": 0.0, "crop": [0.0, 0.0, 1.0, 1.0], **dict.fromkeys(TONES, 0.0)}
 JPEG_MAX = 65500  # pixels per side
+_saving = threading.Lock()  # one copy at a time gets its key, name and index row
 _T = Image.Transpose
 _TURN = {90: _T.ROTATE_270, 180: _T.ROTATE_180, 270: _T.ROTATE_90}  # Pillow turns the other way round
 
@@ -297,9 +299,26 @@ def _render(path: str, edit: dict) -> tuple:
     return buf.getvalue(), ext, out.size
 
 
-def _own_key(conn, tmp: str, st) -> str:
-    """Give the file the original's time and return its key for marks. If another file already has this key, the time
-    moves by a moment, otherwise a favourite or hidden mark of that file would also count for this one."""
+def editable(path) -> bool:
+    """Can this kind of picture be edited here? Goes by the file type only."""
+    ext = os.path.splitext(path)[1].lower()
+    return ext != ".dng" and ext in Image.registered_extensions()
+
+
+def _patient(fn, *args):
+    """Virus scanners and OneDrive often hold a new file open for a moment."""
+    for wait in (0.05, 0.1, 0.2, 0.4, 0.8, None):
+        try:
+            return fn(*args)
+        except PermissionError as e:
+            if wait is None or getattr(e, "winerror", None) not in (5, 32, 33):
+                raise
+            time.sleep(wait)
+
+
+def _own_key(conn, tmp: str, st, hidden, trusted, date) -> tuple:
+    """Give the file the original's time and store its marks. Returns (key, whether a row was added). If another file
+    already has this key, the time moves by a moment, otherwise the marks of that file would also count for this one."""
     for later in (0, 0.02, 0.04, 0.06, 2, 4, 6):  # some disks only store every second second
         os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns + int(later * 1e9)))
         new = os.stat(tmp)
@@ -307,7 +326,13 @@ def _own_key(conn, tmp: str, st) -> str:
                            (new.st_size, new.st_mtime)).fetchone()[0]
         if not conn.execute(f"""SELECT 1 FROM marks WHERE key=? UNION ALL
                                 SELECT 1 FROM files WHERE size=? AND {marks.KEY}=?""", (key, new.st_size, key)).fetchone():
-            return key
+            if not (hidden or trusted or date):
+                return key, False
+            added = conn.execute("INSERT OR IGNORE INTO marks(key, hidden, trusted, date) VALUES (?,?,?,?)",
+                                 (key, hidden or 0, trusted or 0, date)).rowcount
+            conn.commit()
+            if added:  # otherwise another window took it just now
+                return key, True
     raise ValueError("There are too many copies of this photo with the same edit")
 
 
@@ -318,10 +343,52 @@ def _to_final_name(tmp: str, folder: str, stem: str, ext: str) -> str:
         if os.path.lexists(dst):
             continue
         try:
-            os.rename(tmp, dst)  # on Windows this never replaces a file, also not one that appeared just now
+            _patient(os.rename, tmp, dst)  # on Windows this never replaces a file, also not one that appeared just now
             return dst
         except FileExistsError:
             continue
+
+
+def _write(conn, row, st, data: bytes, size, ext: str) -> str:
+    """Write the new file next to the original, check it and give it its marks and its name. Returns its path."""
+    folder, name = os.path.split(row["path"])
+    tmp = os.path.join(folder, f"{name}.{os.getpid()}.{threading.get_ident()}.pvtmp")
+    key = dst = None
+    added = False
+    try:
+        with open(tmp, "xb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        with open(tmp, "rb") as f:
+            if f.read() != data:
+                raise OSError("the written file differs")
+        with Image.open(tmp) as img:
+            img.load()
+            if img.size != size:
+                raise OSError("the written picture has the wrong size")
+        date = row["date"] or (row["date_taken"] if row["date_src"] == "manual" else None)
+        # the marks come before the file appears, so a hidden photo never shows up
+        key, added = _own_key(conn, tmp, st, row["hidden"], row["trusted"], date)
+        dst = _to_final_name(tmp, folder, os.path.splitext(name)[0], ext)
+        return dst
+    except OSError as e:
+        if e.errno == errno.ENOSPC or getattr(e, "winerror", None) in (39, 112):
+            raise OSError("The disk is full. Nothing was saved.") from e
+        if getattr(e, "winerror", None) in (32, 33):
+            raise OSError("Another program is holding the new file. Nothing was saved. Try again in a moment.") from e
+        if e.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+            raise OSError("This folder can't be written to. Nothing was saved.") from e
+        raise OSError(f"The copy could not be saved: {e.strerror or e}") from e
+    finally:
+        if dst is None:
+            try:
+                _patient(os.remove, tmp)
+            except OSError:
+                pass  # never created, or still in use: the scanner skips .pvtmp files
+            if added:
+                conn.execute("DELETE FROM marks WHERE key=?", (key,))
+                conn.commit()
 
 
 def save_copy(conn, settings, file_id, edit) -> str:
@@ -341,7 +408,6 @@ def save_copy(conn, settings, file_id, edit) -> str:
     src = row["path"]
     if not os.path.isfile(src):
         raise LookupError("The original file is not there any more")
-    folder, name = os.path.split(src)
     try:
         st = os.stat(src)
         data, ext, size = _render(src, edit)
@@ -353,48 +419,13 @@ def save_copy(conn, settings, file_id, edit) -> str:
     if (now.st_size, now.st_mtime_ns) != (st.st_size, st.st_mtime_ns):
         raise ValueError("The original was just changed by another program. Try again.")
 
-    tmp = os.path.join(folder, f"{name}.{os.getpid()}.{threading.get_ident()}.pvtmp")
-    key = dst = None
-    try:
-        with open(tmp, "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        with open(tmp, "rb") as f:
-            if f.read() != data:
-                raise OSError("the written file differs")
-        with Image.open(tmp) as img:
-            img.load()
-            if img.size != size:
-                raise OSError("the written picture has the wrong size")
-        key = _own_key(conn, tmp, st)
-        date = row["date"] or (row["date_taken"] if row["date_src"] == "manual" else None)
-        if row["hidden"] or row["trusted"] or date:  # before the file appears, so a hidden photo never shows up
-            conn.execute("INSERT INTO marks(key, hidden, trusted, date) VALUES (?,?,?,?)",
-                         (key, row["hidden"] or 0, row["trusted"] or 0, date))
-            conn.commit()
-        dst = _to_final_name(tmp, folder, os.path.splitext(name)[0], ext)
-    except OSError as e:
-        if e.errno == errno.ENOSPC or getattr(e, "winerror", None) in (39, 112):
-            raise OSError("The disk is full. Nothing was saved.") from e
-        if e.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
-            raise OSError("This folder can't be written to. Nothing was saved.") from e
-        raise OSError(f"The copy could not be saved: {e.strerror or e}") from e
-    finally:
-        if dst is None:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass  # never created, or in use: the scanner skips .pvtmp files
-            if key:
-                conn.execute("DELETE FROM marks WHERE key=?", (key,))  # was free before, so it is ours
-                conn.commit()
-
-    scanner.index_paths([dst], settings, conn)
-    if row["date_taken"]:  # e.g. the date was in a name that reads differently now
-        conn.execute(f"""INSERT INTO marks(key, date) SELECT {marks.KEY}, ? FROM files WHERE path=? AND date_taken<>?
-                         ON CONFLICT(key) DO UPDATE SET date=excluded.date""", (row["date_taken"], dst, row["date_taken"]))
-        marks.apply_dates(conn)
-    db.new_op(conn, "edit", f"Saved an edited copy: {os.path.basename(dst)}", False)
-    conn.commit()
+    with _saving:
+        dst = _write(conn, row, st, data, size, ext)
+        scanner.index_paths([dst], settings, conn)
+        if row["date_taken"] and row["date_src"] != "mtime":  # e.g. the date was in a name that reads differently now
+            conn.execute(f"""INSERT INTO marks(key, date) SELECT {marks.KEY}, ? FROM files WHERE path=? AND date_taken<>?
+                             ON CONFLICT(key) DO UPDATE SET date=excluded.date""", (row["date_taken"], dst, row["date_taken"]))
+            marks.apply_dates(conn)
+        db.new_op(conn, "edit", f"Saved an edited copy: {os.path.basename(dst)}", False)
+        conn.commit()
     return dst

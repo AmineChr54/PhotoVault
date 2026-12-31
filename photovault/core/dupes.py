@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from . import hashing
 
 COPY_MARK = re.compile(r"(\(\d+\)|copy|kopie|copie|_\d{1,2})$", re.I)
+EDITED = re.compile(r"\(edited(?: \d+)?\)\.\w+$")  # names given by core/edits.py
 MAX_SIMILAR_GROUP = 40
 
 
@@ -176,7 +177,8 @@ def similar_groups(conn, settings, progress=_noop, cancel=None) -> list:
         key = "sim:" + ",".join(sorted(dh[m["id"]] + str(m["size"]) for m in members))
         if key in ignored:
             continue
-        members.sort(key=lambda r: (-(r["width"] or 0) * (r["height"] or 0),
+        members.sort(key=lambda r: (bool(EDITED.search(r["path"])),  # an edited copy never replaces its original
+                                    -(r["width"] or 0) * (r["height"] or 0),
                                     0 if r["date_src"] == "exif" else 1, -r["size"], len(r["path"])))
         groups.append({"key": key, "files": members, "keep": 0,
                        "wasted": sum(m["size"] for m in members[1:])})

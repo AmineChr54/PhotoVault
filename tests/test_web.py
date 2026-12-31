@@ -1,6 +1,9 @@
+import base64
+import gzip
 import http.client
 import json
 import os
+import time
 
 import pytest
 from PIL import Image
@@ -51,6 +54,7 @@ def site(tmp_path, monkeypatch):
         data = r.read()
         c.close()
         return r, json.loads(data) if r.getheader("Content-Type") == "application/json" and data else data
+    ask.port = srv.server_port
     yield ask, app, conn, lib
     srv.shutdown()
     srv.server_close()
@@ -427,3 +431,110 @@ def test_memories_leave_out_hidden_people(site):
     ai.execute("UPDATE person SET hidden=0")
     ai.commit()
     assert [p["name"] for p in ask(f"/api/item?id={pid}")[1]["people"]] == ["Sam"] and len(ask("/api/periods")[1]["today"]) == 1
+
+
+# ---------- search, map, tidying up, edits ----------
+def finish(app):
+    for _ in range(300):
+        if not app.jobs.state["running"]:
+            return app.jobs.state
+        time.sleep(0.05)
+    raise AssertionError("the job did not finish")
+
+
+@pytest.fixture
+def series(site):
+    """Three nearly identical photos, taken two seconds apart."""
+    ask, app, conn, lib = site
+    base = Image.effect_noise((80, 60), 90).resize((960, 720)).convert("RGB")
+    for n in range(3):
+        ex = Image.Exif()
+        ex.get_ifd(0x8769)[36867] = f"2020:05:05 10:00:0{n * 2}"
+        base.save(lib / f"s{n}.jpg", quality=80 + n, exif=ex)
+        os.utime(lib / f"s{n}.jpg", (1_610_000_000 + n,) * 2)
+    scanner.scan(app.settings, conn=conn)
+    ask("/api/find_suggestions", "POST", {})
+    assert not finish(app).get("error")
+    return ask, app, conn, lib
+
+
+def test_search_and_map(site):
+    ask, app, conn, lib = site
+    t, names = ask("/api/timeline")[1], dict(conn.execute("SELECT name, id FROM files").fetchall())
+    r = ask("/api/search?q=july%202019")[1]
+    assert r["ids"] == [names["a.jpg"]] and r["understood"][0]["kind"] == "date" and len(t["id"]) == 4
+    assert ask("/api/search?q=")[0].status == 200 and "people" in ask("/api/hints")[1]
+    assert ask("/api/map")[1] == {"points": []}
+    c = http.client.HTTPConnection("127.0.0.1", ask.port, timeout=10)
+    c.request("GET", "/outline", headers={"Cookie": f"pv={app.token}"})
+    r = c.getresponse()
+    assert r.getheader("Content-Encoding") == "gzip" and json.loads(gzip.decompress(r.read()))
+    c.close()
+    assert ask("/outline", Cookie="")[0].status == 403
+
+
+def test_series_is_suggested_and_can_be_kept(series):
+    ask, app, conn, lib = series
+    lib_now, s = ask("/api/timeline")[1]["version"], ask("/api/suggestions")[1]
+    assert s["ready"] and len(s["series"]) == 1 and len(s["series"][0]["ids"]) == 3 and len(os.listdir(lib)) == 7
+    assert ask("/api/keep", "POST", {"ids": s["series"][0]["ids"], "lib": lib_now, "series": True})[0].status == 200
+    assert ask("/api/suggestions")[1]["series"] == []
+    ask("/api/find_suggestions", "POST", {})
+    finish(app)
+    assert ask("/api/suggestions")[1]["series"] == []
+
+
+def test_old_suggestions_never_reach_another_photo(series):
+    ask, app, conn, lib = series
+    old = ask("/api/suggestions")[1]["series"][0]["ids"][0]
+    name = conn.execute("SELECT name FROM files WHERE id=?", (old,)).fetchone()[0]
+    os.remove(lib / name)
+    photo(str(lib / "wedding.jpg"), "2021:01:01 12:00:00", (9, 9, 9))
+    conn.execute("DELETE FROM files WHERE id=?", (old,))
+    conn.commit()
+    scanner.scan(app.settings, conn=conn)
+    conn.execute("UPDATE files SET id=? WHERE name='wedding.jpg'", (old,))  # ids are given out again
+    conn.commit()
+    now = ask("/api/timeline")[1]["version"]
+    assert ask("/api/suggestions")[1]["series"] == []
+    r, d = ask("/api/set_aside", "POST", {"ids": [old], "lib": now, "suggested": True})
+    assert r.status == 400 and "Look again" in d["error"] and (lib / "wedding.jpg").exists()
+
+
+def test_favourite_leaves_the_suggestions(site):
+    ask, app, conn, lib = site
+    Image.new("RGB", (640, 480), (5, 5, 5)).save(lib / "Screenshot_20230508-101010.jpg")
+    os.utime(lib / "Screenshot_20230508-101010.jpg", (1_620_000_000,) * 2)
+    scanner.scan(app.settings, conn=conn)
+    ask("/api/find_suggestions", "POST", {})
+    finish(app)
+    now, k = ask("/api/timeline")[1]["version"], ask("/api/suggestions")[1]["kinds"]
+    shot = next(x for x in k if x["kind"] == "screenshots")["ids"]
+    ask("/api/mark", "POST", {"ids": shot, "lib": now, "favorite": True})
+    assert not [x for x in ask("/api/suggestions")[1]["kinds"] if set(shot) & set(x["ids"])]
+
+
+def test_edit_makes_a_second_photo(site):
+    ask, app, conn, lib = site
+    t, before = ask("/api/timeline")[1], {f: (lib / f).read_bytes() for f in os.listdir(lib)}
+    sel = {"ids": [t["id"][2]], "lib": t["version"]}
+    assert ask(f"/api/item?id={sel['ids'][0]}")[1]["editable"]
+    assert set(ask("/api/auto_edit", "POST", sel)[1]) >= {"light", "contrast", "warmth", "colour"}
+    assert ask("/api/save_edit", "POST", {**sel, "edit": {"rotate": 45}})[0].status == 400
+    assert ask("/api/save_edit", "POST", {**sel, "edit": {"rotate": 90}})[0].status == 200
+    assert finish(app)["result"]["edited"] == "a (edited).jpg"
+    with Image.open(lib / "a (edited).jpg") as img:
+        assert img.size == (480, 640)
+    assert {f: (lib / f).read_bytes() for f in before} == before and len(ask("/api/timeline")[1]["id"]) == 5
+
+
+def test_spoken_caption(site, monkeypatch):
+    from photovault.web import speech
+    ask = site[0]
+    sound = {"voice": base64.b64encode(b"sound").decode()}
+    monkeypatch.setattr(speech, "available", lambda: False)
+    assert ask("/api/say", "POST", sound)[0].status == 400
+    used = []
+    monkeypatch.setattr(speech, "available", lambda: True)
+    monkeypatch.setattr(speech, "transcribe", lambda paths: used.extend(paths) or ["[en] Our first snow"])
+    assert ask("/api/say", "POST", sound)[1] == {"text": "Our first snow"} and not os.path.exists(used[0])

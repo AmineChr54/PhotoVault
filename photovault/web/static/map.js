@@ -26,6 +26,7 @@ const PhotoMap = (() => {
 .pmap canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
 .pmap .pin { position: absolute; left: 0; top: 0; padding: 0; border: 0; width: var(--s); height: var(--s); margin: calc(-7px - var(--s)) 0 0 calc(var(--s) / -2);
   background: var(--bg); border-radius: 10px; cursor: pointer; outline: 1px solid var(--line); will-change: transform; }
+.pmap .pin, .pmap .pin:active { scale: none; transition: none; } .pmap .pin span { transition: scale .3s; } .pmap .pin:active span { scale: .93; }  /* a scaled pin would jump: its place is a transform */
 .pmap .pin::before { content: ""; position: absolute; left: 50%; bottom: -5px; width: 12px; height: 12px; margin-left: -6px; background: var(--bg);
   border: solid var(--line); border-width: 0 1px 1px 0; transform: rotate(45deg); }
 .pmap .pin span { position: absolute; inset: 0; border: 3px solid var(--bg); border-radius: 10px; background: var(--raised); overflow: hidden; }
@@ -34,7 +35,7 @@ const PhotoMap = (() => {
   background: var(--accent); color: var(--bg); font-family: inherit; font-size: 12px; line-height: 20px; font-weight: 600;
   text-align: center; font-variant-numeric: tabular-nums; border: 1px solid var(--bg); }
 .pmap .pin:hover, .pmap .pin:focus-visible { outline: 2px solid var(--accent); outline-offset: 0; }
-.pmap .tools { position: absolute; right: 16px; top: 16px; display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 9px;
+.pmap .tools { position: absolute; right: 22px; top: 84px; display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 9px;
   overflow: hidden; background: var(--bg); z-index: 100000; }
 .pmap .tools button { width: 36px; height: 36px; padding: 0; border: 0; background: none; color: var(--text); cursor: pointer; display: grid; place-items: center; }
 .pmap .tools button + button { border-top: 1px solid var(--line); }
@@ -172,9 +173,9 @@ const PhotoMap = (() => {
       cancelAnimationFrame(this.frame); this.tick(performance.now());  // at once, so nothing flashes while resizing
     }
     around(x0, y0, x1, y1, most) {
-      const side = 70, z = Math.min(Math.log2(Math.max(this.w - 2 * side, 80) / Math.max(x1 - x0, 1e-9) / 256),
-        Math.log2(Math.max(this.h - 2 * side, 80) / Math.max(y1 - y0, 1e-9) / 256), most);
-      return { x: (x0 + x1) / 2, y: (y0 + y1) / 2 - 25 / px(z), z };  // pins stand above their place
+      const side = 70, below = 50, z = Math.min(Math.log2(Math.max(this.w - 2 * side, 80) / Math.max(x1 - x0, 1e-9) / 256),
+        Math.log2(Math.max(this.h - 2 * side - below, 80) / Math.max(y1 - y0, 1e-9) / 256), most);
+      return { x: (x0 + x1) / 2, y: (y0 + y1) / 2 + (below / 2 - 25) / px(z), z };  // pins stand above their place, the menu floats below
     }
     whole() {
       const all = this.levels[0];

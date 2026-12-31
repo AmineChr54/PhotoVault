@@ -1,7 +1,7 @@
 "use strict";
 const $ = (s, el = document) => el.querySelector(s);
 const main = $("#main"), tools = $("#tools"), viewer = $("#viewer"), dialog = $("#dialog");
-const PAGES = { periods: ["Life", "life"], photos: ["Photos", "photos"], people: ["People", "people"], care: ["Care", "care"] };
+const PAGES = { periods: ["Life", "life"], photos: ["Photos", "photos"], search: ["Search", "search"], map: ["Map", "pin"], people: ["People", "people"], care: ["Care", "care"] };
 const TOP = 74;  // the logo and the tools float over this much of the page
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 let lib = null, periodList = [], filter = { kind: "", camera: "" }, view = null;
@@ -30,7 +30,8 @@ const ICONS = {
   care: "M12 3l8 3v6c0 5-3.500 8-8 9.500C7.500 20 4 17 4 12V6zM8.500 12l2.500 2.500 4.500-5", back: "M19 12H5M11 6l-6 6 6 6", next: "M9 5l7 7-7 7", prev: "M15 5l-7 7 7 7", close: "M6 6l12 12M18 6L6 18",
   heart: "M12 20.500S3.500 15.500 3.500 9.300A4.700 4.700 0 0 1 12 6.600a4.700 4.700 0 0 1 8.500 2.700c0 6.200-8.500 11.200-8.500 11.200z", hide: "M3 3l18 18M10 5.300A9 9 0 0 1 21 12a13 13 0 0 1-2.500 3.500M6.500 6.700A13 13 0 0 0 3 12a10 10 0 0 0 13 5.700M9.900 9.900a3 3 0 0 0 4.200 4.200",
   show: "M3 12c2-4.500 5.500-6.500 9-6.500s7 2 9 6.500c-2 4.500-5.500 6.500-9 6.500S5 16.500 3 12zM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z", date: "M5 6h14v14H5zM5 10h14M9 3.500V7M15 3.500V7", info: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v5M12 7.600v.1",
-  aside: "M4 7h16v3H4zM5.500 10v9h13v-9M10 14h4", more: "M5.500 12h.1M12 12h.1M18.500 12h.1", talk: "M4 5h16v11h-9l-5 4v-4H4z", copy: "M4 7h6l2 2h8v10H4zM12 11.500v5M9.500 14h5", edit: "M4 20l1-4L16 5l3 3L8 19zM14 7l3 3", plus: "M12 5v14M5 12h14", minus: "M5 12h14" };
+  aside: "M4 7h16v3H4zM5.500 10v9h13v-9M10 14h4", more: "M5.500 12h.1M12 12h.1M18.500 12h.1", talk: "M4 5h16v11h-9l-5 4v-4H4z", copy: "M4 7h6l2 2h8v10H4zM12 11.500v5M9.500 14h5", edit: "M4 20l1-4L16 5l3 3L8 19zM14 7l3 3", plus: "M12 5v14M5 12h14", search: "M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM16.200 16.200L21 21", pin: "M12 21.500s-7-6.500-7-12a7 7 0 0 1 14 0c0 5.500-7 12-7 12zM12 12a2.600 2.600 0 1 0 0-5.200 2.600 2.600 0 0 0 0 5.200z",
+  mic: "M12 14.500a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v5.500a3 3 0 0 0 3 3zM5.500 11.500a6.500 6.500 0 0 0 13 0M12 18v3", turn: "M4 9h11a5 5 0 0 1 0 10h-4M8 5L4 9l4 4", flip: "M12 3v18M9 7l-6 10h6zM15 7l6 10h-6z", grow: "M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7", minus: "M5 12h14" };
 function icon(name) {
   const t = document.createElement("template");
   t.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${ICONS[name]}"/></svg>`; return t.content.firstChild;
@@ -75,7 +76,8 @@ function span(p) {
 const SIZES = [72, 110, 150, 190, 270, 380];  // photo size per zoom step; the smallest groups by year, the largest two by day
 let zoom = 3;
 class Timeline {
-  constructor(items, title, sub, cover) {
+  constructor(items, title, sub, cover, opts = {}) {
+    this.flat = opts.flat; this.top = opts.top;  // flat: no months, the order means something else (best match first)
     this.items = items;           // indexes into lib
     this.lane = h("div", { id: "lane" });
     this.bubble = h("div", { class: "bubble" }); this.knob = h("div", { class: "knob" }, this.bubble); this.rail = h("div", { id: "rail" });
@@ -119,18 +121,19 @@ class Timeline {
     const cols = Math.max(2, Math.round(width / SIZES[zoom]));
     this.size = (width - gap * (cols - 1)) / cols;
     this.blocks = [];
-    let y = this.title ? 0 : TOP - 20, prev = null, row = null, head = null;
+    let y = this.title ? 0 : this.top ?? TOP - 20, prev = null, row = null, head = null;
     const part = zoom === 0 ? 4 : zoom >= 4 ? 10 : 7, label = zoom === 0 ? d => d : zoom >= 4 ? dayName : monthName;
     if (this.title) { const tall = this.cover ? Math.round(main.clientHeight * .56) : 176; this.blocks.push({ y, h: tall, big: true }); y += tall; }
     const years = [], heads = [];
     this.items.forEach((ix, pos) => {
-      const ym = lib.day[ix].slice(0, part);
+      const ym = this.flat ? "" : lib.day[ix].slice(0, part);
       if (ym !== prev) {
         prev = ym;
         if (row) y += this.size + gap;
+        if (this.flat) { head = {}; row = null; } else {
         head = { y, h: 58, head: ym ? label(ym) : "No date", start: pos }; this.blocks.push(head);
         heads.push(head); if (ym.slice(0, 4) !== years.at(-1)?.year) years.push({ year: ym.slice(0, 4), y });
-        y += 58; row = null;
+        y += 58; row = null; }
       }
       if (!row || row.n === cols) {
         if (row) y += this.size + gap;
@@ -236,7 +239,7 @@ function drawPicks() {
   bar.replaceChildren(h("b", {}, `${num(ids.length)} selected`),
     b("heart", fav ? "Not a favourite" : "Favourite", () => setMark(sel, "favorite", !fav)), b(hid ? "show" : "hide", hid ? "Show again" : "Hide", () => setMark(sel, "hidden", !hid)),
     b("date", "Change date", () => changeDate(sel)), b("copy", "Copy to folder", async () => { const r = await api("copy_to", sel); if (!r.cancelled) { clearPicks(); poll(); } }),
-    b("aside", "Set aside", () => setAside(sel)), b("close", "Cancel", clearPicks));
+    b("aside", "Set aside", () => setAside(sel)), view.keep ? b("heart", "Keep, don't suggest", async () => { await api("keep", sel); await reload(); }) : "", b("close", "Cancel", clearPicks));
 }
 async function setMark(sel, key, on, quiet) {
   const ids = sel.ids; await api("mark", { ...sel, [key]: on });
@@ -265,7 +268,7 @@ function changeDate(sel) {
 function setAside(sel) {
   const ids = sel.ids;
   dialog.replaceChildren(h("h1", {}, `Set aside ${count(ids.length, "item", "items")}?`), h("p", {}, "They leave your library and wait in quarantine. Nothing is deleted, and Undo in Care brings them back."),
-    h("div", { class: "end" }, h("button", { class: "btn", onclick: () => dialog.close() }, "Cancel"), h("button", { class: "main-btn", onclick: act(async () => { dialog.close(); await api("set_aside", sel); closeViewer(); clearPicks(); poll(); }) }, "Set aside")));
+    h("div", { class: "end" }, h("button", { class: "btn", onclick: () => dialog.close() }, "Cancel"), h("button", { class: "main-btn", onclick: act(async () => { dialog.close(); await api("set_aside", { ...sel, suggested: view.page === "tidy" }); view.busy = false; closeViewer(); clearPicks(); poll(); }) }, "Set aside")));
   dialog.showModal();
 }
 function drawZoom() {
@@ -307,17 +310,18 @@ function zoomable(img, stage) {  // wheel or double click zooms to the pointer, 
 }
 const frame = () => viewer.querySelector(".frame");
 function openViewer(tl, pos, img) {
+  if (!lib || (view.tl && tl !== view.tl)) return;  // the list is being loaded again, its positions no longer count
   shown = { tl, pos, from: document.activeElement };
   morph(img, () => { if (!shown) return; viewer.hidden = false; showItem(); }, frame);
 }
-function closeViewer() { if (!shown) return; const s = shown; shown = null; clearTimeout(idle); viewer.hidden = true; viewer.replaceChildren(); if (s.dirty) view.redraw?.(); s.tl.scrollToItem(s.pos); s.from?.focus?.({ preventScroll: true }); }
+function closeViewer() { if (!shown) return; const s = shown; shown = null; clearTimeout(idle); viewer.hidden = true; viewer.className = ""; viewer.replaceChildren(); if (s.dirty && lib) view.redraw?.(); s.tl.scrollToItem(s.pos); s.from?.focus?.({ preventScroll: true }); }
 function leaveViewer() {
   if (!shown || shown.leaving) return; shown.leaving = true; const { tl, pos } = shown, id = lib.id[tl.items[pos]];
   morph(shown.big ? null : frame(), closeViewer, () => view.tl?.lane.querySelector(`[data-id="${id}"] img`));
 }
 function step(d) { if (!shown) return; const p = shown.pos + d; if (p < 0 || p >= shown.tl.items.length) return; shown.pos = p; showItem(); }
 let idle = 0, details = false;
-function wake() { viewer.classList.remove("idle"); clearTimeout(idle); idle = setTimeout(() => { if (!viewer.querySelector(":popover-open") && !dialog.open) viewer.classList.add("idle"); }, 2600); }
+function wake() { viewer.classList.remove("idle"); clearTimeout(idle); idle = setTimeout(() => { if (!viewer.querySelector(":popover-open") && !dialog.open && !viewer.classList.contains("editing")) viewer.classList.add("idle"); }, 2600); }
 viewer.addEventListener("pointermove", wake);
 function fit() {  // the frame is exactly as large as the picture, so it can grow out of its tile
   const f = frame(), s = f?.parentElement; if (!f) return; const w = Math.min(s.clientWidth, s.clientHeight * shown.ratio);
@@ -345,7 +349,7 @@ function showItem() {
     h("div", { class: "stage" }, box,
       shown.pos > 0 && ico("prev", "Previous", () => step(-1), { class: "ico side prev" }), shown.pos < shown.tl.items.length - 1 && ico("next", "Next", () => step(1), { class: "ico side next" })),
     h("div", { class: "bar" }, ico("back", "Back", leaveViewer), title, shown.fav, ico("date", "Change date", () => changeDate(sel)), flag("hidden", "show", "hide", "Show again", "Hide"),
-      ico("aside", "Set aside", () => setAside(sel)), ico("talk", "Feedback about this photo", act(() => writeFeedback(sel))), shown.info, ico("more", "More", null, { popovertarget: "more" }),
+      video ? "" : ico("edit", "Edit", act(() => editPhoto(ix, sel))), ico("aside", "Set aside", () => setAside(sel)), ico("talk", "Feedback about this photo", act(() => writeFeedback(sel))), shown.info, ico("more", "More", null, { popovertarget: "more" }),
       h("div", { id: "more", popover: "auto" }, view?.period && item("Use as cover", async () => { await api("cover", { period: view.period, file: id }); toast("Cover changed"); }),
         item("Open in another app", () => api("reveal", { id, open: true })), item("Show in folder", () => api("reveal", { id })))), panel);
   if (!video) zoomable(box, viewer.querySelector(".stage")); fit(); wake();
@@ -359,9 +363,9 @@ function showItem() {
     note.onchange = save; note.onkeydown = e => { e.stopPropagation(); if (e.key === "Escape" || (e.key === "Enter" && !e.shiftKey)) { e.preventDefault(); note.blur(); } };
     const fact = (a, b) => b && h("div", {}, h("dt", {}, a), h("dd", {}, b)), day = dated && new Date(+r.date_taken.slice(0, 4), +r.date_taken.slice(5, 7) - 1, +r.date_taken.slice(8, 10));
     panel.replaceChildren(h("h2", {}, dated ? dayName(r.date_taken) : "No date"), h("p", { class: "dim" }, dated ? `${day.toLocaleDateString("en", { weekday: "long" })}, ${r.date_taken.slice(11, 16)}, ${SOURCE[r.date_src] || ""}` : "Only the file's own time is known, and that is often wrong."),
-      h("div", { class: "line" }, h("button", { class: "btn", onclick: () => changeDate(sel) }, "Change date"), h("button", { class: "btn", onclick: act(() => writeFeedback(sel)) }, "Something is wrong")), note,
+      h("div", { class: "line" }, h("button", { class: "btn", onclick: () => changeDate(sel) }, "Change date"), h("button", { class: "btn", onclick: act(() => writeFeedback(sel)) }, "Something is wrong")), h("div", { class: "say" }, note, r.speech ? speakInto(note) : ""),
       ...(r.people.length ? [h("div", { class: "chips" }, ...r.people.map(p => h("button", { onclick: () => go("people", p.id) }, p.name)))] : []),
-      h("dl", {}, fact("Camera", r.camera), fact("Size", [r.width && r.height && `${num(r.width)} × ${num(r.height)}`, bytes(r.size)].filter(Boolean).join(", ")), fact("File", r.name), fact("Folder", r.path.slice(0, -r.name.length - 1))));
+      h("dl", {}, fact("Place", r.place), fact("Camera", r.camera), fact("Size", [r.width && r.height && `${num(r.width)} × ${num(r.height)}`, bytes(r.size)].filter(Boolean).join(", ")), fact("File", r.name), fact("Folder", r.path.slice(0, -r.name.length - 1))));
   }).catch(() => {});
 }
 function burst(b) {
@@ -371,7 +375,9 @@ function burst(b) {
     s.animate([{ transform: "scale(.2)", opacity: 1 }, { transform: `translate(${Math.cos(a) * r}px,${Math.sin(a) * r}px) scale(${.5 + Math.random() * .5})`, opacity: 0 }], { duration: 700, easing: "cubic-bezier(.1,.7,.3,1)" }).finished.then(() => s.remove(), () => {}); }
 }
 addEventListener("keydown", e => {
+  if (viewer.hidden && !dialog.open && (e.key === "/" || (e.ctrlKey && e.key === "f")) && !/TEXTAREA|INPUT/.test(e.target.tagName)) { e.preventDefault(); return go("search"); }
   if (viewer.hidden || dialog.open || /TEXTAREA|INPUT/.test(e.target.tagName) || viewer.querySelector(":popover-open")) return; wake();
+  if (viewer.classList.contains("editing")) { if (e.key === "Escape") shown.cancel(); return; }
   if (e.key === "+" || e.key === "=") shown.zoom?.(1.4); else if (e.key === "-") shown.zoom?.(1 / 1.4); else if (e.key === "0") shown.zoom?.(0);
   else if (e.key === "f") shown.fav.click(); else if (e.key === "Delete") setAside({ ids: [lib.id[shown.tl.items[shown.pos]]], lib: lib.version });
   else if (e.key === "i") shown.info.click(); else if (e.key === "Escape") leaveViewer(); else if (e.key === "ArrowLeft") step(-1); else if (e.key === "ArrowRight") step(1);
@@ -385,23 +391,25 @@ function filters(redraw) {
   tools.replaceChildren(choose("Kind", "kind", [["", "Photos and videos"], ["0", "Photos"], ["1", "Videos"], ["favorite", "Favourites"], ["hidden", "Hidden"]]),
     choose("Taken with", "camera", [["", "Every camera"], ...cams.map(([c]) => [c, c])]));
 }
-function showTimeline(items, title, sub, cover) {
+function showTimeline(items, title, sub, cover, opts = {}) {  // opts.plain: show exactly these, without the filters
   const draw = () => {
     view?.tl?.destroy();
-    const list = select(items);
-    if (list.length) view.tl = new Timeline(list, title, sub && `${sub}  ·  ${count(list.length, "item", "items")}`, cover);
+    const list = opts.plain ? items.filter(i => opts.hidden || !lib.hidden[i]) : select(items);
+    if (list.length) view.tl = new Timeline(list, title, sub && `${sub}  ·  ${count(list.length, "item", "items")}`, cover, opts);
     else { view.tl = null; main.replaceChildren(h("div", { class: "page" }, title && h("h1", {}, title), h("p", { class: "dim" }, items.length ? "Nothing matches this filter." : "No photos here yet."))); }
     drawZoom();
   };
   view.redraw = () => { const y = main.scrollTop; draw(); main.scrollTop = y; };
-  filters(() => { clearPicks(); draw(); }); draw(); main.scrollTop = 0;
+  if (!opts.plain) filters(() => { clearPicks(); draw(); });
+  draw(); main.scrollTop = 0;
 }
 const draw = {
   async periods(id) {
-    const d = await api("periods"), today = d.today.slice(0, 12); periodList = d.periods;
+    const home = view, d = await api("periods"); if (view !== home) return;
+    const today = d.today.slice(0, 12); periodList = d.periods;
     if (id) {
       const p = periodList.find(p => p.id === +id); if (!p) return go("periods");
-      view.period = p.id; await load();
+      view.period = p.id; await load(); if (view !== home) return;
       const end = p.last_day || "9999";
       return showTimeline(all().filter(i => lib.day[i] && lib.day[i] >= p.first_day && lib.day[i] <= end), p.name, span(p), p.cover && { id: p.cover, v: p.v });
     }
@@ -423,13 +431,14 @@ const draw = {
     if (view.restore) main.scrollTop = view.restore;
   },
   async day(day) {
-    await load(); const ago = new Date().getFullYear() - +day.slice(0, 4);
+    const home = view; await load(); if (view !== home) return; const ago = new Date().getFullYear() - +day.slice(0, 4);
     showTimeline(all().filter(i => lib.day[i] === day), dayName(day), ago > 0 ? count(ago, "year ago", "years ago") : "This year");
   },
-  async photos() { await load(); showTimeline(all()); },
+  async photos() { const home = view; await load(); if (view === home) showTimeline(all()); },
   async people(id) {
+    const home = view;
     if (id) {
-      const p = await api(`person?id=${id}`); await load();
+      const p = await api(`person?id=${id}`); await load(); if (view !== home) return;
       const want = new Set(p.files);
       const mine = all().filter(i => want.has(lib.id[i])), days = mine.map(i => lib.day[i]).filter(Boolean), c = mine.find(i => !lib.hidden[i] && lib.day[i]) ?? mine[0];
       showTimeline(mine, p.name, days.length ? `${monthName(days.at(-1))} – ${monthName(days[0])}` : "In these photos", c !== undefined && { id: lib.id[c], v: lib.v[c] });
@@ -437,7 +446,8 @@ const draw = {
         h("button", { class: "btn", onclick: act(async () => { await api("hide_person", { id: p.id, hidden: !p.hidden }); toast(p.hidden ? `${p.name} is back` : `${p.name} is hidden. The photos stay.`); go("people"); }) }, p.hidden ? "Show again" : "Hide"));
       return;
     }
-    const d = await api("people"), names = h("datalist", { id: "names" }, ...d.people.map(p => h("option", { value: p.name })));
+    const d = await api("people"); if (view !== home) return;
+    const names = h("datalist", { id: "names" }, ...d.people.map(p => h("option", { value: p.name })));
     const face = f => h("div", { class: "round" }, f && h("img", { src: `/face/${f}`, alt: "", onerror: e => e.target.remove() }));
     const group = g => {
       const box = h("form", { class: "group" }), input = h("input", { class: "field", placeholder: "Name", "aria-label": `Name for this group of ${g.size} faces`, list: "names", autocomplete: "off" });
@@ -457,13 +467,14 @@ const draw = {
       d.hidden.length ? h("details", {}, h("summary", {}, count(d.hidden.length, "hidden person", "hidden people")), h("div", { class: "people" }, ...d.hidden.map(card))) : null));
   },
   async care() {
-    const c = await api("care"), b = c.backup;
+    const home = view, c = await api("care"), b = c.backup; if (view !== home) return;
     const row = (title, text, btn, warn) => h("div", {}, h("div", {}, h("b", {}, title), h("p", { class: warn ? "warn" : "" }, text)), btn);
     const run = (name, label, cls = "btn", off = false) => h("button", { class: cls, disabled: off, onclick: act(async () => { await api(name, {}); poll(); }) }, label);
     const problem = !b.ready ? b.message : b.missing.length ? `Folder not found: ${b.missing.join(", ")}` : b.uncovered.length ? `Not in the backup yet: ${b.uncovered.join(", ")}` : "";
     const last = b.last ? `Last backup ${new Date(b.last * 1000).toLocaleDateString("en", { day: "numeric", month: "long", year: "numeric" })}` : "Never backed up";
     main.replaceChildren(h("div", { class: "page narrow" }, h("div", { class: "rows" },
       row("Backup", `${last}${b.target ? `, to ${b.target}` : ""}${problem ? `. ${problem}` : ""}`, run("backup", "Back up now", "main-btn", !b.ready), problem),
+      row("Tidy up", "Near-identical photos, screenshots, blurry pictures and more. You decide what goes.", h("button", { class: "btn", onclick: () => go("tidy") }, "See suggestions")),
       row("New photos", `${count(c.files, "photo or video", "photos and videos")} in the library`, run("scan", "Look for new photos")),
       row("No date", `${count(c.undated, "file has", "files have")} no real date, so no period shows them`, null),
       row("Set aside", `${count(c.quarantine, "file", "files")} waiting in quarantine. Nothing there has been deleted.`, null),
@@ -568,6 +579,8 @@ function outcome(j) {
   const r = j.result || {};
   if ("restored" in r) return `${count(r.restored, "file", "files")} moved back` + (r.left ? `. ${num(r.left)} could not be moved, for example because they are open. You can press Undo again.` : r.skipped ? `. ${num(r.skipped)} no longer exist.` : "");
   if ("redated" in r) return `${count(r.redated, "original date", "original dates")} back` + (r.skipped ? `. ${num(r.skipped)} could not be reached and kept theirs.` : "");
+  if ("edited" in r) return `Saved as ${r.edited}. The original is unchanged.`;
+  if ("series" in r) return r.series || r.kinds ? "Suggestions are ready" : "Nothing to tidy up";
   if ("exported" in r) return `${r.exported < r.asked ? `${num(r.exported)} of ` : ""}${count(r.asked, "file", "files")} copied to ${r.folder}`;
   if ("moved" in r) return `${count(r.moved, "file", "files")} set aside` + (r.skipped ? `, ${num(r.skipped)} could not be moved` : "") + ". Undo is in Care.";
   if ("copied" in r) return r.status === "ok" ? `Backup finished: ${count(r.copied + r.updated, "file", "files")} copied` : `Backup ${r.status}. ${(r.error_list || [])[0] || ""}`;
@@ -575,12 +588,12 @@ function outcome(j) {
 }
 let soon = 0;
 function refreshSoon() {  // show what a job changed, but never while someone is looking at a photo, selecting or typing
-  const quiet = () => viewer.hidden && !dialog.open && !picked.size && !(document.activeElement?.tagName === "INPUT" && document.activeElement.value && document.activeElement.type !== "range");
+  const quiet = () => viewer.hidden && !view?.busy && !dialog.open && !picked.size && !(document.activeElement?.tagName === "INPUT" && document.activeElement.value && document.activeElement.type !== "range");
   clearInterval(soon);
   if (quiet()) return reload();
   soon = setInterval(() => { if (quiet()) { clearInterval(soon); reload(); } }, 700);
 }
-let polling = false;
+let polling = false, told = -1;  // told: the last job whose outcome was shown
 async function poll() {
   if (polling) return; polling = true;
   const box = $("#job");
@@ -588,10 +601,10 @@ async function poll() {
     for (;;) {
       const j = await api("job");
       if (!j.running) {
-        document.body.classList.remove("working"); if (!box.hidden) { box.hidden = true; toast(j.error ? `${j.title}: ${j.error}` : outcome(j)); refreshSoon(); }
+        document.body.classList.remove("working"); const news = told >= 0 && j.n !== told; told = j.n; box.hidden = true; if (news) { toast(j.error ? `${j.title}: ${j.error}` : outcome(j)); refreshSoon(); }
         break;
       }
-      box.hidden = false; document.body.classList.add("working");
+      if (told < 0) told = j.n - 1; box.hidden = false; document.body.classList.add("working");
       box.replaceChildren(h("span", {}, j.text || j.title), h("button", { class: "btn", onclick: act(() => api("cancel", {})) }, "Stop"));
       await new Promise(r => setTimeout(r, 500));
     }
@@ -610,12 +623,11 @@ main.addEventListener("scroll", () => { if (!view?.tl) where("Photo Vault"); }, 
 let lifeScroll = 0;  // coming back from a chapter lands where you left
 function go(page, id) { const to = "#" + page + (id ? "/" + id : ""); if (location.hash === to) route(); else location.hash = to; }
 async function route() {
-  const [page, id] = (location.hash.slice(1) || "periods").split("/"), name = draw[page] ? page : "periods";
+  const [page, id] = (location.hash.slice(1) || "periods").split(/\/(.*)/), name = draw[page] ? page : "periods";
   if (view?.page === "periods" && !view.period) lifeScroll = main.scrollTop;
-  closeViewer(); if (picked.size) clearPicks(); view?.tl?.destroy(); view = { page: name, restore: lifeScroll };
+  closeViewer(); if (picked.size) clearPicks(); view?.tl?.destroy(); view?.map?.destroy(); view = { page: name, restore: lifeScroll };
   tools.replaceChildren();
-  main.scrollTop = 0; $("#size").hidden = true; tabs(PAGES[name] ? name : "periods");
+  main.scrollTop = 0; $("#size").hidden = true; tabs(PAGES[name] ? name : { spot: "map", tidy: "care" }[name] || "periods");
   try { await draw[name](id); } catch (e) { main.replaceChildren(h("div", { class: "page" }, h("p", {}, e.message))); }
 }
-addEventListener("hashchange", route);
-route(); poll();
+addEventListener("hashchange", route);  // more.js draws the first page

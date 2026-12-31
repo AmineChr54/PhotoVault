@@ -314,6 +314,85 @@ def test_several_at_once(env, tmp_path):
     assert conn.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 7
 
 
+@pytest.mark.parametrize("round_", range(5))
+def test_the_same_edit_twice_at_once_keeps_both_hidden(env, tmp_path, round_):
+    s, conn, lib = env
+    src, i = add(env, "a.jpg")
+    marks.mark(conn, [i], hidden=True)
+    done, errors, start = [], [], threading.Barrier(4)
+
+    def work():
+        c = db.connect(tmp_path / "lib.db")
+        try:
+            start.wait()
+            done.append(edits.save_copy(c, s, i, {"light": 20}))
+        except Exception as e:
+            errors.append(e)
+        finally:
+            c.close()
+    threads = [threading.Thread(target=work) for _ in range(4)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert not errors and len(set(done)) == 4
+    assert conn.execute(f"SELECT COUNT(*) FROM files WHERE {marks.HIDDEN}").fetchone()[0] == 5
+    assert conn.execute(f"SELECT COUNT(DISTINCT {marks.KEY}) FROM files").fetchone()[0] == 5
+
+
+def test_a_key_taken_by_another_window_is_never_removed(env, monkeypatch):
+    s, conn, lib = env
+    src, i = add(env, "a.jpg")
+    marks.mark(conn, [i], hidden=True)
+    monkeypatch.setattr(edits, "_to_final_name", lambda *a: (_ for _ in ()).throw(OSError("no")))
+    taken = []
+
+    class Between:  # another window takes the first key between the check and the insert
+        def execute(self, sql, args=()):
+            if sql.startswith("INSERT OR IGNORE") and not taken:
+                taken.append(args[0])
+                conn.execute("INSERT INTO marks(key, favorite) VALUES (?, 1)", (args[0],))
+            return conn.execute(sql, args)
+
+        def __getattr__(self, name):
+            return getattr(conn, name)
+    with pytest.raises(OSError):
+        edits.save_copy(Between(), s, i, {"light": 20})
+    assert conn.execute("SELECT favorite FROM marks WHERE key=?", (taken[0],)).fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM marks").fetchone()[0] == 2 and only(env) == ["a.jpg"]
+
+
+@pytest.mark.parametrize("times,saved", [(2, True), (99, False)])
+def test_file_held_open_by_another_program(env, monkeypatch, times, saved):
+    s, conn, lib = env
+    src, i = add(env, "a.jpg")
+    left, rename = [times], os.rename
+
+    def held(a, b):
+        left[0] -= 1
+        if left[0] >= 0:
+            raise PermissionError(errno.EACCES, "in use", a, 32)
+        rename(a, b)
+    monkeypatch.setattr(edits.os, "rename", held)
+    monkeypatch.setattr(edits.time, "sleep", lambda s: None)
+    if saved:
+        assert os.path.isfile(edits.save_copy(conn, s, i, {"light": 5}))
+    else:
+        with pytest.raises(OSError, match="Another program"):
+            edits.save_copy(conn, s, i, {"light": 5})
+    assert len(only(env)) == 1 + saved
+
+
+def test_copies_of_an_undated_photo_stay_undated(env):
+    s, conn, lib = env
+    os.makedirs(lib, exist_ok=True)
+    quarters().save(lib / "x.jpg")
+    os.utime(lib / "x.jpg", (MTIME, MTIME))
+    scanner.scan(s, conn=conn)
+    i = conn.execute("SELECT id FROM files").fetchone()[0]
+    for _ in range(6):
+        edits.save_copy(conn, s, i, {"light": 5})
+    assert {r[0] for r in conn.execute("SELECT date_src FROM files")} == {"mtime"}
+
+
 @pytest.mark.parametrize("error,text", [
     (OSError(errno.ENOSPC, "No space left"), "disk is full"), (PermissionError(errno.EACCES, "denied"), "written to"),
     (OSError(errno.EIO, "I/O error"), "could not be saved")])

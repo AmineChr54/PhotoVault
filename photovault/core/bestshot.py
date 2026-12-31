@@ -285,13 +285,31 @@ def _judge(series, data) -> dict:
     return {"ids": ids, "best": best, "reasons": reasons}
 
 
+def _kept_table(conn) -> None:
+    conn.execute("CREATE TABLE IF NOT EXISTS kept_series (key TEXT PRIMARY KEY)")
+
+
+def keep(conn, ids) -> None:
+    """Keep all of a series: it is not suggested again unless another photo joins it."""
+    _kept_table(conn)
+    for i in ids:
+        r = conn.execute(f"SELECT {marks.KEY} AS k FROM files WHERE id=?", (int(i),)).fetchone()
+        if not r:
+            raise LookupError("A photo of this series is not there any more")
+        conn.execute("INSERT OR IGNORE INTO kept_series VALUES (?)", (r["k"],))
+    conn.commit()
+
+
 def find(conn, progress=_noop, cancel=None, faces=None) -> list:
     """Series, newest first: {"ids": oldest first, "best": id, "reasons": {id: text}}.
     faces: {path: [(x1, y1, x2, y2, score), ...]} in fractions of the upright picture; sharpness then counts there."""
     _check(cancel)
     rows = _candidates(conn)
     _fill_dhash(conn, rows, progress, cancel)
-    series = [s for s in (_without_copies(conn, s, cancel) for s in _group(rows, cancel)) if len(s) > 1]
+    _kept_table(conn)
+    kept = {r[0] for r in conn.execute("SELECT key FROM kept_series")}
+    series = [s for s in (_without_copies(conn, s, cancel) for s in _group(rows, cancel))
+              if len(s) > 1 and not all(r["key"] in kept for r in s)]
     data = remembered(conn, [r for s in series for r in s], measure, progress, cancel, faces)
     series = [[r for r in s if r["id"] in data] for s in series]
     for s in series:
