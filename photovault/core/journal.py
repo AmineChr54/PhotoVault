@@ -45,8 +45,10 @@ def safe_move(src: str, dst: str, cancel=None) -> None:
         raise
     try:
         os.remove(src)
-    except OSError:  # in use or read-only: take our copy away again, the original stays the only one
-        os.chmod(dst, 0o666)
+    except OSError:
+        if not os.path.exists(src):
+            return  # the original vanished or its drive dropped out: our verified copy may be the only one left
+        os.chmod(dst, 0o666)  # original in use or read-only: take our copy away again
         os.remove(dst)
         raise
 

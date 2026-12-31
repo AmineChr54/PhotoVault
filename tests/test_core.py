@@ -602,7 +602,7 @@ def test_failed_move_leaves_no_journal_or_quarantine_entry(env, monkeypatch):
     assert conn.execute("SELECT (SELECT COUNT(*) FROM moves)+(SELECT COUNT(*) FROM quarantine)").fetchone()[0] == 0
 
 
-@pytest.mark.parametrize("trouble", ["none", "cancel", "bad copy", "original in use"])
+@pytest.mark.parametrize("trouble", ["none", "cancel", "bad copy", "original in use", "original disappears"])
 def test_move_between_drives_never_loses_the_file(tmp_path, monkeypatch, trouble):
     import threading
     src, dst, data = tmp_path / "a" / "v.mp4", tmp_path / "b" / "v.mp4", os.urandom(3 << 20)
@@ -616,10 +616,40 @@ def test_move_between_drives_never_loses_the_file(tmp_path, monkeypatch, trouble
     elif trouble == "original in use":
         real = os.remove
         monkeypatch.setattr(journal.os, "remove", lambda p: real(p) if str(p) != str(src) else (_ for _ in ()).throw(PermissionError("in use")))
-    if trouble == "none":
+    elif trouble == "original disappears":
+        real = os.remove
+
+        def gone(p):
+            real(p)
+            if str(p) == str(src):
+                raise FileNotFoundError(p)
+        monkeypatch.setattr(journal.os, "remove", gone)
+    if trouble in ("none", "original disappears"):
         journal.safe_move(str(src), str(dst), cancel)
         assert dst.read_bytes() == data and not src.exists()
     else:
         with pytest.raises(OSError):
             journal.safe_move(str(src), str(dst), cancel)
         assert src.read_bytes() == data and list(dst.parent.iterdir()) == []
+
+
+def test_classic_window_jobs_take_the_lock(tmp_path, monkeypatch):
+    common = pytest.importorskip("photovault.ui.common")
+    import threading
+    monkeypatch.setattr(config, "APP_DIR", tmp_path)
+    connect = db.connect
+    monkeypatch.setattr(common.db, "connect", lambda: connect(tmp_path / "lib.db"))
+
+    def fn(conn, prog, cancel):
+        with pytest.raises(joblock.Busy):
+            with joblock.hold():
+                pass
+        ran.append(1)
+    ran, failed = [], []
+    w = common._Worker(fn, threading.Event())
+    w.signals.failed.connect(failed.append)
+    w.run()
+    assert ran == [1] and not failed
+    with joblock.hold():
+        w.run()
+    assert ran == [1] and "still working" in failed[0]

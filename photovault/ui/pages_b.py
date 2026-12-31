@@ -416,12 +416,13 @@ class BackupPage(Page):
             path, _ = QFileDialog.getOpenFileName(self, "File to restore from the backup", start)
         if not path:
             return
-        try:
-            dst = backup.restore(self.ctx.settings, os.path.normpath(path))
-        except OSError as e:
-            info(self, "Restore failed", str(e))
-            return
-        scanner.index_paths([dst] if os.path.isfile(dst) else
-                            [os.path.join(dp, f) for dp, _, fs in os.walk(dst) for f in fs], self.ctx.settings, self.ctx.conn)
-        self.ctx.conn.commit()
-        info(self, "Restored", f"Restored to:\n{dst}")
+        settings = self.ctx.settings
+
+        def fn(conn, prog, cancel):  # as a job, so it never overlaps a backup
+            dst = backup.restore(settings, os.path.normpath(path))
+            scanner.index_paths([dst] if os.path.isfile(dst) else
+                                [os.path.join(dp, f) for dp, _, fs in os.walk(dst) for f in fs], settings, conn)
+            conn.commit()
+            return dst
+
+        self.run("Restoring", fn, lambda dst: info(self, "Restored", f"Restored to:\n{dst}"))
