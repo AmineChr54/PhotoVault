@@ -13,7 +13,8 @@ Settings and index live in `%LOCALAPPDATA%\PhotoVault` (`PHOTOVAULT_HOME` overri
 
 ## Architecture
 - `photovault/core/` - all logic, **no Qt imports**: scanner, dates, dupes, organize, backup, importer, health, quarantine, journal, stats, config, db, hashing.
-- `photovault/ui/` - PySide6 pages (`pages_a/b/c/ai.py`); long jobs run on a background thread via `ui.common.Tasks`.
+- `photovault/web/` - the main interface: `server.py` (127.0.0.1 only, per-launch token, serves indexed files by id), `static/` (plain HTML/CSS/JS), `window.py` (WebView2). No file logic here, call `core/`.
+- `photovault/ui/` - classic window (`run.pyw --classic`), PySide6 pages (`pages_a/b/c/ai.py`); long jobs run on a background thread via `ui.common.Tasks`.
 - `photovault/ai/` - optional AI subsystem (indexer, search, people/faces, model client/server). State in `data/`.
 - `tests/test_core.py` - pytest on generated folder trees. `tests/ui_smoke.py` - UI screenshots.
 

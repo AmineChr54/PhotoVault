@@ -42,13 +42,15 @@ def quarantine_files(conn, settings, items, reason: str, summary: str, progress=
         dst = journal.unique_dest(os.path.join(qdir, os.path.basename(root.rstrip("\\/")), rel))
         size = os.path.getsize(path)
         try:
-            journal.safe_move(path, dst)
+            # Listed before it is moved (logged_move commits both), so it can't end up unlisted.
+            conn.execute("INSERT OR REPLACE INTO quarantine(qpath, original, kept, reason, size, ts, op_id) "
+                         "VALUES (?,?,?,?,?,?,?)", (dst, path, kept, reason, size, time.time(), op))
+            journal.logged_move(conn, op, path, dst, size, reason, cancel)
         except OSError:
+            conn.execute("DELETE FROM quarantine WHERE qpath=?", (dst,))
+            conn.commit()
             skipped += 1
             continue
-        journal.record(conn, op, path, dst, size, reason)
-        conn.execute("INSERT OR REPLACE INTO quarantine(qpath, original, kept, reason, size, ts, op_id) "
-                     "VALUES (?,?,?,?,?,?,?)", (dst, path, kept, reason, size, time.time(), op))
         conn.execute("DELETE FROM files WHERE path=?", (path,))
         moved += 1
         size_total += size
@@ -73,11 +75,12 @@ def restore(conn, settings, ids, progress=_noop, cancel=None) -> dict:
         if os.path.exists(dst):
             dst = journal.unique_dest(dst)
         try:
-            journal.safe_move(r["qpath"], dst)
+            journal.safe_move(r["qpath"], dst, cancel)
         except OSError:
             failed += 1
             continue
         conn.execute("UPDATE quarantine SET state='restored' WHERE id=?", (r["id"],))
+        conn.commit()
         back.append(dst)
         ok += 1
         if i % 200 == 0:

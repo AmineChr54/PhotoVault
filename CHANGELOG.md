@@ -4,6 +4,8 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 
 ## Unreleased
 ### Added
+- People page in the new interface (#34): the largest unnamed face groups on one page, to name or hide. Hiding removes the name and the face group, never the photos.
+- New interface (#31): a fast web-style window with four pages. Periods (your life as one timeline, chapters with their trips beside them), Photos (one timeline of everything, with year scrubber, full-screen viewer and camera filter), People, and Care (backup, new photos, undo). The classic window opens from Care or with `--classic` and still has import, duplicates, sorting and settings.
 - Update check and one-click update (#8): the app checks GitHub Releases at most once a day (Settings > Updates turns it off) and shows an "Update to vX available" button; Update now downloads the release zip, verifies its SHA-256, restarts the app and swaps the install folder (old copy kept until the new one starts, rolled back on failure). Photos, settings and the index are never touched. Release builds now publish a `.sha256` next to the zip; `build.ps1 -InstallDir` and the `/update-local` skill install a local build.
 - In-app Help page (#28): the user guide and a What's new section render inside the app (sidebar > Help, or F1 anywhere). New About dialog (sidebar footer or Help page) with version, GitHub link, privacy note and AI model credits (including InsightFace's non-commercial licence). The first-run notice links to Help. The guide and changelog are bundled into the exe.
 
@@ -17,6 +19,7 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 
 ### Fixed
 - Backup no longer reports "ok" when a source folder is missing (#30): the run is marked "incomplete", names the folder and does not count as the last backup; with no usable source it refuses to run. The Backup page and verify also name missing folders and library folders the backup does not cover. The same holds for a folder that drops out during the run, is suddenly empty or can't be read: its existing backup is left alone.
+- Only one job runs at a time across all Photo Vault windows. Every move is journaled before it happens, moves between drives are verified before the original is removed, and an undo that could not move some files can be pressed again (#31).
 - Backup refuses two source folders with the same name (they shared one mirror) and a target inside a source, gives a whole drive its own folder, and always archives a target file before replacing it.
 - "Enable AI features" did nothing when clicked (#1); it now starts the AI setup, and a start failure is shown instead of leaving the button stuck.
 - AI Index page crashed on open when the AI environment was already set up (#35).

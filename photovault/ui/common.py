@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QMessa
                                QPushButton, QSizePolicy, QTableWidget, QTableWidgetItem, QVBoxLayout,
                                QWidget, QHeaderView, QAbstractItemView)
 
-from ..core import config, db
+from ..core import config, db, joblock
 from . import theme
 from .icons import qcolor
 from .theme import ACCENT, BAD, GOOD, WARN, px  # noqa: F401  (re-exported for the pages)
@@ -67,7 +67,8 @@ class _Worker(QRunnable):
     def run(self):
         conn = db.connect()
         try:
-            res = self.fn(conn, lambda d, t, m: self.signals.progress.emit(int(d), int(t), str(m)), self.cancel)
+            with joblock.hold():  # released before `done`, which may start the next task at once
+                res = self.fn(conn, lambda d, t, m: self.signals.progress.emit(int(d), int(t), str(m)), self.cancel)
             self.signals.done.emit(res)
         except InterruptedError:
             self.signals.failed.emit("Cancelled")

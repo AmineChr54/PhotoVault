@@ -190,7 +190,7 @@ def run(conn, settings, progress=_noop, cancel=None) -> dict:
                     raise InterruptedError
                 src = os.path.join(src_root, rel)
                 dst = os.path.join(dst_root, rel)
-                tmp = dst + ".pvtmp"
+                tmp = f"{dst}.{os.getpid()}.pvtmp"
                 try:
                     st = os.stat(src)
                     os.makedirs(os.path.dirname(dst), exist_ok=True)
