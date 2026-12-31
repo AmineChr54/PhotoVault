@@ -830,7 +830,15 @@ def test_full_verify_notices_a_damaged_original(env):
 
 def test_the_original_is_kept_before_its_lighter_copy(env):
     a = env.add("a.jpg")
-    env.run()
+    # shapes and not only noise, so that the lighter copy reliably counts as similar
+    shapes = Image.blend(Image.effect_noise((40, 30), 120).resize((640, 480), Image.Resampling.BICUBIC), Image.effect_noise((640, 480), 40), 0.3)
+    with Image.open(a) as im:
+        ex = im.getexif()
+    shapes.convert("RGB").save(a, quality=97, exif=ex)
+    os.utime(a, (T, T))
+    shutil.copy2(a, env.drive / "a.jpg")
+    env.index()
+    assert env.run()["lighter"] == 1
     b = str(env.lib / "a much longer name than the other one.jpg")
     shutil.copy2(env.drive / "a.jpg", b)
     scanner.scan(env.s, conn=env.conn)
