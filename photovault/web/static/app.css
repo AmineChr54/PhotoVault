@@ -41,8 +41,6 @@ h2 { font-size: 18px; font-weight: 600; margin: 36px 0 14px; }
 .btn:hover { background: var(--raised); }
 button:disabled { opacity: .5; cursor: default; }
 
-.cards { display: grid; gap: 24px 20px; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); }
-.cards.small { grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); }
 .card { position: relative; }
 .card > button:first-child { display: block; width: 100%; text-align: left; }
 .cover { aspect-ratio: 4 / 3; border-radius: 12px; background: var(--raised); overflow: hidden; margin-bottom: 10px; }
@@ -52,6 +50,18 @@ button:disabled { opacity: .5; cursor: default; }
 .card .edit { position: absolute; top: 10px; right: 10px; background: rgb(0 0 0 / .6); color: #fff; border-radius: 7px;
   padding: 4px 11px; opacity: 0; }
 .card:hover .edit, .card .edit:focus-visible { opacity: 1; }
+
+/* life: one line from the first chapter to today, trips beside the chapter they happened in */
+.life { list-style: none; margin: 0; padding: 0; }
+.life li { display: grid; grid-template-columns: 96px minmax(220px, 300px) 1fr; gap: 0 32px; padding-bottom: 44px; position: relative; }
+.life li::before { content: ""; position: absolute; left: 107px; top: 8px; bottom: -8px; width: 2px; background: var(--line); }
+.life li:last-child::before { bottom: 0; }
+.life li::after { content: ""; position: absolute; left: 102px; top: 5px; width: 12px; height: 12px; border-radius: 50%; background: var(--text);
+  border: 3px solid var(--bg); box-sizing: content-box; margin: -3px; }
+.life time { color: var(--dim); font-variant-numeric: tabular-nums; }
+.life .trips { grid-column: 3; display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 18px 16px; align-content: start; }
+.life .trip .cover { border-radius: 9px; margin-bottom: 7px; } .life .trip b { font-size: 14px; } .life .trip span { font-size: 13px; }
+@media (max-width: 900px) { .life li { grid-template-columns: 96px 1fr; } .life .trips { grid-column: 2; margin-top: 18px; } }
 
 /* timeline: rows are placed by script, only the visible ones exist */
 #lane { position: relative; margin: 0 64px 0 24px; }

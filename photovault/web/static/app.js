@@ -180,15 +180,22 @@ const draw = {
       const end = p.last_day || "9999";
       return showTimeline(all().filter(i => lib.day[i] && lib.day[i] >= p.first_day && lib.day[i] <= end), p.name, span(p));
     }
-    const card = p => h("div", { class: "card" }, h("button", { onclick: () => go("periods", p.id) },
+    const card = p => h("div", { class: "card " + p.kind }, h("button", { onclick: () => go("periods", p.id) },
       h("div", { class: "cover" }, p.cover && h("img", { src: `/thumb/${p.cover}`, alt: "" })), h("b", {}, p.name), h("span", { class: "dim" }, `${span(p)}  ·  ${num(p.count)}`)),
       h("button", { class: "edit", "aria-label": `Edit ${p.name}`, onclick: () => editPeriod(p) }, "Edit"));
-    const chapters = periodList.filter(p => p.kind === "chapter"), trips = periodList.filter(p => p.kind === "trip");
+    const old = (a, b) => a.first_day < b.first_day ? -1 : a.first_day > b.first_day ? 1 : 0;
+    const chapters = periodList.filter(p => p.kind === "chapter").sort(old), trips = periodList.filter(p => p.kind === "trip").sort(old);
+    // Each trip belongs to the last chapter that had started by then; trips before every chapter stand alone.
+    const parts = chapters.map(c => ({ chapter: c, trips: [] })), loose = [];
+    for (const t of trips) (parts.findLast(x => x.chapter.first_day <= t.first_day)?.trips || loose).push(t);
+    if (loose.length) parts.unshift({ trips: loose, first: loose[0] });
+    const ages = p => { const a = p.first_day.slice(0, 4), b = p.last_day ? p.last_day.slice(0, 4) : "now"; return a === b ? a : `${a} – ${b}`; };
     tools.replaceChildren(h("button", { class: "btn", onclick: () => editPeriod() }, "New period"));
     main.replaceChildren(h("div", { class: "page" },
       periodList.length ? null : h("div", {}, h("h1", {}, "Your life in periods"), h("p", { class: "dim" }, "Give a time in your life a name and two dates. The photos fall in by themselves.")),
-      chapters.length ? h("div", { class: "cards" }, ...chapters.map(card)) : null,
-      trips.length ? h("h2", {}, "Trips") : null, trips.length ? h("div", { class: "cards small" }, ...trips.map(card)) : null));
+      h("ol", { class: "life" }, ...parts.map(x => h("li", {}, h("time", {}, ages(x.chapter || x.first)),
+        x.chapter ? card(x.chapter) : null, x.trips.length ? h("div", { class: "trips" }, ...x.trips.map(card)) : null)))));
+    if (view.restore) main.scrollTop = view.restore;
   },
   async photos() { await load(); showTimeline(all()); },
   async people(id) {
@@ -285,10 +292,12 @@ async function poll() {
 }
 
 /* ---------- navigation ---------- */
+let lifeScroll = 0;  // coming back from a chapter lands where you left
 function go(page, id) { const to = "#" + page + (id ? "/" + id : ""); if (location.hash === to) route(); else location.hash = to; }
 async function route() {
   const [page, id] = (location.hash.slice(1) || "periods").split("/"), name = draw[page] ? page : "periods";
-  closeViewer(); view?.tl?.destroy(); view = { page: name };
+  if (view?.page === "periods" && !view.period) lifeScroll = main.scrollTop;
+  closeViewer(); view?.tl?.destroy(); view = { page: name, restore: lifeScroll };
   tools.replaceChildren();
   $("#nav").replaceChildren(...Object.entries(PAGES).map(([k, t]) => h("button", { "aria-current": k === name ? "page" : null, onclick: () => go(k) }, t)));
   try { await draw[name](id); } catch (e) { main.replaceChildren(h("div", { class: "page" }, h("p", {}, e.message))); }
