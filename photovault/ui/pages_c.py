@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QInputDialog, QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem, QMenu,
                                QSpinBox, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
-from ..core import config, health, journal, quarantine, scanner
+from ..core import config, health, lighten, quarantine, scanner
 from .common import (FIRST_RUN_TEXT, BAD, button, confirm, fill_table, header, hrow, human, info, make_table,
                      open_file, panel, px, section_title, show_in_explorer, square_pixmap)
 from .pages_a import Page, scroll_wrap
@@ -389,7 +389,9 @@ class QuarantinePage(Page):
                        "for the Recycle Bin, Windows may delete it permanently.)\n\nTip: do this after a backup."):
             return
         self.run("Sending to Recycle Bin", lambda conn, prog, cancel: quarantine.empty(conn, self.ctx.settings, ids, prog, cancel),
-                 lambda r: (self.on_show(), info(self, "Done", f"{r['emptied']:,} files ({human(r['bytes'])}) sent to the Recycle Bin.")))
+                 lambda r: (self.on_show(), info(self, "Done", f"{r['emptied']:,} files ({human(r['bytes'])}) sent to the Recycle Bin."
+                                                 + (f"\n\n{r['stayed']:,} stayed in quarantine:\n" + "\n".join(f"{n:,}: {why}" for why, n in r["stayed_why"].items())
+                                                    if r.get("stayed") else ""))))
 
 
 # =================================================================== Activity log
@@ -427,7 +429,7 @@ class LogPage(Page):
         s = self.ctx.settings
 
         def fn(conn, prog, cancel):
-            r = journal.undo(conn, op["id"], s.library_roots, [s.quarantine_dir], prog, cancel)
+            r = lighten.undo(conn, s, op["id"], prog, cancel)
             scanner.index_paths(r["paths"], s, conn)
             conn.commit()
             return r

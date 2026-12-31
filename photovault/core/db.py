@@ -94,6 +94,44 @@ CREATE TABLE IF NOT EXISTS marks (
     caption TEXT
 );
 
+-- Files on external drives, by content (core/lighten.py).
+CREATE TABLE IF NOT EXISTS originals (
+    volume TEXT NOT NULL,
+    rel TEXT NOT NULL,
+    path TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime REAL NOT NULL,
+    hash TEXT NOT NULL,
+    PRIMARY KEY (volume, rel)
+);
+CREATE INDEX IF NOT EXISTS ix_originals_hash ON originals(size, hash);
+
+-- Library files that were replaced by a lighter copy. `key` and `was` are the marks.KEY of the lighter file and of the
+-- original. state: moving, in (original in quarantine), emptied (it is in the Recycle Bin), undone (it is back).
+CREATE TABLE IF NOT EXISTS lightened (
+    id INTEGER PRIMARY KEY,
+    op_id INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    key TEXT NOT NULL,
+    was TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime REAL NOT NULL,
+    hash TEXT NOT NULL,
+    orig_size INTEGER NOT NULL,
+    orig_mtime REAL NOT NULL,
+    orig_hash TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    qpath TEXT NOT NULL,
+    drive TEXT NOT NULL,
+    ts REAL NOT NULL,
+    state TEXT NOT NULL DEFAULT 'moving'
+);
+CREATE INDEX IF NOT EXISTS ix_lightened_key ON lightened(key);
+CREATE INDEX IF NOT EXISTS ix_lightened_original ON lightened(orig_hash);
+CREATE INDEX IF NOT EXISTS ix_lightened_stage ON lightened(stage);
+CREATE INDEX IF NOT EXISTS ix_lightened_qpath ON lightened(qpath);
+CREATE TABLE IF NOT EXISTS lighten_kept (hash TEXT PRIMARY KEY, why TEXT NOT NULL);
+
 CREATE TABLE IF NOT EXISTS ignored_groups (key TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 """

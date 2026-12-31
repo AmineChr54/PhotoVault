@@ -9,7 +9,7 @@ import time
 import pytest
 from PIL import Image
 
-from photovault.core import config, db, periods, places, scanner
+from photovault.core import config, db, marks, periods, places, scanner
 
 
 def photo(path, date=None, color=(90, 120, 200)):
@@ -556,3 +556,37 @@ def test_series_needs_the_photo_that_stays(series):
     os.remove(conn.execute("SELECT path FROM files WHERE id=?", (s["best"],)).fetchone()[0])  # in Explorer, not scanned yet
     r, d = ask("/api/set_aside", "POST", {"ids": go, "lib": now, "suggested": True})
     assert r.status == 400 and "should stay" in d["error"] and len(os.listdir(lib)) == 6
+
+
+def test_lighter_copies_from_the_page_and_back(site, tmp_path, monkeypatch):
+    ask, app, conn, lib = site
+    from photovault.core import importer, originals
+    big = lib / "big.jpg"
+    Image.merge("RGB", [Image.effect_noise((640, 480), 40) for _ in range(3)]).save(big, quality=98)
+    os.utime(big, (1_630_000_000,) * 2)
+    drive, phone, original = tmp_path / "Drive", tmp_path / "Phone", big.read_bytes()
+    for d in (drive, phone):
+        d.mkdir()
+        (d / "big.jpg").write_bytes(original)
+    monkeypatch.setattr(originals, "disk_of", lambda p: "drive" if str(p).startswith(str(drive)) else "PC")
+    scanner.scan(app.settings, conn=conn)
+    i = conn.execute("SELECT id FROM files WHERE name='big.jpg'").fetchone()[0]
+    marks.mark(conn, [i], hidden=True)
+    assert ask("/api/lighten", "POST", {})[0].status == 400
+    app.pick_folder = lambda: None
+    assert ask("/api/find_originals", "POST", {})[1] == {"cancelled": True}
+    app.pick_folder = lambda: str(drive)
+    ask("/api/find_originals", "POST", {})
+    assert finish(app)["result"]["originals"] == 1
+    d = ask("/api/light")[1]
+    assert d["plan"]["ready"]["files"] == 1 and "ids" not in d["plan"]["ready"] and d["known"] == 1 and big.read_bytes() == original
+    ask("/api/lighten", "POST", {})
+    done = finish(app)
+    assert not done["error"] and done["result"]["lighter"] == 1 and big.stat().st_size < len(original)
+    assert ask("/api/light")[1]["waiting_files"] == 1 and (drive / "big.jpg").read_bytes() == original
+    t = ask("/api/timeline")[1]
+    assert sum(t["hidden"]) == 1
+    r = importer.import_folder(conn, app.settings, str(phone), "Phone")  # the full version is known already
+    assert (r["copied"], r["already"]) == (0, 1)
+    ask("/api/undo", "POST", {"id": done["result"]["op"]})
+    assert not finish(app)["error"] and big.read_bytes() == original and sum(ask("/api/timeline")[1]["hidden"]) == 1

@@ -7,7 +7,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QFileDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget, QSplitter, QTextEdit,
                                QVBoxLayout, QWidget, QAbstractItemView)
 
-from ..core import backup, config, importer, journal, organize, scanner
+from ..core import backup, config, importer, lighten, organize, scanner
 from .common import (BAD, GOOD, WARN, button, confirm, fill_table, header, hrow, human, info, make_table,
                      panel, section_title)
 from .pages_a import Page
@@ -126,7 +126,7 @@ class OrganizePage(Page):
             return
         s = self.ctx.settings
         self.run("Undoing organize",
-                 lambda conn, prog, cancel: journal.undo(conn, row["id"], s.library_roots, [s.quarantine_dir], prog, cancel),
+                 lambda conn, prog, cancel: lighten.undo(conn, s, row["id"], prog, cancel),
                  lambda r: info(self, "Undo finished", f"{r['restored']:,} files moved back, {r['skipped']:,} skipped."))
 
 
@@ -360,7 +360,7 @@ class BackupPage(Page):
         if not ok:
             info(self, "Backup", msg)
             return
-        self.run("Comparing with backup", lambda conn, prog, cancel: backup.plan(self.ctx.settings, prog, cancel), done)
+        self.run("Comparing with backup", lambda conn, prog, cancel: backup.plan(self.ctx.settings, prog, cancel, conn), done)
 
     def backup_now(self):
         self._save()
@@ -406,7 +406,7 @@ class BackupPage(Page):
                                                     ["DIFFERENT: " + x for x in v["different"][:300]]))
                 self.details.show()
 
-        self.run("Verifying backup", lambda conn, prog, cancel: backup.verify(self.ctx.settings, full, prog, cancel), done)
+        self.run("Verifying backup", lambda conn, prog, cancel: backup.verify(self.ctx.settings, full, prog, cancel, conn), done)
 
     def restore(self, folder):
         start = self.ctx.settings.backup_target

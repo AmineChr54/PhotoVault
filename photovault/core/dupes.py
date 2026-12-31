@@ -4,7 +4,7 @@ import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 
-from . import hashing
+from . import hashing, marks
 
 COPY_MARK = re.compile(r"(\(\d+\)|copy|kopie|copie|_\d{1,2})$", re.I)
 EDITED = re.compile(r"\(edited(?: \d+)?\)\.\w+$")  # names given by core/edits.py
@@ -37,6 +37,12 @@ def keep_rank(row, settings, folder_counts):
 
 def _ignored(conn):
     return {r["key"] for r in conn.execute("SELECT key FROM ignored_groups")}
+
+
+def _lighter(conn):
+    """Files that are lighter copies now: {id: (size, hash) of their original}."""
+    return {r["id"]: (r["orig_size"], r["orig_hash"]) for r in conn.execute(
+        f"SELECT files.id, l.orig_size, l.orig_hash FROM files JOIN lightened l ON l.key={marks.KEY}")}
 
 
 def exact_groups(conn, settings, progress=_noop, cancel=None) -> list:
@@ -77,7 +83,7 @@ def exact_groups(conn, settings, progress=_noop, cancel=None) -> list:
             progress(gi, len(sizes), f"Comparing files {gi:,}/{len(sizes):,}")
     conn.commit()
 
-    ignored = _ignored(conn)
+    ignored, was = _ignored(conn), _lighter(conn)
     counts = _folder_counts(conn)
     by_hash = collections.defaultdict(list)
     for r in rows:
@@ -86,7 +92,7 @@ def exact_groups(conn, settings, progress=_noop, cancel=None) -> list:
             by_hash[h].append(r)
     groups = []
     for h, members in by_hash.items():
-        if len(members) < 2 or h in ignored:
+        if len(members) < 2 or h in ignored or was.get(members[0]["id"], (0, h))[1] in ignored:
             continue
         members.sort(key=lambda r: keep_rank(r, settings, counts))
         groups.append({"key": h, "size": members[0]["size"], "files": members, "keep": 0,
@@ -167,18 +173,19 @@ def similar_groups(conn, settings, progress=_noop, cancel=None) -> list:
     for fid in {x for pair in seen_pairs for x in pair}:
         comps[find(fid)].append(by_id[fid])
 
-    ignored = _ignored(conn)
+    ignored, was = _ignored(conn), _lighter(conn)
     groups = []
     for members in comps.values():
         if len(members) < 2 or len(members) > MAX_SIMILAR_GROUP:
             continue
         if len({m["hash"] for m in members if m["hash"]}) == 1 and all(m["hash"] for m in members):
             continue  # pure exact duplicates - shown in the Exact tab
-        key = "sim:" + ",".join(sorted(dh[m["id"]] + str(m["size"]) for m in members))
+        key = "sim:" + ",".join(sorted(dh[m["id"]] + str(was.get(m["id"], (m["size"],))[0]) for m in members))
         if key in ignored:
             continue
         members.sort(key=lambda r: (bool(EDITED.search(r["path"])),  # an edited copy never replaces its original
                                     -(r["width"] or 0) * (r["height"] or 0),
+                                    r["id"] in was,  # nor does a lighter one
                                     0 if r["date_src"] == "exif" else 1, -r["size"], len(r["path"])))
         groups.append({"key": key, "files": members, "keep": 0,
                        "wasted": sum(m["size"] for m in members[1:])})

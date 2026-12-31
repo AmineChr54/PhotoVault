@@ -1,9 +1,12 @@
-"""Import a folder (e.g. photos copied from a phone) into the Inbox, skipping photos already in the library."""
+"""Import a folder (e.g. photos copied from a phone) into the Inbox, skipping photos already in the library.
+
+`safe_to_delete` says that the source may be deleted, so "already there" has to be true at this moment. Where the library only
+has a lighter copy, the original must have been found on another disk just now, otherwise the file is imported."""
 import collections
 import os
 import time
 
-from . import config, db, hashing, journal, scanner
+from . import config, db, hashing, journal, lighten, originals, scanner
 
 
 def _noop(*a):
@@ -26,12 +29,17 @@ def import_folder(conn, settings, source: str, label: str, progress=_noop, cance
     # Library hashes by size, computed lazily only for sizes that collide with an incoming file.
     sizes = {s for _, s in files}
     lib_by_size = collections.defaultdict(list)
-    for r in conn.execute("SELECT id, path, size, hash FROM files WHERE size>0"):
-        if r["size"] in sizes:
+    for r in conn.execute("SELECT id, path, size, mtime, hash FROM files WHERE size>0"):
+        if r["size"] in sizes and not originals.inside(r["path"], [source]):  # a file is no second copy of itself
             lib_by_size[r["size"]].append(dict(r))
 
-    def library_has(h, size):
+    light = {r[0] for r in conn.execute("SELECT orig_hash FROM lightened")}
+
+    def library_has(path, h, size):
         for r in lib_by_size.get(size, []):
+            st = originals.stat_of(r["path"])
+            if not st or st.st_size != size or (r["id"] and abs(st.st_mtime - r["mtime"]) >= 1):
+                continue  # gone or changed since the index was made
             if not r["hash"]:
                 try:
                     r["hash"] = hashing.full_hash(r["path"], cancel)
@@ -39,8 +47,14 @@ def import_folder(conn, settings, source: str, label: str, progress=_noop, cance
                 except OSError:
                     continue
             if r["hash"] == h:
+                if h in light:  # may be the last full copy: look, don't trust the index
+                    try:
+                        if not originals.same(r["path"], path, cancel):
+                            continue
+                    except OSError:
+                        continue
                 return r["path"]
-        return None
+        return lighten.stands_for(conn, settings, path, size, h, source, cancel)
 
     dest_root = os.path.join(settings.inbox, f"{_safe(label)} {time.strftime('%Y-%m-%d')}")
     op = db.new_op(conn, "import", f"Import from {source}", False)
@@ -56,7 +70,10 @@ def import_folder(conn, settings, source: str, label: str, progress=_noop, cance
         except OSError as e:
             failed.append((path, str(e)))
             continue
-        dup = library_has(h, size) if size > 0 else None
+        try:
+            dup = library_has(path, h, size) if size > 0 else None
+        except InterruptedError:
+            break
         if dup or (h, size) in seen_here:
             already.append((path, dup or seen_here[(h, size)]))
         else:

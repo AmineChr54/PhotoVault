@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 from PIL import Image
 
 from .. import __version__
-from ..core import (backup, bestshot, config, db, edits, export, feedback, joblock, journal, junk, marks, periods, places,
+from ..core import (backup, bestshot, config, db, edits, export, feedback, joblock, junk, lighten, marks, periods, places,
                     quarantine, scanner)
 from ..ai import paths as ai_paths
 from ..ai import people, store
@@ -103,6 +103,7 @@ class App:
     def __init__(self):
         self.seen = ("", {})  # what the page was last given: its version, and id -> (path, size, modified time)
         self.found = None  # the last tidy-up suggestions
+        self.originals = None  # what the last look at a drive with originals said
         self.encoder = Encoder()
         self.finder = Search(self.encoder, places)
         self.pick_folder = lambda: None  # the window puts its folder dialog here
@@ -403,6 +404,7 @@ class App:
     def scan(self, _b):
         # Settings are read when the job really starts, not when it was asked for.
         def fn(c, p, x):
+            lighten.settle(c, self.settings)  # first put right what a crash left half done
             r = scanner.scan(self.settings, p, x, conn=c)
             try:
                 places.update(c, p, x)
@@ -416,12 +418,45 @@ class App:
     def backup(self, _b):
         return self._start("Backing up", lambda c, p, x: backup.run(c, self.settings, p, x))
 
+    # ----- lighter copies: only for files whose original is on another drive
+    def light(self, _q):
+        drives = self.conn.execute("SELECT COUNT(*) n, COALESCE(SUM(size), 0) bytes FROM originals").fetchone()
+        plan = self.originals and {k: {x: y for x, y in g.items() if x != "ids"} for k, g in self.originals.items()}
+        return {**lighten.summary(self.conn), "known": drives["n"], "known_bytes": drives["bytes"], "plan": plan}
+
+    def find_originals(self, b):
+        folder = None if b.get("again") else self.pick_folder()
+        if not folder and not b.get("again"):
+            return {"cancelled": True}
+
+        def fn(c, p, x):
+            r = lighten.index_originals(c, folder, p, x) if folder else {}
+            self.originals = lighten.plan(c, self.settings, p, x)
+            return {"originals": self.originals["ready"]["files"], "unreadable": r.get("unreadable", 0)}
+        return self._start("Looking for originals", fn)
+
+    def lighten(self, _b):
+        if not self.originals or not self.originals["ready"]["ids"]:
+            raise ValueError("Look for originals first")
+
+        def fn(c, p, x):
+            ai = store.connect()
+            try:
+                r = lighten.run(c, self.settings, p, x, self.originals["ready"]["ids"], ai)
+            finally:
+                ai.close()
+            self.originals = None
+            r["left"] = len(r["skipped"])
+            r["skipped"] = [[os.path.basename(f), why] for f, why in r["skipped"][:20]]
+            return r
+        return self._start("Making lighter copies", fn)
+
     def undo(self, b):
         op = int(b["id"])
 
         def fn(c, p, x):
             s = self.settings
-            r = journal.undo(c, op, s.library_roots, [s.quarantine_dir], p, x)
+            r = lighten.undo(c, s, op, p, x)
             if r.get("error"):
                 raise ValueError(r["error"])
             scanner.index_paths(r.pop("paths"), s, c)
@@ -478,11 +513,11 @@ class App:
         return {}
 
 
-GET = {"timeline", "periods", "item", "care", "job", "people", "person", "notes", "search", "hints", "map", "suggestions"}
+GET = {"timeline", "periods", "item", "care", "job", "people", "person", "notes", "search", "hints", "map", "suggestions", "light"}
 POST = {"save_period", "remove_period", "cover", "reveal", "scan", "backup", "undo", "cancel", "classic",
         "name_group", "hide_group", "hide_person", "rename_person", "send_note", "remove_note",
         "mark", "set_date", "set_aside", "copy_to", "caption", "find_suggestions", "keep", "auto_edit",
-        "save_edit", "say"}
+        "save_edit", "say", "find_originals", "lighten"}
 
 
 class Handler(BaseHTTPRequestHandler):
