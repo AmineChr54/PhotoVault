@@ -14,6 +14,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from ..core import backup, config, db, journal, periods, scanner
+from ..ai import paths as ai_paths
+from ..ai import people, store
 from . import thumbs
 
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -118,6 +120,58 @@ class App:
             "ops": [dict(r) for r in c.execute("SELECT id, ts, kind, summary, undoable, undone FROM ops ORDER BY id DESC LIMIT 30")],
         }
 
+    # ----- people (ai.db is read with plain SQLite here; no AI libraries are loaded)
+    @property
+    def ai(self):
+        if not hasattr(self.local, "ai"):
+            self.local.ai = store.connect()
+        return self.local.ai
+
+    def people(self, _q):
+        c = self.ai
+
+        def card(p):
+            return {**p, "face": next(iter(people.person_faces(c, p["id"], 1)), None)}
+        total = self.conn.execute("SELECT COUNT(*) FROM files WHERE kind='image'").fetchone()[0]
+        return {"people": [card(p) for p in people.persons(c)], "hidden": [card(p) for p in people.persons(c, hidden=True)],
+                "groups": people.clusters(c, limit=20, min_size=4), "photos": total,
+                "scanned": c.execute("SELECT COUNT(*) FROM seen").fetchone()[0],
+                "faces": c.execute("SELECT COUNT(*) FROM face WHERE rejected=0").fetchone()[0]}
+
+    def person(self, q):
+        """Library ids of the photos a person is in."""
+        p = self.ai.execute("SELECT id, name, hidden FROM person WHERE id=?", (int(q["id"]),)).fetchone()
+        if not p:
+            raise LookupError("That person is not there any more")
+        want = set(people.person_paths(self.ai, p["id"]))
+        return {"id": p["id"], "name": p["name"], "hidden": bool(p["hidden"]),
+                "files": [r["id"] for r in self.conn.execute("SELECT id, path FROM files WHERE kind='image'") if r["path"] in want]}
+
+    def name_group(self, b):
+        name = str(b.get("name") or "").strip()
+        if not name:
+            raise ValueError("Type a name first")
+        return {"faces": people.name_cluster(self.ai, int(b["cluster"]), name)}
+
+    def hide_group(self, b):
+        return {"id": people.hide_cluster(self.ai, int(b["cluster"]))}
+
+    def hide_person(self, b):
+        people.set_hidden(self.ai, int(b["id"]), bool(b.get("hidden", True)))
+        return {}
+
+    def rename_person(self, b):
+        """A new name, or the name of someone who is already there: then both become one person."""
+        pid, name = int(b["id"]), str(b.get("name") or "").strip()
+        if not name:
+            raise ValueError("Type a name first")
+        other = self.ai.execute("SELECT id FROM person WHERE lower(name)=lower(?) AND id<>?", (name, pid)).fetchone()
+        if other:
+            people.merge_persons(self.ai, pid, other["id"])
+            return {"id": other["id"]}
+        people.rename_person(self.ai, pid, name)
+        return {"id": pid}
+
     def job(self, _q):
         return self.jobs.state
 
@@ -183,8 +237,9 @@ class App:
         return {}
 
 
-GET = {"timeline", "periods", "item", "care", "job"}
-POST = {"save_period", "remove_period", "cover", "reveal", "scan", "backup", "undo", "cancel", "classic"}
+GET = {"timeline", "periods", "item", "care", "job", "people", "person"}
+POST = {"save_period", "remove_period", "cover", "reveal", "scan", "backup", "undo", "cancel", "classic",
+        "name_group", "hide_group", "hide_person", "rename_person"}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -238,6 +293,11 @@ class Handler(BaseHTTPRequestHandler):
                 elif row and row["kind"] in ("image", "video") and os.path.isfile(row["path"]):
                     return self._file(row["path"])
                 return self._send(404)
+            if parts[0] == "face" and len(parts) == 2:
+                crop = ai_paths.FACE_CROPS / f"{int(parts[1])}.jpg"
+                if not crop.is_file():
+                    return self._send(404)
+                return self._send(200, crop.read_bytes(), "image/jpeg", [("Cache-Control", "max-age=604800")])
             name = parts[0] or "index.html"
             ext = os.path.splitext(name)[1]
             if len(parts) == 1 and re.fullmatch(r"[a-z]+\.(html|css|js)", name) and os.path.isfile(os.path.join(STATIC, name)):

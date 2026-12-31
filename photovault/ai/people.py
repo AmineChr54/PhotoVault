@@ -64,10 +64,34 @@ def clusters(conn, limit=60, min_size=2):
     return out
 
 
-def persons(conn):
+def persons(conn, hidden=False):
     return [dict(r) for r in conn.execute(
         "SELECT p.id, p.name, COUNT(f.id) faces, COUNT(DISTINCT f.hash) photos FROM person p "
-        "LEFT JOIN face f ON f.person_id=p.id AND f.rejected=0 GROUP BY p.id ORDER BY photos DESC")]
+        "LEFT JOIN face f ON f.person_id=p.id AND f.rejected=0 WHERE p.hidden=? GROUP BY p.id ORDER BY photos DESC",
+        (int(hidden),))]
+
+
+def hide_cluster(conn, cluster: int) -> int:
+    """Hide the person behind an unnamed group. They are kept as a hidden person (not just dropped), so a later
+    scan recognises new faces of them and those stay hidden too. Returns the person id."""
+    n = conn.execute("SELECT COALESCE(MAX(id),0)+1 FROM person").fetchone()[0]
+    while conn.execute("SELECT 1 FROM person WHERE name=?", (f"Hidden {n}",)).fetchone():
+        n += 1
+    pid = conn.execute("INSERT INTO person(name, hidden) VALUES (?,1)", (f"Hidden {n}",)).lastrowid
+    conn.execute("UPDATE face SET person_id=?, manual=1 WHERE cluster=? AND person_id IS NULL AND rejected=0", (pid, cluster))
+    conn.commit()
+    return pid
+
+
+def set_hidden(conn, pid: int, hidden: bool) -> None:
+    conn.execute("UPDATE person SET hidden=? WHERE id=?", (int(hidden), pid))
+    conn.commit()
+
+
+def person_paths(conn, pid: int) -> list:
+    """Paths of every known copy of the photos this person is in."""
+    return [r["path"] for r in conn.execute(
+        "SELECT DISTINCT s.path FROM face f JOIN seen s ON s.hash=f.hash WHERE f.person_id=? AND f.rejected=0", (pid,))]
 
 
 def person_faces(conn, pid: int, limit=8):
@@ -77,7 +101,7 @@ def person_faces(conn, pid: int, limit=8):
 
 def parse_query(conn, query: str):
     """Split 'Mom and Nils at the beach' into (['Mom','Nils'], 'at the beach')."""
-    names = [r["name"] for r in conn.execute("SELECT name FROM person")]
+    names = [r["name"] for r in conn.execute("SELECT name FROM person WHERE hidden=0")]
     found = []
     rest = query
     for nm in sorted(names, key=len, reverse=True):

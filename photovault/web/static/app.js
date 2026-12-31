@@ -191,8 +191,33 @@ const draw = {
       trips.length ? h("h2", {}, "Trips") : null, trips.length ? h("div", { class: "cards small" }, ...trips.map(card)) : null));
   },
   async photos() { await load(); showTimeline(all()); },
-  async people() {
-    main.replaceChildren(h("div", { class: "page" }, h("h1", {}, "People"), h("p", { class: "dim" }, "The face scan has not run yet. Once it has, you name the faces here.")));
+  async people(id) {
+    if (id) {
+      const p = await api(`person?id=${id}`); await load();
+      const want = new Set(p.files);
+      showTimeline(all().filter(i => want.has(lib.id[i])), p.name, "In these photos");
+      tools.prepend(h("button", { class: "btn", onclick: () => renamePerson(p) }, "Rename"),
+        h("button", { class: "btn", onclick: act(async () => { await api("hide_person", { id: p.id, hidden: !p.hidden }); toast(p.hidden ? `${p.name} is back` : `${p.name} is hidden. The photos stay.`); go("people"); }) }, p.hidden ? "Show again" : "Hide"));
+      return;
+    }
+    const d = await api("people"), names = h("datalist", { id: "names" }, ...d.people.map(p => h("option", { value: p.name })));
+    const face = f => h("div", { class: "round" }, f && h("img", { src: `/face/${f}`, alt: "", onerror: e => e.target.remove() }));
+    const group = g => {
+      const box = h("form", { class: "group" }), input = h("input", { class: "field", placeholder: "Name", "aria-label": `Name for this group of ${g.size} faces`, list: "names", autocomplete: "off" });
+      const done = text => { const next = box.nextElementSibling?.querySelector("input"); box.remove(); next?.focus(); toast(text); if (!main.querySelector(".group")) route(); };
+      box.append(h("div", { class: "strip" }, ...g.faces.slice(0, 4).map(face)), h("div", { class: "line" }, input,
+        h("button", { class: "btn" }, "Save"), h("button", { type: "button", class: "btn", onclick: act(async () => { await api("hide_group", { cluster: g.cluster }); done("Hidden. You can bring them back below."); }) }, "Hide")));
+      box.onsubmit = act(async e => { e.preventDefault(); const name = input.value.trim(); await api("name_group", { cluster: g.cluster, name }); done(`${name}: ${count(g.size, "face", "faces")} saved`); });
+      return box;
+    };
+    const card = p => h("button", { class: "person", onclick: () => go("people", p.id) }, face(p.face), h("b", {}, p.name), h("span", { class: "dim" }, count(p.photos, "photo", "photos")));
+    const missing = d.photos - d.scanned;
+    main.replaceChildren(h("div", { class: "page" }, names,
+      d.people.length ? h("div", { class: "people" }, ...d.people.map(card)) : null,
+      d.groups.length ? h("h2", {}, "Who is this?") : null, d.groups.length ? h("div", { class: "groups" }, ...d.groups.map(group)) : null,
+      !d.groups.length && h("p", { class: "dim" }, !d.faces ? "No faces found yet. The face scan has to run first." : d.people.length ? "Every larger group has a name." : `${count(d.faces, "face", "faces")} found. They still have to be sorted into groups.`),
+      missing > 50 && d.faces ? h("p", { class: "dim" }, `${count(missing, "photo is", "photos are")} not scanned for faces yet.`) : null,
+      d.hidden.length ? h("details", {}, h("summary", {}, count(d.hidden.length, "hidden person", "hidden people")), h("div", { class: "people" }, ...d.hidden.map(card))) : null));
   },
   async care() {
     const c = await api("care"), b = c.backup;
@@ -210,6 +235,13 @@ const draw = {
         o.undone ? h("span", { class: "dim" }, "Undone") : o.undoable ? h("button", { class: "btn", onclick: () => confirmUndo(o) }, "Undo") : null)))));
   },
 };
+function renamePerson(p) {
+  const input = h("input", { class: "field", value: p.name, required: true });
+  const form = h("form", {}, h("h1", {}, "Rename"), h("label", {}, h("span", {}, "Use an existing name to join two people into one"), input),
+    h("div", { class: "end" }, h("button", { type: "button", class: "btn", onclick: () => dialog.close() }, "Cancel"), h("button", { class: "main-btn" }, "Save")));
+  form.onsubmit = act(async e => { e.preventDefault(); const r = await api("rename_person", { id: p.id, name: input.value }); dialog.close(); go("people", r.id); });
+  dialog.replaceChildren(form); dialog.showModal();
+}
 function confirmUndo(o) {
   dialog.replaceChildren(h("h1", {}, "Undo this?"), h("p", {}, o.summary), h("p", { class: "dim" }, "The files go back to where they were."),
     h("div", { class: "end" }, h("button", { class: "btn", onclick: () => dialog.close() }, "Cancel"), h("button", { class: "main-btn", onclick: act(async () => { dialog.close(); await api("undo", { id: o.id }); poll(); }) }, "Undo")));

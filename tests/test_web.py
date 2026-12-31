@@ -22,6 +22,9 @@ def site(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "APP_DIR", tmp_path / "home")
     monkeypatch.setattr(config, "DB_FILE", tmp_path / "home" / "library.db")
     monkeypatch.setattr(config, "SETTINGS_FILE", tmp_path / "home" / "settings.json")
+    from photovault.ai import paths as ai_paths
+    monkeypatch.setattr(ai_paths, "AI_DB", tmp_path / "home" / "ai" / "ai.db")
+    monkeypatch.setattr(ai_paths, "FACE_CROPS", tmp_path / "home" / "ai" / "facecrops")
     from photovault.web import server
     lib = tmp_path / "Library"
     photo(str(lib / "a.jpg"), "2019:07:10 12:00:00")
@@ -142,3 +145,52 @@ def test_only_one_job_runs_and_errors_are_reported(site):
     app.jobs.start("bad", lambda c, p, x: 1 / 0)
     app.jobs.thread.join(10)
     assert app.jobs.state["error"] and not app.jobs.state["running"]
+
+
+# ---------- people ----------
+@pytest.fixture
+def faces(site):
+    """a.jpg and b.jpg show person group 1, c.jpg shows group 2 (4 faces each)."""
+    from photovault.ai import store
+    ask, app, conn, lib = site
+    ai = store.connect()
+    for name, h, cl in (("a.jpg", "ha", 1), ("b.jpg", "hb", 1), ("c.jpg", "hc", 2)):
+        ai.execute("INSERT INTO seen(path,size,mtime,hash) VALUES (?,1,1,?)", (str(lib / name), h))
+        ai.executemany("INSERT INTO face(hash,score,emb,cluster) VALUES (?,?,x'00',?)", [(h, .9, cl)] * 4)
+    ai.commit()
+    return ask, ai, conn
+
+
+def test_name_a_group_and_find_the_photos(faces):
+    ask, ai, conn = faces
+    d = ask("/api/people")[1]
+    assert [g["cluster"] for g in d["groups"]] == [1, 2] and d["scanned"] == 3 and d["photos"] == 4
+    assert ask("/api/name_group", "POST", {"cluster": 1, "name": " Sam "})[1] == {"faces": 8}
+    d = ask("/api/people")[1]
+    assert [(p["name"], p["photos"]) for p in d["people"]] == [("Sam", 2)] and len(d["groups"]) == 1
+    got = ask(f"/api/person?id={d['people'][0]['id']}")[1]["files"]
+    names = {r["name"] for r in conn.execute(f"SELECT name FROM files WHERE id IN ({','.join(map(str, got))})")}
+    assert names == {"a.jpg", "b.jpg"}
+    assert ask("/api/name_group", "POST", {"cluster": 2, "name": " "})[0].status == 400
+
+
+def test_hidden_person_is_kept_apart_and_can_come_back(faces):
+    from photovault.ai import people
+    ask, ai, conn = faces
+    pid = ask("/api/hide_group", "POST", {"cluster": 2})[1]["id"]
+    d = ask("/api/people")[1]
+    assert d["people"] == [] and [p["id"] for p in d["hidden"]] == [pid] and [g["cluster"] for g in d["groups"]] == [1]
+    # still known to the scanner, so new faces of the same person are recognised and stay hidden
+    assert ai.execute("SELECT COUNT(*) FROM face WHERE person_id=? AND rejected=0", (pid,)).fetchone()[0] == 4
+    assert people.parse_query(ai, d["hidden"][0]["name"])[0] == []
+    ask("/api/hide_person", "POST", {"id": pid, "hidden": False})
+    assert [p["id"] for p in ask("/api/people")[1]["people"]] == [pid]
+
+
+def test_rename_to_an_existing_name_joins_people(faces):
+    ask, ai, conn = faces
+    for cl, n in ((1, "Sam"), (2, "Samuel")):
+        ask("/api/name_group", "POST", {"cluster": cl, "name": n})
+    pid = {p["name"]: p["id"] for p in ask("/api/people")[1]["people"]}
+    assert ask("/api/rename_person", "POST", {"id": pid["Samuel"], "name": "sam"})[1]["id"] == pid["Sam"]
+    assert [(p["name"], p["photos"]) for p in ask("/api/people")[1]["people"]] == [("Sam", 3)]
