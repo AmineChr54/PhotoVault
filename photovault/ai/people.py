@@ -94,6 +94,20 @@ def person_paths(conn, pid: int) -> list:
         "SELECT DISTINCT s.path FROM face f JOIN seen s ON s.hash=f.hash WHERE f.person_id=? AND f.rejected=0", (pid,))]
 
 
+def hidden_paths(conn) -> set:
+    """Photos with a hidden person in them, so that memories don't bring them up."""
+    return {r["path"] for r in conn.execute(
+        "SELECT DISTINCT s.path FROM person p JOIN face f ON f.person_id=p.id JOIN seen s ON s.hash=f.hash "
+        "WHERE p.hidden=1 AND f.rejected=0")}
+
+
+def in_photo(conn, path: str) -> list:
+    """The named people in one photo, without hidden ones."""
+    return [dict(r) for r in conn.execute(
+        "SELECT DISTINCT p.id, p.name FROM seen s JOIN face f ON f.hash=s.hash JOIN person p ON p.id=f.person_id "
+        "WHERE s.path=? AND f.rejected=0 AND p.hidden=0 ORDER BY p.name", (path,))]
+
+
 def person_faces(conn, pid: int, limit=8):
     return [r["id"] for r in conn.execute(
         "SELECT id FROM face WHERE person_id=? AND rejected=0 ORDER BY manual DESC, score DESC LIMIT ?", (pid, limit))]

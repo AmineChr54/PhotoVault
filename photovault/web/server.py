@@ -153,14 +153,20 @@ class App:
         return rows
 
     def periods(self, _q):
-        return {"periods": periods.listing(self.conn)}
+        """Life as periods, plus this day in earlier years. Covers carry their file version for the preview address."""
+        def cover(x):
+            r = self.file_row(x["cover"]) if x["cover"] else None
+            return {**x, "v": file_version(r) if r else None}
+        return {"periods": [cover(p) for p in periods.listing(self.conn)],
+                "today": [cover(d) for d in periods.on_this_day(self.conn, without=people.hidden_paths(self.ai))]}
 
     def item(self, q):
         r = self.file_row(q["id"])
         if not r:
             raise LookupError("not found")
         keys = ("id", "name", "path", "size", "kind", "camera", "width", "height", "date_taken", "date_src")
-        return {**{k: r[k] for k in keys}, "exists": os.path.exists(r["path"])}
+        return {**{k: r[k] for k in keys}, "exists": os.path.exists(r["path"]), "caption": marks.caption(self.conn, r["id"]),
+                "people": people.in_photo(self.ai, r["path"])}
 
     def care(self, _q):
         s, c = self.settings, self.conn
@@ -341,7 +347,14 @@ class App:
     def send_note(self, b):
         pictures = [base64.b64decode(p, validate=True) for p in b.get("pictures") or []]
         voice = base64.b64decode(b["voice"], validate=True) if b.get("voice") else None
-        return {"id": feedback.save(b.get("text"), b.get("page") or "", __version__, pictures, voice)}
+        about = None
+        if b.get("about"):
+            r = self._chosen(b["about"])[0]
+            about = {k: r[k] for k in ("path", "date_taken", "date_src", "camera", "size", "mtime")}
+        return {"id": feedback.save(b.get("text"), b.get("page") or "", __version__, pictures, voice, about)}
+
+    def caption(self, b):
+        return {"caption": marks.set_caption(self.conn, self._chosen(b)[0]["id"], b.get("text"))}
 
     def remove_note(self, b):
         feedback.remove(b.get("id"))
@@ -355,7 +368,7 @@ class App:
 GET = {"timeline", "periods", "item", "care", "job", "people", "person", "notes"}
 POST = {"save_period", "remove_period", "cover", "reveal", "scan", "backup", "undo", "cancel", "classic",
         "name_group", "hide_group", "hide_person", "rename_person", "send_note", "remove_note",
-        "mark", "set_date", "set_aside", "copy_to"}
+        "mark", "set_date", "set_aside", "copy_to", "caption"}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -402,7 +415,7 @@ class Handler(BaseHTTPRequestHandler):
             if parts[0] in ("thumb", "file") and len(parts) == 2:
                 row = self.app.file_row(parts[1])
                 if row and parts[0] == "thumb":
-                    p = thumbs.get(row)
+                    p = thumbs.get(row, q.get("s", ""))
                     if p:
                         with open(p, "rb") as f:
                             keep = q.get("v") == str(file_version(row))

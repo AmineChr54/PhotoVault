@@ -1,4 +1,4 @@
-"""What the user decided about single photos: favourite, hidden, corrected date.
+"""What the user decided about single photos: favourite, hidden, corrected date, caption.
 
 Only the index knows this; the files are never changed. The key is size and modified time (to 1/100 s) instead of the
 path, so a mark survives moving, renaming and a rebuilt index. The time is cut off, not rounded, because exFAT disks do
@@ -37,6 +37,20 @@ def mark(conn, ids, **what) -> None:
         conn.executemany(f"INSERT INTO marks(key, {name}) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET {name}=excluded.{name}",
                          [(k, int(bool(value))) for k in keys])
     conn.commit()
+
+
+def set_caption(conn, file_id, text) -> str:
+    """What the user wrote about a photo. Empty removes it. Returns the text as saved."""
+    text = str(text or "").strip()[:2000]
+    conn.execute("INSERT INTO marks(key, caption) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET caption=excluded.caption",
+                 (_keys(conn, [file_id])[0], text or None))
+    conn.commit()
+    return text
+
+
+def caption(conn, file_id) -> str:
+    r = conn.execute(f"SELECT m.caption FROM files JOIN marks m ON m.key={KEY} WHERE files.id=?", (int(file_id),)).fetchone()
+    return (r["caption"] if r else None) or ""
 
 
 def _parse(value) -> dt.datetime:

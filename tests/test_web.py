@@ -391,3 +391,39 @@ def test_copy_goes_on_after_one_missing_photo(tmp_path):
     (tmp_path / "out").mkdir()
     r = export.copy_to([str(tmp_path / "gone.jpg"), str(tmp_path / "b.jpg")], str(tmp_path / "out"))
     assert (r["exported"], r["failed"]) == (1, 1) and os.listdir(tmp_path / "out") == ["b.jpg"]
+
+
+def test_caption_people_and_feedback_about_one_photo(site):
+    from photovault.core import feedback
+    ask, app, conn, lib = site
+    pid = _ids(ask, conn)["a.jpg"]
+    assert ask("/api/caption", "POST", {"lib": ask.lib, "ids": [pid], "text": "Last day of school"})[1] == {"caption": "Last day of school"}
+    d = ask(f"/api/item?id={pid}")[1]
+    assert (d["caption"], d["people"]) == ("Last day of school", [])
+    r, _ = ask("/api/send_note", "POST", {"text": "This date is wrong", "about": {"lib": ask.lib, "ids": [pid]}})
+    assert r.status == 200
+    note = feedback.listing()[-1]
+    assert note["photo"]["path"].endswith("a.jpg") and note["photo"]["date_taken"].startswith("2019-07-10")
+    assert ask("/api/send_note", "POST", {"text": "x", "about": {"lib": "old", "ids": [pid]}})[0].status == 400
+
+
+def test_memories_leave_out_hidden_people(site):
+    import datetime as dt
+    from photovault.ai import store
+    ask, app, conn, lib = site
+    now = dt.date.today()
+    old = f"{now.year - 4}{now.isoformat()[4:]}"  # four years ago also exists on a 29 February
+    pid = _ids(ask, conn)["a.jpg"]
+    ask("/api/set_date", "POST", {"lib": ask.lib, "ids": [pid], "date": old})
+    today = ask("/api/periods")[1]["today"]
+    assert [(x["day"], x["years"], x["cover"]) for x in today] == [(old, 4, pid)] and today[0]["v"]
+    ai = store.connect()
+    who = ai.execute("INSERT INTO person(name, hidden) VALUES ('Sam', 1)").lastrowid
+    ai.execute("INSERT INTO face(hash, emb, person_id) VALUES ('h', x'00', ?)", (who,))
+    path = conn.execute("SELECT path FROM files WHERE id=?", (pid,)).fetchone()[0]
+    ai.execute("INSERT INTO seen(path, hash) VALUES (?, 'h')", (path,))
+    ai.commit()
+    assert ask("/api/periods")[1]["today"] == [] and ask(f"/api/item?id={pid}")[1]["people"] == []
+    ai.execute("UPDATE person SET hidden=0")
+    ai.commit()
+    assert [p["name"] for p in ask(f"/api/item?id={pid}")[1]["people"]] == ["Sam"] and len(ask("/api/periods")[1]["today"]) == 1

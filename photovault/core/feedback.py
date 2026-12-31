@@ -26,9 +26,10 @@ def _ext(data: bytes, allowed) -> str:
     return ext
 
 
-def save(text: str, page: str = "", version: str = "", pictures=(), voice: bytes | None = None) -> str:
+def save(text: str, page: str = "", version: str = "", pictures=(), voice: bytes | None = None,
+         photo: dict | None = None) -> str:
     text = str(text or "").strip()
-    if not text and not pictures and not voice:
+    if not text and not pictures and not voice:  # the photo alone says nothing about what is wrong
         raise ValueError("Write something, paste a screenshot or record a message first")
     files = [(f"screenshot-{i}{_ext(b, PICTURES)}", b) for i, b in enumerate(pictures, 1)]
     if voice:
@@ -41,7 +42,7 @@ def save(text: str, page: str = "", version: str = "", pictures=(), voice: bytes
             f.write(data)
     # Written last: a note without it was cut off half way and is not listed.
     with open(os.path.join(d, "note.json"), "w", encoding="utf-8") as f:
-        json.dump({"text": text, "page": str(page)[:200], "version": version, "ts": time.time(),
+        json.dump({"text": text, "page": str(page)[:200], "version": version, "ts": time.time(), "photo": photo,
                    "files": [n for n, _ in files]}, f, ensure_ascii=False, indent=1)
     return nid
 

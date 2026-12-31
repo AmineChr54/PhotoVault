@@ -48,6 +48,23 @@ def set_cover(conn, period_id, file_id) -> None:
     conn.commit()
 
 
+def on_this_day(conn, today=None, without=frozenset()) -> list:
+    """Photos taken on this day of the year in earlier years, newest year first: day, years ago, count and a cover.
+    `without` are paths to leave out, for example photos of people the user has hidden."""
+    today = today or dt.date.today()
+    days = {}
+    for r in conn.execute(f"SELECT id, path, kind, camera, date_taken FROM files WHERE {DATED} AND substr(date_taken,6,5)=? "
+                          "AND date_taken<? ORDER BY date_taken", (today.strftime("%m-%d"), today.isoformat())):
+        if r["path"] not in without:
+            days.setdefault(r["date_taken"][:10], []).append(r)
+    out = []
+    for day, rows in sorted(days.items(), reverse=True):
+        # A photo from a camera says more about the day than a screenshot or a forwarded picture.
+        best = [r for r in rows if r["kind"] == "image" and r["camera"]] or [r for r in rows if r["kind"] == "image"] or rows
+        out.append({"day": day, "years": today.year - int(day[:4]), "count": len(rows), "cover": best[len(best) // 2]["id"]})
+    return out
+
+
 def _range(p):
     return p["first_day"], (p["last_day"] or "9999-12-31") + " 99"
 
