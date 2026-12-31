@@ -19,6 +19,7 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 - Added docs/USER_GUIDE.md (linked from the README).
 
 ### Fixed
+- Dates (#41): random numbers in Snapchat names are no longer read as dates, video times are local instead of UTC, World of Warcraft screenshots get the date from their name, and file times count in folders where they proved reliable. Re-reading dates keeps hashes, health results and dates set by hand.
 - Grouping faces takes seconds instead of minutes on a library with thousands of faces.
 - Backup no longer reports "ok" when a source folder is missing (#30): the run is marked "incomplete", names the folder and does not count as the last backup; with no usable source it refuses to run. The Backup page and verify also name missing folders and library folders the backup does not cover. The same holds for a folder that drops out during the run, is suddenly empty or can't be read: its existing backup is left alone.
 - Only one job runs at a time across all Photo Vault windows. Every move is journaled before it happens, moves between drives are verified before the original is removed, and an undo that could not move some files can be pressed again (#31).

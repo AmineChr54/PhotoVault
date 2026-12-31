@@ -1,6 +1,7 @@
 """Find when a photo/video was taken.
 
 Order of trust: EXIF (photos) -> MP4/MOV header (videos) -> date in the filename -> file modified time.
+All dates are local time. MP4 headers and Pixel names (PXL_...) are in UTC and are converted.
 """
 import datetime as dt
 import os
@@ -16,7 +17,8 @@ _FULL = re.compile(
 )
 _DAY = re.compile(r"(?<!\d)((?:19|20)\d{2})[-_.]?(\d{2})[-_.]?(\d{2})(?!\d)")
 _EPOCH_MS = re.compile(r"(?<!\d)(1[2-9]\d{11})(?!\d)")  # 13-digit unix ms, 2008..2033
-_EPOCH_S = re.compile(r"(?<!\d)(1[2-9]\d{8})(?!\d)")  # 10-digit unix seconds
+_EPOCH_S = re.compile(r"(1[2-9]\d{8})")  # 10-digit unix seconds, only as the whole name: Snapchat-1301239521 is random
+_WOW = re.compile(r"WoWScrnShot_(\d{2})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})")  # month, day, year
 
 _MP4_EPOCH = dt.datetime(1904, 1, 1)
 _MIN_YEAR = 1990
@@ -35,6 +37,13 @@ def _mk(y, mo, d, h=0, mi=0, s=0):
     return v if _valid(v) else None
 
 
+def _utc_to_local(d: dt.datetime) -> dt.datetime:
+    try:
+        return d.replace(tzinfo=dt.timezone.utc).astimezone().replace(tzinfo=None)
+    except (OSError, OverflowError, ValueError):
+        return d
+
+
 def parse_exif_date(value) -> dt.datetime | None:
     if not value or not isinstance(value, str):
         return None
@@ -46,18 +55,22 @@ def parse_exif_date(value) -> dt.datetime | None:
 
 def from_filename(name: str) -> dt.datetime | None:
     stem = os.path.splitext(name)[0]
+    m = _WOW.match(stem)
+    if m:
+        mo, d, y, *clock = m.groups()
+        return _mk("20" + y, mo, d, *clock)
     m = _FULL.search(stem)
     if m:
         v = _mk(*m.groups())
         if v:
-            return v
+            return _utc_to_local(v) if stem.startswith("PXL_") else v
     m = _DAY.search(stem)
     if m:
         v = _mk(*m.groups())
         if v:
             return v
     for rx, div in ((_EPOCH_MS, 1000), (_EPOCH_S, 1)):
-        m = rx.search(stem)
+        m = rx.search(stem) if rx is _EPOCH_MS else rx.fullmatch(stem)
         if m:
             try:
                 v = dt.datetime.fromtimestamp(int(m.group(1)) / div)
@@ -69,7 +82,7 @@ def from_filename(name: str) -> dt.datetime | None:
 
 
 def mp4_created(path: str) -> dt.datetime | None:
-    """Read creation time from the 'mvhd' atom of MP4/MOV/3GP files."""
+    """Read creation time (UTC) from the 'mvhd' atom of MP4/MOV/3GP files."""
     try:
         with open(path, "rb") as f:
             f.seek(0, 2)
@@ -141,13 +154,18 @@ def image_info(path: str):
 
 
 def best_date(path: str, kind: str, mtime: float, exif_when=None):
-    """Return (datetime, source) where source is exif/video/filename/mtime."""
+    """Return (datetime, source) where source is exif/video/filename/mtime. (The scanner adds "file" for file times
+    it found to be reliable, and "manual" is a date set by the user.)"""
     if exif_when:
         return exif_when, "exif"
     if kind == "video" and path.lower().endswith((".mp4", ".mov", ".m4v", ".3gp")):
         v = mp4_created(path)
         if v:
-            return v, "video"
+            stem = os.path.splitext(os.path.basename(path))[0]
+            named = from_filename(stem + ".x") if _FULL.search(stem) else None
+            if named and abs(named - v) <= dt.timedelta(hours=14):
+                return named, "video"  # same moment, and the name has the local time of the place itself
+            return _utc_to_local(v), "video"
     v = from_filename(os.path.basename(path))
     if v:
         return v, "filename"

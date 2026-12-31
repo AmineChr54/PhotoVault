@@ -3,10 +3,10 @@ import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from . import config, dates, db
+from . import config, dates, db, marks
 
 BATCH = 400
-INDEX_VERSION = 2
+INDEX_VERSION = 3
 
 
 def _noop(*a):
@@ -81,7 +81,9 @@ def scan(settings, progress=_noop, cancel=None, conn=None) -> dict:
                 name=excluded.name, ext=excluded.ext, kind=excluded.kind, size=excluded.size,
                 mtime=excluded.mtime, date_taken=excluded.date_taken, date_src=excluded.date_src,
                 camera=excluded.camera, width=excluded.width, height=excluded.height,
-                seen=excluded.seen, hash=NULL, dhash=NULL, health=NULL"""
+                seen=excluded.seen, hash=CASE WHEN {same} THEN hash END, dhash=CASE WHEN {same} THEN dhash END,
+                health=CASE WHEN {same} THEN health END""".format(
+        same="files.size=excluded.size AND abs(files.mtime-excluded.mtime)<1")  # re-read for its date only
     done = 0
     with ThreadPoolExecutor(max_workers=8) as pool:
         for i in range(0, len(todo), BATCH):
@@ -96,11 +98,22 @@ def scan(settings, progress=_noop, cancel=None, conn=None) -> dict:
             progress(done, len(todo), f"Reading photo info {done:,}/{len(todo):,}")
 
     removed = conn.execute("DELETE FROM files WHERE seen IS NULL OR seen<>?", (stamp,)).rowcount
+    trust_file_times(conn)
+    marks.apply_dates(conn)
     db.set_meta(conn, "last_scan", time.time())
     db.set_meta(conn, "index_version", INDEX_VERSION)
     conn.commit()
     return {"total": len(found), "new_or_changed": len(todo), "removed": removed,
             "seconds": round(time.time() - t0, 1)}
+
+
+def trust_file_times(conn) -> None:
+    """A file's modified time usually says nothing, because copying changes it. But in a folder where it matches the
+    camera date of (nearly) every photo that has one, it survived, and is a good date for the others there."""
+    conn.execute("UPDATE files SET date_src='mtime' WHERE date_src='file'")
+    tops = conn.execute("""SELECT root, top FROM files WHERE date_src IN ('exif','video') GROUP BY root, top
+        HAVING COUNT(*)>=20 AND AVG(abs(mtime - CAST(strftime('%s', date_taken, 'utc') AS REAL)) < 86400)>=0.95""").fetchall()
+    conn.executemany("UPDATE files SET date_src='file' WHERE root=? AND top=? AND date_src='mtime'", [tuple(t) for t in tops])
 
 
 def index_paths(paths, settings, conn) -> None:
@@ -117,3 +130,4 @@ def index_paths(paths, settings, conn) -> None:
     sql = """INSERT OR REPLACE INTO files(path, root, rel, top, name, ext, kind, size, mtime, date_taken,
              date_src, camera, width, height, seen) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
     conn.executemany(sql, (_meta(it, roots) + (stamp,) for it in items))
+    marks.apply_dates(conn)
