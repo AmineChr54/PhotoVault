@@ -1,13 +1,14 @@
 """What the user decided about single photos: favourite, hidden, corrected date.
 
 Only the index knows this; the files are never changed. The key is size and modified time (to 1/100 s) instead of the
-path, so a mark survives moving, renaming and a rebuilt index. `trusted` remembers that this file's modified time was
+path, so a mark survives moving, renaming and a rebuilt index. The time is cut off, not rounded, because exFAT disks do
+the same. `trusted` remembers that this file's modified time was
 found to be its real date."""
 import datetime as dt
 
 from . import hashing
 
-KEY = "(files.size || '|' || CAST(ROUND(files.mtime * 100) AS INTEGER))"
+KEY = "(files.size || '|' || CAST(files.mtime * 100 + 0.00005 AS INTEGER))"
 HIDDEN = f"{KEY} IN (SELECT key FROM marks WHERE hidden=1)"  # SQL condition on files
 
 
