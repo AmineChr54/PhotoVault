@@ -142,7 +142,7 @@ def _comments(f, size) -> bytes:
         while pos + 4 <= size:
             f.seek(pos)
             ff, kind, n = struct.unpack(">BBH", f.read(4))
-            if ff != 0xFF or kind in (0xD9, 0xDA):
+            if ff != 0xFF or kind in (0xD9, 0xDA) or n < 2:  # end, or damaged
                 break
             if kind == 0xFE:
                 out += f.read(n - 2) + b"\n"
@@ -162,7 +162,7 @@ def read_marker(path) -> Marker | None:
         size = os.fstat(f.fileno()).st_size
         try:
             m = _MARKER.search(_comments(f, size))
-        except struct.error:  # damaged
+        except (struct.error, ValueError, OverflowError):  # damaged
             return None
     return Marker(m[1].decode(), int(m[2]), int(m[3]) == size) if m else None
 

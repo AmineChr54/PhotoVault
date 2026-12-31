@@ -127,6 +127,7 @@ CREATE TABLE IF NOT EXISTS lightened (
     state TEXT NOT NULL DEFAULT 'moving'
 );
 CREATE INDEX IF NOT EXISTS ix_lightened_key ON lightened(key);
+CREATE INDEX IF NOT EXISTS ix_lightened_original ON lightened(orig_hash);
 CREATE INDEX IF NOT EXISTS ix_lightened_stage ON lightened(stage);
 CREATE INDEX IF NOT EXISTS ix_lightened_qpath ON lightened(qpath);
 CREATE TABLE IF NOT EXISTS lighten_kept (hash TEXT PRIMARY KEY, why TEXT NOT NULL);

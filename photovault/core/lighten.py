@@ -252,7 +252,8 @@ def summary(conn) -> dict:
     originals still in quarantine (waiting_files); only once they are emptied from there the space is really free."""
     a = conn.execute(f"""SELECT COUNT(*), COALESCE(SUM(l.orig_size - files.size), 0) FROM files
                          JOIN (SELECT key, MAX(orig_size) AS orig_size FROM lightened GROUP BY key) l ON l.key={marks.KEY}""").fetchone()
-    b = conn.execute("SELECT COUNT(*), COALESCE(SUM(orig_size), 0) FROM lightened WHERE state='in'").fetchone()
+    b = conn.execute("SELECT COUNT(*), COALESCE(SUM(orig_size), 0) FROM lightened WHERE state='in' "
+                     "AND qpath IN (SELECT qpath FROM quarantine WHERE state='in')").fetchone()
     return {"files": a[0], "saved": a[1], "waiting_files": b[0], "waiting": b[1],
             "kept": conn.execute("SELECT COUNT(*) FROM lighten_kept").fetchone()[0]}
 

@@ -1,6 +1,7 @@
 """Swapping originals for lighter copies, on generated files only. The "external drive" is a folder that is said to be on
 another disk."""
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -1084,3 +1085,30 @@ def test_import_reads_a_full_copy_again_before_the_last_original_may_go(env):
     os.utime(b, (T, T))
     r = importer.import_folder(env.conn, env.s, str(phone), "Phone")
     assert (r["copied"], r["already"]) == (1, 0)
+
+
+def test_damaged_files_never_stop_the_marker_search(env):
+    """An empty comment block in a JPEG once stopped every scan."""
+    good = env.add("good.jpg")
+    data = read(good)
+    (env.lib / "bad.jpg").write_bytes(data[:2] + b"\xff\xfe\x00\x00" + data[2:])
+    assert scanner.scan(env.s, conn=env.conn) and env.row(env.lib / "bad.jpg") and env.row(good)
+    env.run()
+    light = read(good)
+    rnd, box = random.Random(4), b"\x00\x00\x00\x18ftypisom" + bytes(12) + b"\x00\x00\x00\x40moov\x00\x00\x00\x38udta" + bytes(48)
+    for name, whole in (("x.jpg", light), ("x.mp4", box)):
+        p = env.tmp / name
+        for _ in range(400):
+            d = bytearray(whole[:rnd.choice([5, 30, 400, len(whole)])])
+            for _ in range(rnd.randrange(1, 9)):
+                d[rnd.randrange(min(len(d), 900))] = rnd.choice([0, 1, 2, 0xFE, 0xFF, rnd.randrange(256)])
+            p.write_bytes(d)
+            originals.read_marker(p)  # any answer is fine, an exception is not
+
+
+def test_only_originals_in_this_quarantine_count_as_waiting(env):
+    env.add()
+    env.run()
+    assert lighten.summary(env.conn)["waiting_files"] == 1
+    env.conn.execute("DELETE FROM quarantine")  # like rows that came from another PC's index
+    assert lighten.summary(env.conn)["waiting_files"] == 0
