@@ -117,7 +117,7 @@ function speakInto(note) {
     rec.ondataavailable = e => parts.push(e.data);
     rec.onstop = act(async () => {
       stream.getTracks().forEach(t => t.stop()); rec = null; b.classList.remove("rec"); if (!note.isConnected) return; const hint = note.placeholder;
-      b.disabled = true; note.placeholder = "Writing it down. This takes a few seconds.";
+      b.disabled = true; note.placeholder = "Writing it down. This can take half a minute.";
       try { const { text } = await api("say", { voice: await asBase64(new Blob(parts, { type: "audio/webm" })) }); if (!note.isConnected) return; if (!text) throw new Error("Nothing was understood"); note.value = `${note.value} ${text}`.trim(); note.dispatchEvent(new Event("change")); }
       finally { b.disabled = false; note.placeholder = hint; }
     });
