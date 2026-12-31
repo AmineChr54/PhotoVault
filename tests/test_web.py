@@ -3,12 +3,13 @@ import gzip
 import http.client
 import json
 import os
+import sys
 import time
 
 import pytest
 from PIL import Image
 
-from photovault.core import config, db, periods, scanner
+from photovault.core import config, db, periods, places, scanner
 
 
 def photo(path, date=None, color=(90, 120, 200)):
@@ -534,7 +535,24 @@ def test_spoken_caption(site, monkeypatch):
     sound = {"voice": base64.b64encode(b"sound").decode()}
     monkeypatch.setattr(speech, "available", lambda: False)
     assert ask("/api/say", "POST", sound)[0].status == 400
-    used = []
     monkeypatch.setattr(speech, "available", lambda: True)
-    monkeypatch.setattr(speech, "transcribe", lambda paths: used.extend(paths) or ["[en] Our first snow"])
-    assert ask("/api/say", "POST", sound)[1] == {"text": "Our first snow"} and not os.path.exists(used[0])
+    monkeypatch.setattr(speech, "PYTHON", sys.executable)
+    monkeypatch.setattr(speech, "CODE", "import sys; print('[en] ' + sys.stdin.buffer.read().decode() + ' heard')")
+    assert ask("/api/say", "POST", sound)[1] == {"text": "sound heard"}
+
+
+def test_a_failing_map_does_not_fail_the_scan(site, monkeypatch):
+    ask, app, conn, lib = site
+    monkeypatch.setattr(places, "update", lambda *a: (_ for _ in ()).throw(OSError("no city file")))
+    ask("/api/scan", "POST", {})
+    done = finish(app)
+    assert not done["error"] and done["result"]["places_failed"]
+
+
+def test_series_needs_the_photo_that_stays(series):
+    ask, app, conn, lib = series
+    now, s = ask("/api/timeline")[1]["version"], ask("/api/suggestions")[1]["series"][0]
+    go = [i for i in s["ids"] if i != s["best"]]
+    os.remove(conn.execute("SELECT path FROM files WHERE id=?", (s["best"],)).fetchone()[0])  # in Explorer, not scanned yet
+    r, d = ask("/api/set_aside", "POST", {"ids": go, "lib": now, "suggested": True})
+    assert r.status == 400 and "should stay" in d["error"] and len(os.listdir(lib)) == 6

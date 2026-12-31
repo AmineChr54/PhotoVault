@@ -260,7 +260,7 @@ class App:
         return self._start("Saving the edited photo", fn)
 
     def say(self, b):
-        """A spoken caption as text. It is not saved yet, the user sees it first."""
+        """A spoken caption as text. The page puts it into the caption field."""
         return {"text": speech.text_of(base64.b64decode(b["voice"], validate=True))}
 
     def care(self, _q):
@@ -364,6 +364,11 @@ class App:
             was = self.found[2] if self.found else {}
             if any(was.get(r["id"]) != (r["path"], r["size"], r["mtime"]) for r in rows):
                 raise LookupError("The library has changed since these suggestions were made. Look again.")
+            ids = {r["id"] for r in rows}
+            for s in self.found[0]:  # what is said to stay has to be there
+                rest = [i for i in s["ids"] if i not in ids]
+                if rest and len(rest) < len(s["ids"]) and not any((r := self.file_row(i)) and unchanged(r) for i in rest):
+                    raise LookupError("The photo that should stay is not there any more. Look for new photos first.")
 
         def fn(c, p, x):
             items = [(r["path"], None) for r in rows if unchanged(r)]
@@ -399,7 +404,13 @@ class App:
         # Settings are read when the job really starts, not when it was asked for.
         def fn(c, p, x):
             r = scanner.scan(self.settings, p, x, conn=c)
-            return {**r, "places": places.update(c, p, x)["found"]}
+            try:
+                places.update(c, p, x)
+            except InterruptedError:
+                raise
+            except Exception:  # the photos are in the library already, only the map misses the new ones
+                r = {**r, "places_failed": True}
+            return r
         return self._start("Looking for new photos", fn)
 
     def backup(self, _b):

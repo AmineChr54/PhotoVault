@@ -59,6 +59,7 @@ draw.spot = async () => {
 };
 
 /* ---------- tidying up: suggestions, the user decides ---------- */
+const chosen = new Map();  // what the user decided on the near-identical page, by photo and file version
 let looked = false;  // starts by itself once, not again after Stop
 draw.tidy = async kind => {
   const here = view; await load(); const d = await api("suggestions"); if (view !== here) return;  // in this order, see server.suggestions
@@ -88,13 +89,13 @@ function series(list, at) {
   const later = () => { decide.replaceChildren(h("button", { class: "main-btn", disabled: !going.size, onclick: () => setAside({ ids: [...going], lib: version }) }, `Set aside ${count(going.size, "photo", "photos")}`)); decide.hidden = !list.length; };
   const block = s => {
     const ids = s.ids, sec = h("section", { class: "same" });
-    ids.forEach(i => { if (i !== s.best && !lib.favorite[at.get(i)]) going.add(i); });
+    ids.forEach(i => { const ix = at.get(i); if (chosen.get(`${i}:${lib.v[ix]}`) ?? (i !== s.best && !lib.favorite[ix])) going.add(i); });
     const tl = { items: ids.map(i => at.get(i)), scrollToItem() {} }, day = lib.day[at.get(ids[0])];
     sec.append(h("div", { class: "top" }, h("h2", {}, day ? dayName(day) : "No date"), h("button", { class: "btn", onclick: act(async () => { await api("keep", { ids, lib: version, series: true }); ids.forEach(i => going.delete(i)); view.busy = true; sec.remove(); later(); }) }, "Keep all")),
       h("div", { class: "shots" }, ...ids.map((i, n) => {
         const img = h("img", { src: thumb(i, lib.v[at.get(i)], "m"), alt: "" }), tag = h("b"), fig = h("figure");
         const show = () => { const out = going.has(i);  fig.className = out ? "out" : ""; tag.textContent = i === s.best ? "Best" : out ? "Goes" : "Stays"; pick.setAttribute("aria-pressed", out); };
-        const pick = h("button", { "aria-label": `Photo ${n + 1} of ${ids.length}: set aside or keep`, onclick: () => { going.has(i) ? going.delete(i) : going.add(i); view.busy = true; show(); later(); } }, img, tag);
+        const pick = h("button", { "aria-label": `Photo ${n + 1} of ${ids.length}: set aside or keep`, onclick: () => { going.has(i) ? going.delete(i) : going.add(i); chosen.set(`${i}:${lib.v[at.get(i)]}`, going.has(i)); view.busy = true; show(); later(); } }, img, tag);
         shows.set(i, show); fig.append(pick, ico("grow", "See it large", () => openViewer(tl, n, img)), h("figcaption", {}, s.reasons[i] || "")); show(); return fig;
       })));
     return sec;
@@ -117,9 +118,10 @@ function speakInto(note) {
     rec.onstop = act(async () => {
       stream.getTracks().forEach(t => t.stop()); rec = null; b.classList.remove("rec"); if (!note.isConnected) return; const hint = note.placeholder;
       b.disabled = true; note.placeholder = "Writing it down. This takes a few seconds.";
-      try { const { text } = await api("say", { voice: await asBase64(new Blob(parts, { type: "audio/webm" })) }); if (!text) throw new Error("Nothing was understood"); note.value = `${note.value} ${text}`.trim(); note.dispatchEvent(new Event("change")); }
+      try { const { text } = await api("say", { voice: await asBase64(new Blob(parts, { type: "audio/webm" })) }); if (!note.isConnected) return; if (!text) throw new Error("Nothing was understood"); note.value = `${note.value} ${text}`.trim(); note.dispatchEvent(new Event("change")); }
       finally { b.disabled = false; note.placeholder = hint; }
     });
+    const mine = rec, gone = setInterval(() => { if (mine.state === "inactive") clearInterval(gone); else if (!note.isConnected) mine.stop(); }, 200);  // photo closed: microphone off
     rec.start(); b.classList.add("rec"); toast("Listening. Press again when you are done.");
   }));
   return b;

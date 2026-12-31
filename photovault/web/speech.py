@@ -2,16 +2,18 @@
 %LOCALAPPDATA%\\PhotoVault\\speech (faster-whisper with the medium model); nothing is sent anywhere."""
 import os
 import subprocess
-import tempfile
 
 PYTHON = os.path.join(os.environ.get("LOCALAPPDATA", ""), "PhotoVault", "speech", "Scripts", "python.exe")
 CODE = """
-import sys
+import io, sys
 from faster_whisper import WhisperModel
 m = WhisperModel("medium", device="cpu", compute_type="int8", cpu_threads=6, local_files_only=True)
-for p in sys.argv[1:]:
-    parts, info = m.transcribe(p, vad_filter=True)
-    print(f"[{info.language}] " + " ".join(s.text.strip() for s in parts), flush=True)
+for p in sys.argv[1:] or [io.BytesIO(sys.stdin.buffer.read())]:
+    try:
+        parts, info = m.transcribe(p, vad_filter=True)
+        print(f"[{info.language}] " + " ".join(s.text.strip() for s in parts), flush=True)
+    except Exception:  # one bad recording does not stop the others
+        print("[?] ", flush=True)
 """
 
 
@@ -19,23 +21,25 @@ def available() -> bool:
     return os.path.isfile(PYTHON)
 
 
+def _run(args, sound=None) -> list[str]:
+    try:
+        r = subprocess.run([PYTHON, "-I", "-X", "utf8", "-c", CODE, *args], input=sound, capture_output=True,
+                           stdin=subprocess.DEVNULL if sound is None else None, timeout=600 * max(1, len(args)),
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError("Speech to text took too long") from e
+    if r.returncode:
+        raise RuntimeError("Speech to text failed: " + (r.stderr.decode("utf-8", "replace").strip().splitlines() or ["unknown"])[-1])
+    return r.stdout.decode("utf-8", "replace").splitlines()
+
+
 def transcribe(paths) -> list[str]:
     """One line per recording, starting with the language: "[en] Our first snow"."""
-    r = subprocess.run([PYTHON, "-I", "-X", "utf8", "-c", CODE, *paths], capture_output=True, text=True, encoding="utf-8",
-                       timeout=600, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    if r.returncode:
-        raise RuntimeError("Speech to text failed: " + (r.stderr.strip().splitlines() or ["unknown"])[-1])
-    return r.stdout.splitlines()
+    return _run(paths)
 
 
 def text_of(sound: bytes) -> str:
-    """The words in one recording, without the language mark. The recording is removed again."""
+    """The words in one recording, without the language mark. The recording is never written to disk."""
     if not available():
         raise ValueError("Speech to text is not set up on this PC")
-    fd, p = tempfile.mkstemp(suffix=".webm")
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(sound)
-        return (transcribe([p]) or [""])[0].partition("] ")[2].strip()
-    finally:
-        os.remove(p)
+    return (_run([], sound) or [""])[0].partition("] ")[2].strip()

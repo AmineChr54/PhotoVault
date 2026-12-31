@@ -248,7 +248,12 @@ async function setMark(sel, key, on, quiet) {
   clearPicks(); if (viewer.hidden) view.redraw?.(); else shown.dirty = true;
   if (key === "hidden" && !quiet) toast(on ? `${count(ids.length, "item", "items")} hidden. Find them with the filter Hidden.` : `${count(ids.length, "item is", "items are")} back`, "Undo", act(() => setMark(sel, key, !on, true)));
 }
-async function reload() { const y = main.scrollTop; clearPicks(); lib = null; await route(); main.scrollTop = y; }
+let reloading = 0;
+async function reload() {  // until the page is drawn again its tiles mean positions in the old list, so nothing can be clicked
+  const y = main.scrollTop; clearPicks(); lib = null; reloading++; main.inert = true;
+  try { await route(); } finally { if (!--reloading) main.inert = false; }
+  main.scrollTop = y;
+}
 function changeDate(sel) {
   const ids = sel.ids, days = ids.map(id => lib.day[lib.id.indexOf(id)]).filter(Boolean).sort(), many = ids.length > 1 && days.length > 0, undated = ids.length - days.length;
   const day = h("input", { class: "field", type: "date", required: true, value: days[0] }), shift = h("input", { type: "radio", name: "how", checked: many }), same = h("input", { type: "radio", name: "how", checked: !many });
