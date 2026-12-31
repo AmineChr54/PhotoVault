@@ -255,3 +255,21 @@ def test_open_only_starts_photos_and_videos(site, monkeypatch):
     assert ask("/api/reveal", "POST", {"id": ids["run.bat"], "open": True})[0].status == 400 and not opened
     assert ask("/api/reveal", "POST", {"id": ids["a.jpg"], "open": True})[0].status == 200
     assert [os.path.basename(p) for p in opened] == ["a.jpg"]
+
+
+def test_feedback_is_saved_listed_and_removed(site, tmp_path, monkeypatch):
+    import base64
+    from photovault.core import feedback
+    monkeypatch.setattr(config, "APP_DIR", tmp_path / "home")
+    ask, app, conn, lib = site
+    shot, voice = b"\x89PNG\r\n\x1a\n" + os.urandom(3 << 20), b"\x1a\x45\xdf\xa3voice"  # larger than other requests may be
+    body = {"text": "Bigger", "page": "photos", "pictures": [base64.b64encode(shot).decode()], "voice": base64.b64encode(voice).decode()}
+    r, d = ask("/api/send_note", "POST", body)
+    assert r.status == 200
+    folder = os.path.join(feedback.folder(), d["id"])
+    assert open(os.path.join(folder, "screenshot-1.png"), "rb").read() == shot
+    n = ask("/api/notes")[1]["notes"][0]
+    assert (n["text"], n["files"], n["voice"]) == ("Bigger", 2, True)
+    assert ask("/api/remove_note", "POST", {"id": "../.."})[0].status == 400
+    assert ask("/api/remove_note", "POST", {"id": d["id"]})[0].status == 200 and not os.path.exists(folder)
+    assert ask("/api/send_note", "POST", {"text": ""})[0].status == 400

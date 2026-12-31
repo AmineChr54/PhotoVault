@@ -264,6 +264,59 @@ function editPeriod(p) {
   form.onsubmit = act(async e => { e.preventDefault(); await api("save_period", { id: p?.id, name: name.value, first_day: a.value, last_day: b.value || null, kind: kind.value }); dialog.close(); go("periods"); });
   dialog.replaceChildren(form); dialog.showModal();
 }
+/* ---------- feedback: text, pasted screenshots, a voice message; stays on this PC ---------- */
+const asBase64 = blob => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result.split(",")[1]); r.onerror = () => no(new Error("That could not be read")); r.readAsDataURL(blob); });
+async function writeFeedback() {
+  const pictures = [], page = location.hash.slice(1) || "periods";
+  let voice = null, recorder = null, tick = 0;
+  const text = h("textarea", { class: "field", rows: 5, "aria-label": "Your feedback", placeholder: "What should be different? Ctrl+V adds a screenshot." });
+  const shots = h("div", { class: "shots" }), sound = h("div", { class: "sound" }), waiting = h("div");
+  const drawShots = () => shots.replaceChildren(...pictures.map((p, i) => h("div", {}, h("img", { src: p.url, alt: `Screenshot ${i + 1}` }),
+    h("button", { type: "button", class: "btn", onclick: () => { pictures.splice(i, 1); drawShots(); } }, "Remove"))));
+  const stopMic = () => { clearInterval(tick); recorder?.stream.getTracks().forEach(t => t.stop()); recorder = null; };
+  const finish = () => new Promise(ok => { if (!recorder) return ok(); recorder.addEventListener("stop", () => ok(), { once: true }); recorder.stop(); });
+  const drawSound = () => sound.replaceChildren(...(recorder
+    ? [h("button", { type: "button", class: "btn", onclick: finish }, "Stop recording"), h("span", { class: "dim", role: "timer" }, "0:00")]
+    : voice ? [h("audio", { controls: true, src: URL.createObjectURL(voice) }), h("button", { type: "button", class: "btn", onclick: () => { voice = null; drawSound(); } }, "Remove")]
+    : [h("button", { type: "button", class: "btn", onclick: record }, "Record voice")]));
+  async function record() {
+    let stream;
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+    catch (e) { return toast(e.name === "NotFoundError" ? "No microphone found" : "The microphone is blocked. Allow it in the Windows privacy settings."); }
+    if (!dialog.open) return stream.getTracks().forEach(t => t.stop());
+    const parts = [], start = Date.now();
+    recorder = new MediaRecorder(stream, { mimeType: "audio/webm;codecs=opus", audioBitsPerSecond: 48000 });
+    recorder.ondataavailable = e => parts.push(e.data);
+    recorder.onstop = () => { voice = new Blob(parts, { type: "audio/webm" }); stopMic(); drawSound(); };
+    recorder.start(); drawSound();
+    tick = setInterval(() => { const s = Math.floor((Date.now() - start) / 1000), t = sound.querySelector("[role=timer]"); if (t) t.textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; }, 250);
+  }
+  const drawWaiting = async () => {
+    const list = (await api("notes")).notes;
+    waiting.replaceChildren(...(list.length ? [h("h2", {}, "Waiting for Claude"), h("div", { class: "rows" }, ...list.map(n => h("div", {}, h("div", {},
+      h("b", {}, n.text || (n.voice ? "Voice message" : "Screenshot")), h("p", {}, [new Date(n.ts * 1000).toLocaleString("en", { day: "numeric", month: "long", hour: "2-digit", minute: "2-digit", hour12: false }), n.files - n.voice ? count(n.files - n.voice, "screenshot", "screenshots") : "", n.voice && n.text ? "voice message" : ""].filter(Boolean).join("  ·  "))),
+      h("button", { type: "button", class: "btn", onclick: act(async () => { await api("remove_note", { id: n.id }); drawWaiting(); }) }, "Delete"))))] : []));
+  };
+  const send = h("button", { class: "main-btn" }, "Save");
+  const form = h("form", { class: "feedback" }, h("h1", {}, "Feedback"), text, shots, sound, h("div", { class: "end" }, h("button", { type: "button", class: "btn", onclick: () => dialog.close() }, "Close"), send), waiting);
+  form.onpaste = e => {
+    const found = [...e.clipboardData.items].filter(i => i.type === "image/png" || i.type === "image/jpeg").map(i => i.getAsFile());
+    if (!found.length) return;
+    e.preventDefault();
+    found.forEach(f => { const r = new FileReader(); r.onload = () => { pictures.push({ blob: f, url: r.result }); drawShots(); }; r.readAsDataURL(f); });
+  };
+  form.onsubmit = act(async e => {
+    e.preventDefault(); send.disabled = true;
+    try {
+      await finish();
+      await api("send_note", { text: text.value, page, pictures: await Promise.all(pictures.map(p => asBase64(p.blob))), voice: voice && await asBase64(voice) });
+      dialog.close(); toast("Saved. Tell Claude that you left feedback.");
+    } finally { send.disabled = false; }
+  });
+  dialog.addEventListener("close", () => { if (recorder) { recorder.onstop = null; recorder.stop(); stopMic(); } }, { once: true });
+  dialog.replaceChildren(form); drawSound(); dialog.showModal(); text.focus(); await drawWaiting();
+}
+$("#feedback").onclick = act(writeFeedback);
 async function load(force) { if (!lib || force) lib = await api("timeline"); }
 
 /* ---------- running job ---------- */
