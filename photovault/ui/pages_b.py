@@ -302,7 +302,10 @@ class BackupPage(Page):
         else:
             parts.append(f"<span style='color:{BAD}'>● {msg}</span> - plug in your external disk")
         if missing:
-            parts.append(f"<span style='color:{WARN}'>Not found (skipped): {', '.join(missing)}</span>")
+            parts.append(f"<span style='color:{WARN}'>Not found, will NOT be backed up: {', '.join(missing)}</span>")
+        uncovered = backup.uncovered_roots(s)
+        if uncovered:
+            parts.append(f"<span style='color:{WARN}'>Library folders not in this backup: {', '.join(uncovered)}</span>")
         self.status.setText("<br>".join(parts))
 
     def refresh_history(self):
@@ -350,7 +353,7 @@ class BackupPage(Page):
                           f"{len(s['removed']):,} to archive" for s in p["sources"])
             big_result(self.result, f"Next backup: {p['new']:,} new files, {p['changed']:,} changed, {p['removed']:,} "
                                     f"moved to the archive · {human(p['bytes'])} to copy.{per}",
-                       WARN if p["new"] + p["changed"] + p["removed"] else GOOD)
+                       WARN if p["new"] + p["changed"] + p["removed"] or p["missing_sources"] else GOOD)
             self.result.setTextFormat(Qt.RichText)
 
         ok, msg = backup.target_ready(self.ctx.settings)
@@ -386,7 +389,11 @@ class BackupPage(Page):
 
         def done(v):
             bad = len(v["missing"]) + len(v["different"])
-            if bad == 0:
+            if v["missing_sources"] or not v["checked"] and not bad:
+                big_result(self.result, "✖ Not verified: " + (f"folder not found: {', '.join(v['missing_sources'])}"
+                                                              if v["missing_sources"] else "there were no files to check"), BAD)
+                self.details.hide()
+            elif bad == 0:
                 big_result(self.result, f"✔ Backup verified ({'contents' if full else 'names and sizes'}): "
                                         f"all {v['checked']:,} files are on the backup and match.", GOOD)
                 self.details.hide()

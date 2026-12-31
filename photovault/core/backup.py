@@ -53,8 +53,27 @@ def dest_for(settings, source):
     return os.path.join(settings.backup_target, os.path.basename(source.rstrip("\\/")))
 
 
+def missing_sources(settings) -> list:
+    """Backup source folders that are not there right now (moved, renamed, drive unplugged)."""
+    return [s for s in settings.backup_sources if not os.path.isdir(s)]
+
+
+def uncovered_roots(settings) -> list:
+    """Library folders (and the organized folder) that no backup source includes."""
+    def norm(p):
+        return os.path.normcase(os.path.abspath(p)).rstrip("\\/") + os.sep
+    sources = [norm(s) for s in settings.backup_sources]
+    out = []
+    for root in [*settings.library_roots, settings.organized_root]:
+        if root and os.path.isdir(root) and not any(norm(root).startswith(s) for s in sources) \
+                and norm(root) not in [norm(o) for o in out]:
+            out.append(root)
+    return out
+
+
 def plan(settings, progress=_noop, cancel=None) -> dict:
-    result = {"sources": [], "new": 0, "changed": 0, "removed": 0, "bytes": 0}
+    result = {"sources": [], "new": 0, "changed": 0, "removed": 0, "bytes": 0,
+              "missing_sources": missing_sources(settings), "uncovered": uncovered_roots(settings)}
     for src in settings.backup_sources:
         if not os.path.isdir(src):
             continue
@@ -79,8 +98,12 @@ def run(conn, settings, progress=_noop, cancel=None) -> dict:
     ok, msg = target_ready(settings)
     if not ok:
         raise RuntimeError(msg)
-    os.makedirs(settings.backup_target, exist_ok=True)
+    if not settings.backup_sources:
+        raise RuntimeError("No folders to back up - add one under Backup")
     p = plan(settings, progress, cancel)
+    if not p["sources"]:
+        raise RuntimeError("Nothing was backed up - folder not found: " + ", ".join(p["missing_sources"]))
+    os.makedirs(settings.backup_target, exist_ok=True)
     free = shutil.disk_usage(settings.backup_target).free
     if p["bytes"] > free - 512 * 1024**2:
         raise RuntimeError(f"Not enough space on the backup disk: need {p['bytes'] / 1024**3:.1f} GB, "
@@ -164,7 +187,12 @@ def run(conn, settings, progress=_noop, cancel=None) -> dict:
         status = f"failed: {e}"
         error_list.append(str(e))
         errors += 1
-    if status == "ok" and errors:
+    if p["missing_sources"]:
+        errors += len(p["missing_sources"])
+        error_list[:0] = [f"Folder not found, not backed up: {m}" for m in p["missing_sources"]]
+    if status == "ok" and p["missing_sources"]:
+        status = "incomplete"  # never "ok", and last_backup stays as it was
+    elif status == "ok" and errors:
         status = "done with errors"
     conn.execute("UPDATE backups SET ts_end=?, copied=?, updated=?, archived=?, bytes=?, errors=?, status=? "
                  "WHERE id=?", (time.time(), copied, updated, archived, done_bytes, errors, status, bid))
@@ -175,6 +203,7 @@ def run(conn, settings, progress=_noop, cancel=None) -> dict:
     conn.commit()
     return {"copied": copied, "updated": updated, "archived": archived, "errors": errors,
             "error_list": error_list[:200], "bytes": done_bytes, "status": status,
+            "missing_sources": p["missing_sources"], "uncovered": p["uncovered"],
             "seconds": round(time.time() - t0)}
 
 
@@ -232,7 +261,8 @@ def verify(settings, full=False, progress=_noop, cancel=None) -> dict:
             checked += 1
             if full and i % 50 == 0:
                 progress(i, len(items), f"Checking file contents {i:,}/{len(items):,}")
-    return {"checked": checked, "missing": missing, "different": different, "extra": extra, "full": full}
+    return {"checked": checked, "missing": missing, "different": different, "extra": extra, "full": full,
+            "missing_sources": missing_sources(settings), "uncovered": uncovered_roots(settings)}
 
 
 def restore(settings, backup_path: str) -> str:

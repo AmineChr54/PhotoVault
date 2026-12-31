@@ -225,6 +225,40 @@ def test_backup_refuses_missing_drive(env):
         backup.run(conn, s)
 
 
+def test_backup_with_missing_source_is_never_ok(env):
+    s, conn, lib, org, tmp = env
+    write(str(org / "a.jpg"), b"A")
+    gone = str(tmp / "Gone")
+    s.backup_sources = [str(org), gone]
+    r = backup.run(conn, s)
+    assert r["copied"] == 1  # the folder that exists is still backed up
+    assert r["status"] == "incomplete" and r["errors"] == 1
+    assert r["missing_sources"] == [gone] and gone in r["error_list"][0]
+    assert db.get_meta(conn, "last_backup") is None
+    assert backup.history(conn)[0]["status"] == "incomplete"
+    assert backup.verify(s)["missing_sources"] == [gone]
+
+
+def test_backup_with_no_usable_source_is_refused(env):
+    s, conn, lib, org, tmp = env
+    for sources in ([str(tmp / "Gone")], []):
+        s.backup_sources = sources
+        with pytest.raises(RuntimeError):
+            backup.run(conn, s)
+    assert db.get_meta(conn, "last_backup") is None and len(backup.history(conn)) == 0
+
+
+def test_backup_names_library_folders_it_does_not_cover(env):
+    s, conn, lib, org, tmp = env
+    write(str(org / "a.jpg"), b"A")
+    write(str(lib / "b.jpg"), b"B")
+    assert backup.run(conn, s)["uncovered"] == [str(lib)]
+    s.backup_sources = [str(tmp)]  # a parent folder covers everything below it
+    assert backup.uncovered_roots(s) == []
+    s.backup_sources = [str(tmp / "Lib")]  # a name that only starts the same does not
+    assert backup.uncovered_roots(s) == [str(lib), str(org)]
+
+
 # ---------- import ----------
 def test_import_skips_existing_and_verifies(env):
     s, conn, lib, org, tmp = env
