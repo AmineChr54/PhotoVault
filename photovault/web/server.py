@@ -16,11 +16,15 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
+from PIL import Image
+
 from .. import __version__
-from ..core import backup, config, db, export, feedback, joblock, journal, marks, periods, quarantine, scanner
+from ..core import (backup, bestshot, config, db, edits, export, feedback, joblock, journal, junk, marks, periods, places,
+                    quarantine, scanner)
 from ..ai import paths as ai_paths
 from ..ai import people, store
-from . import thumbs
+from . import speech, thumbs
+from .search import Encoder, Search
 
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8"}
@@ -48,7 +52,7 @@ class Jobs:
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.state = {"running": False, "title": "", "done": 0, "total": 0, "text": "", "error": "", "result": None}
+        self.state = {"n": 0, "running": False, "title": "", "done": 0, "total": 0, "text": "", "error": "", "result": None}
         self.cancel = threading.Event()
         self.thread = None
         self.closed = False
@@ -67,7 +71,9 @@ class Jobs:
             if self.state["running"] or self.closed:
                 return False
             self.cancel = threading.Event()
-            self.state = {"running": True, "title": title, "done": 0, "total": 0, "text": "", "error": "", "result": None}
+            # n counts the jobs, so the page also notices one that was over before it asked
+            self.state = {"n": self.state["n"] + 1, "running": True, "title": title, "done": 0, "total": 0, "text": "", "error": "",
+                          "result": None}
             self.thread = threading.Thread(target=self._run, args=(fn,), daemon=True)
             self.thread.start()
         return True
@@ -96,6 +102,9 @@ class App:
 
     def __init__(self):
         self.seen = ("", {})  # what the page was last given: its version, and id -> (path, size, modified time)
+        self.found = None  # the last tidy-up suggestions
+        self.encoder = Encoder()
+        self.finder = Search(self.encoder, places)
         self.pick_folder = lambda: None  # the window puts its folder dialog here
         self.token = secrets.token_urlsafe(24)
         self.jobs = Jobs()
@@ -166,7 +175,93 @@ class App:
             raise LookupError("not found")
         keys = ("id", "name", "path", "size", "kind", "camera", "width", "height", "date_taken", "date_src")
         return {**{k: r[k] for k in keys}, "exists": os.path.exists(r["path"]), "caption": marks.caption(self.conn, r["id"]),
-                "people": people.in_photo(self.ai, r["path"])}
+                "people": people.in_photo(self.ai, r["path"]), "speech": speech.available(),
+                "place": self._place(r["id"]), "editable": r["kind"] == "image" and edits.editable(r["path"])}
+
+    def _place(self, file_id):
+        p = places.place(self.conn, file_id)
+        return places.label(p["city"] or p["region"], p["country"]) if p and p["country"] else ""
+
+    def search(self, q):
+        return self.finder.search(self.conn, self.ai, str(q.get("q", ""))[:300])
+
+    def hints(self, _q):
+        """What can be typed into the search box."""
+        return {"people": [p["name"] for p in people.persons(self.ai)[:12]],
+                "places": [p["name"].split(",")[0] for p in places.names(self.conn) if p["kind"] == "city"][:10],
+                "periods": [p["name"] for p in self.conn.execute("SELECT name FROM periods ORDER BY first_day DESC LIMIT 10")]}
+
+    def map(self, _q):
+        return {"points": places.points(self.conn)}
+
+    # ----- tidying up: suggestions only, the user decides
+    def find_suggestions(self, _b):
+        def fn(c, p, x):
+            # taken first: whatever changes while this runs is left out later
+            was = {r[0]: tuple(r)[1:] for r in c.execute("SELECT id, path, size, mtime FROM files")}
+            ai = store.connect()
+            try:
+                faces, tags = {}, {}
+                for r in ai.execute("SELECT s.path, f.x1, f.y1, f.x2, f.y2, f.score FROM face f JOIN seen s ON s.hash=f.hash WHERE f.rejected=0"):
+                    faces.setdefault(r[0], []).append(tuple(r)[1:])
+                for r in ai.execute("SELECT s.path, t.name FROM photo_tag x JOIN tag t ON t.id=x.tag_id JOIN seen s ON s.hash=x.hash "
+                                    "WHERE x.rejected=0 AND t.kind='thing'"):
+                    tags.setdefault(r[0], set()).add(r[1])
+            finally:
+                ai.close()
+            series, kinds = bestshot.find(c, p, x, faces), junk.find(c, tags, p, x)
+            ids = {i for s in series for i in s["ids"]} | {i for k in kinds for i in k["ids"]}
+            self.found = (series, kinds, {i: was[i] for i in ids if i in was})
+            return {"series": len(series), "kinds": len(kinds)}
+        return self._start("Looking for photos you may not need", fn)
+
+    def suggestions(self, _q):
+        """The last result, without files that changed, moved, or were hidden or marked as favourite since then. The page
+        has to load the timeline before this, so that set_aside notices an id that means another file by now."""
+        if not self.found:
+            return {"ready": False, "series": [], "kinds": []}
+        series, kinds, was = self.found
+        same, free = set(), set()
+        for r in self.conn.execute(f"SELECT id, path, size, mtime, {marks.HIDDEN} AS hidden, {junk.LOOKED_AFTER} AS kept FROM files"):
+            if was.get(r["id"]) == (r["path"], r["size"], r["mtime"]):
+                if not r["hidden"]:
+                    same.add(r["id"])
+                if not r["kept"]:
+                    free.add(r["id"])
+        return {"ready": True, "series": [s for s in series if all(i in same for i in s["ids"])],
+                "kinds": [{**k, "ids": left} for k in kinds if (left := [i for i in k["ids"] if i in free])]}
+
+    def keep(self, b):
+        """Don't suggest these again: a whole series, or single photos of the other kinds."""
+        ids = [r["id"] for r in self._chosen(b)]
+        (bestshot if b.get("series") else junk).keep(self.conn, ids)
+        if self.found:
+            series, kinds, was = self.found
+            gone = set(ids)
+            self.found = ([s for s in series if not (b.get("series") and gone >= set(s["ids"]))],
+                          kinds if b.get("series") else [{**k, "ids": [i for i in k["ids"] if i not in gone]} for k in kinds], was)
+        return {}
+
+    # ----- edits: always a second file, the original is only read
+    def auto_edit(self, b):
+        with Image.open(self._chosen(b)[0]["path"]) as img:
+            img.draft("RGB", (1200, 1200))
+            img.thumbnail((1200, 1200))
+            return edits.auto(img)
+
+    def save_edit(self, b):
+        r, edit = self._chosen(b)[0], edits.check(b.get("edit"))
+
+        def fn(c, p, x):
+            now = c.execute("SELECT path, size, mtime FROM files WHERE id=?", (r["id"],)).fetchone()
+            if not now or tuple(now) != (r["path"], r["size"], r["mtime"]) or not unchanged(r):
+                raise LookupError("The photo has changed. Open it again.")
+            return {"edited": os.path.basename(edits.save_copy(c, self.settings, r["id"], edit))}
+        return self._start("Saving the edited photo", fn)
+
+    def say(self, b):
+        """A spoken caption as text. The page puts it into the caption field."""
+        return {"text": speech.text_of(base64.b64decode(b["voice"], validate=True))}
 
     def care(self, _q):
         s, c = self.settings, self.conn
@@ -265,6 +360,15 @@ class App:
 
     def set_aside(self, b):
         rows = self._chosen(b)
+        if b.get("suggested"):  # ids from the tidy-up pages must still be the files the suggestion was about
+            was = self.found[2] if self.found else {}
+            if any(was.get(r["id"]) != (r["path"], r["size"], r["mtime"]) for r in rows):
+                raise LookupError("The library has changed since these suggestions were made. Look again.")
+            ids = {r["id"] for r in rows}
+            for s in self.found[0]:  # what is said to stay has to be there
+                rest = [i for i in s["ids"] if i not in ids]
+                if rest and len(rest) < len(s["ids"]) and not any((r := self.file_row(i)) and unchanged(r) for i in rest):
+                    raise LookupError("The photo that should stay is not there any more. Look for new photos first.")
 
         def fn(c, p, x):
             items = [(r["path"], None) for r in rows if unchanged(r)]
@@ -298,7 +402,16 @@ class App:
 
     def scan(self, _b):
         # Settings are read when the job really starts, not when it was asked for.
-        return self._start("Looking for new photos", lambda c, p, x: scanner.scan(self.settings, p, x, conn=c))
+        def fn(c, p, x):
+            r = scanner.scan(self.settings, p, x, conn=c)
+            try:
+                places.update(c, p, x)
+            except InterruptedError:
+                raise
+            except Exception:  # the photos are in the library already, only the map misses the new ones
+                r = {**r, "places_failed": True}
+            return r
+        return self._start("Looking for new photos", fn)
 
     def backup(self, _b):
         return self._start("Backing up", lambda c, p, x: backup.run(c, self.settings, p, x))
@@ -365,10 +478,11 @@ class App:
         return {}
 
 
-GET = {"timeline", "periods", "item", "care", "job", "people", "person", "notes"}
+GET = {"timeline", "periods", "item", "care", "job", "people", "person", "notes", "search", "hints", "map", "suggestions"}
 POST = {"save_period", "remove_period", "cover", "reveal", "scan", "backup", "undo", "cancel", "classic",
         "name_group", "hide_group", "hide_person", "rename_person", "send_note", "remove_note",
-        "mark", "set_date", "set_aside", "copy_to", "caption"}
+        "mark", "set_date", "set_aside", "copy_to", "caption", "find_suggestions", "keep", "auto_edit",
+        "save_edit", "say"}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -429,6 +543,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not crop.is_file():
                     return self._send(404)
                 return self._send(200, crop.read_bytes(), "image/jpeg", [("Cache-Control", "max-age=604800")])
+            if parts == ["outline"]:  # land and borders for the map
+                return self._send(200, places.outline(), "application/json", [("Content-Encoding", "gzip"), ("Cache-Control", "max-age=604800")])
             name = parts[0] or "index.html"
             ext = os.path.splitext(name)[1]
             if len(parts) == 1 and re.fullmatch(r"[a-z]+\.(html|css|js)", name) and os.path.isfile(os.path.join(STATIC, name)):
@@ -444,7 +560,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         size = int(self.headers.get("Content-Length") or 0)
-        if size > (MAX_FEEDBACK if self.path == "/api/send_note" and self._allowed() else MAX_BODY):
+        if size > (MAX_FEEDBACK if self.path in ("/api/send_note", "/api/say") and self._allowed() else MAX_BODY):
             self.close_connection = True
             return self._send(413)
         raw = self.rfile.read(size)
@@ -459,7 +575,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(getattr(self.app, name)(body))
         except sqlite3.OperationalError:
             self._json({"error": "Photo Vault is busy. Try again in a moment."}, 503)
-        except (LookupError, ValueError, TypeError, OSError) as e:
+        except (LookupError, ValueError, TypeError, OSError, RuntimeError, sqlite3.Error) as e:
             self._json({"error": str(e)}, 400)
 
     def _file(self, path):

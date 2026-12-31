@@ -1,5 +1,5 @@
 """Persistent worker: JSON lines on stdin -> JSON lines on stdout. Keeps SigLIP and the embedding matrix
-loaded so searches take milliseconds. Commands: search, recluster, events, assign, stats, reload, index."""
+loaded so searches take milliseconds. Commands: search, encode, recluster, events, assign, stats, reload, index."""
 import json
 import sys
 import threading
@@ -50,6 +50,7 @@ def main():
 
     handlers = {
         "search": do_search,
+        "encode": lambda r: {"vec": sig().encode_text([r["text"]])[0].tolist()},
         "stats": lambda r: store.stats(conn),
         "reload": lambda r: (state["ix"].reload(), {"photos": len(state["ix"].hashes)})[1],
         "recluster": lambda r: {"clusters": people.recluster(conn)},

@@ -36,7 +36,7 @@ class SigLIP:
     MAXLEN = 64
 
     def __init__(self, prefer_gpu=True):
-        self.vision = session(paths.SIGLIP / "onnx" / "vision_model.onnx", prefer_gpu)
+        self._vision = None
         self._text = None
         self._tok = None
         self.prefer_gpu = prefer_gpu
@@ -46,6 +46,13 @@ class SigLIP:
         a = np.asarray(im, dtype=np.float32) / 255.0
         a = (a - 0.5) / 0.5
         return a.transpose(2, 0, 1)
+
+    @property
+    def vision(self):
+        """Loaded on first use: a search only needs the text part."""
+        if self._vision is None:
+            self._vision = session(paths.SIGLIP / "onnx" / "vision_model.onnx", self.prefer_gpu)
+        return self._vision
 
     def encode_images(self, batch: np.ndarray) -> np.ndarray:
         out = self.vision.run(["pooler_output"], {"pixel_values": batch})[0]

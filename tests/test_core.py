@@ -146,6 +146,16 @@ def test_similar_photos(env):
     assert groups[0]["files"][0]["name"] == "big.jpg"  # highest resolution suggested as keeper
 
 
+def test_an_edited_copy_never_replaces_its_original(env):
+    s, conn, lib, org, tmp = env
+    make_jpg(str(lib / "a.jpg"), size=(1200, 900), pattern=True, exif_date="2022:02:02 02:02:02")
+    with Image.open(lib / "a.jpg") as im:
+        im.save(lib / "a (edited 2).jpg", quality=99, exif=im.getexif())
+    assert os.path.getsize(lib / "a (edited 2).jpg") > os.path.getsize(lib / "a.jpg")
+    scanner.scan(s, conn=conn)
+    assert [f["name"] for f in dupes.similar_groups(conn, s)[0]["files"]] == ["a.jpg", "a (edited 2).jpg"]
+
+
 # ---------- organize ----------
 def test_organize_plan_apply_undo(env):
     s, conn, lib, org, tmp = env

@@ -15,6 +15,7 @@ def main():
 
     def fresh():
         """After the window is up: look for new photos, then build missing previews."""
+        threading.Thread(target=lambda: app.finder.load(app.ai), daemon=True).start()  # so the first search is quick
         app.scan({})
         if app.jobs.thread:
             app.jobs.thread.join()
@@ -30,6 +31,8 @@ def main():
     finally:
         stop.set()
         app.jobs.close()
+        app.encoder.close()
+        app.finder.close()
         srv.shutdown()
 
 

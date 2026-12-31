@@ -4,6 +4,11 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 
 ## Unreleased
 ### Added
+- Search (#47): type what you remember, such as a person, a place, a time ("last summer", "May 2023") or what is in the picture. Everything runs on this PC. `/` or Ctrl+F opens it. Finding by what a picture shows needs the AI features.
+- Map (#47): photos with a location on a world map that works offline, and the place in the details of each photo. City names from GeoNames, outlines from Natural Earth.
+- Tidy up (#47): suggestions for near-identical photos (with the best one marked), screenshots, documents, blurry or blank pictures, forwarded pictures and very short videos. Nothing is moved until you choose, and what you keep is not suggested again.
+- Simple edits (#47): light, contrast, warmth, colour, turn, mirror, straighten and crop with a live preview. The result is a second photo, the original stays as it is.
+- Spoken captions (#47): say it instead of typing, turned into text on this PC if speech to text is set up.
 - New look (#45): dark olive, pictures from edge to edge, controls that float above them and a new shutter icon. A photo grows out of its place and shrinks back, zooming moves every photo to its new spot, photos lean towards the pointer and glow in their own colour. Windows' setting for less motion is respected.
 - On this day (#45): the start page opens with photos from this day in earlier years. Hidden photos and photos of hidden people are left out.
 - Every photo has a details panel (#45) with date and where it comes from, camera, size, folder and people, a caption, and feedback about exactly this photo.
@@ -23,6 +28,10 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 - Added docs/USER_GUIDE.md (linked from the README).
 
 ### Fixed
+- Pressing Delete right after a photo was opened while the list was reloading could set aside a neighbouring photo (it could be brought back). Such a click now does nothing (#47).
+- Similar photos: an edited copy is no longer preferred over its original (#47).
+- Jobs that finish at once now always report their result (#47).
+- The AI setup installs two packages that were missing (#47).
 - Dates (#41): random numbers in Snapchat names are no longer read as dates, video times are local instead of UTC, World of Warcraft screenshots get the date from their name, and file times count in folders where they proved reliable. Re-reading dates keeps hashes, health results and dates set by hand.
 - Grouping faces takes seconds instead of minutes on a library with thousands of faces.
 - Backup no longer reports "ok" when a source folder is missing (#30): the run is marked "incomplete", names the folder and does not count as the last backup; with no usable source it refuses to run. The Backup page and verify also name missing folders and library folders the backup does not cover. The same holds for a folder that drops out during the run, is suddenly empty or can't be read: its existing backup is left alone.

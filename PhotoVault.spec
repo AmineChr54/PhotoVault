@@ -5,7 +5,7 @@ a = Analysis(
     ['run.pyw'],
     pathex=[],
     binaries=[],
-    datas=[('icon.ico', '.'), ('icon-256.png', '.'), ('docs/USER_GUIDE.md', 'docs'), ('CHANGELOG.md', '.'), ('photovault/web/static', 'photovault/web/static'), ('photovault', 'worker_src/photovault'), ('requirements-ai.txt', 'worker_src'), ('constraints.txt', 'worker_src')],
+    datas=[('icon.ico', '.'), ('icon-256.png', '.'), ('docs/USER_GUIDE.md', 'docs'), ('CHANGELOG.md', '.'), ('photovault/web/static', 'photovault/web/static'), ('photovault/data_geo', 'photovault/data_geo'), ('photovault', 'worker_src/photovault'), ('requirements-ai.txt', 'worker_src'), ('constraints.txt', 'worker_src')],
     hiddenimports=['PySide6.QtSvg', 'clr'],
     hookspath=[],
     hooksconfig={},

@@ -5,3 +5,5 @@ scikit-learn>=1.7
 onnxruntime>=1.20
 huggingface_hub>=1.0
 tokenizers>=0.21
+pillow>=11
+xxhash>=3.5

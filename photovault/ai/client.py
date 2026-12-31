@@ -38,8 +38,12 @@ class AiClient:
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                      text=True, bufsize=1, creationflags=flags)
         threading.Thread(target=self._reader, daemon=True).start()
-        if not self.ready.wait(120):
-            raise RuntimeError("AI worker did not start")
+        for _ in range(480):
+            if self.ready.wait(0.25):
+                return
+            if self.proc.poll() is not None:
+                break
+        raise RuntimeError("AI worker did not start")
 
     def _reader(self):
         for line in self.proc.stdout:
