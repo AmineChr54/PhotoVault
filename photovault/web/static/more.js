@@ -89,12 +89,12 @@ function series(list, at) {
   const later = () => { decide.replaceChildren(h("button", { class: "main-btn", disabled: !going.size, onclick: () => setAside({ ids: [...going], lib: version }) }, `Set aside ${count(going.size, "photo", "photos")}`)); decide.hidden = !list.length; };
   const block = s => {
     const ids = s.ids, sec = h("section", { class: "same" });
-    ids.forEach(i => { const ix = at.get(i); if (chosen.get(`${i}:${lib.v[ix]}`) ?? (i !== s.best && !lib.favorite[ix])) going.add(i); });
+    ids.forEach(i => { const ix = at.get(i); if (!lib.favorite[ix] && (chosen.get(`${i}:${lib.v[ix]}`) ?? i !== s.best)) going.add(i); });
     const tl = { items: ids.map(i => at.get(i)), scrollToItem() {} }, day = lib.day[at.get(ids[0])];
     sec.append(h("div", { class: "top" }, h("h2", {}, day ? dayName(day) : "No date"), h("button", { class: "btn", onclick: act(async () => { await api("keep", { ids, lib: version, series: true }); ids.forEach(i => going.delete(i)); view.busy = true; sec.remove(); later(); }) }, "Keep all")),
       h("div", { class: "shots" }, ...ids.map((i, n) => {
         const img = h("img", { src: thumb(i, lib.v[at.get(i)], "m"), alt: "" }), tag = h("b"), fig = h("figure");
-        const show = () => { const out = going.has(i);  fig.className = out ? "out" : ""; tag.textContent = i === s.best ? "Best" : out ? "Goes" : "Stays"; pick.setAttribute("aria-pressed", out); };
+        const show = () => { const out = going.has(i);  fig.className = out ? "out" : ""; tag.textContent = out ? "Goes" : i === s.best ? "Best" : "Stays"; pick.setAttribute("aria-pressed", out); };
         const pick = h("button", { "aria-label": `Photo ${n + 1} of ${ids.length}: set aside or keep`, onclick: () => { going.has(i) ? going.delete(i) : going.add(i); chosen.set(`${i}:${lib.v[at.get(i)]}`, going.has(i)); view.busy = true; show(); later(); } }, img, tag);
         shows.set(i, show); fig.append(pick, ico("grow", "See it large", () => openViewer(tl, n, img)), h("figcaption", {}, s.reasons[i] || "")); show(); return fig;
       })));

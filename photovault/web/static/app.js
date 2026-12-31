@@ -249,8 +249,9 @@ async function setMark(sel, key, on, quiet) {
   if (key === "hidden" && !quiet) toast(on ? `${count(ids.length, "item", "items")} hidden. Find them with the filter Hidden.` : `${count(ids.length, "item is", "items are")} back`, "Undo", act(() => setMark(sel, key, !on, true)));
 }
 let reloading = 0;
-async function reload() {  // until the page is drawn again its tiles mean positions in the old list, so nothing can be clicked
+async function reload() {  // until the page is drawn again its tiles mean positions in the old list: they become copies that react to nothing
   const y = main.scrollTop; clearPicks(); lib = null; reloading++; main.inert = true;
+  if (!view?.map) { main.replaceChildren(...[...main.childNodes].map(n => n.cloneNode(true))); main.scrollTop = y; }
   try { await route(); } finally { if (!--reloading) main.inert = false; }
   main.scrollTop = y;
 }
