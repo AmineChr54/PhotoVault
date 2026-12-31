@@ -127,7 +127,7 @@ class Timeline {
     const row = h("div", { class: "row", style });
     for (let i = 0; i < b.n; i++) {
       const pos = b.from + i, ix = this.items[pos], day = lib.day[ix];
-      const img = h("img", { alt: "", src: `/thumb/${lib.id[ix]}`, decoding: "async", draggable: "false" });
+      const img = h("img", { alt: "", src: `/thumb/${lib.id[ix]}?v=${lib.v[ix]}`, decoding: "async", draggable: "false" });
       img.onerror = () => img.remove();
       const id = lib.id[ix];
       row.append(h("button", { class: picked.has(id) ? "tile on" : "tile", style: `width:${this.size}px`, "data-pos": pos, "data-id": id,
@@ -176,34 +176,39 @@ function drawPicks() {
   main.querySelectorAll(".tile").forEach(t => t.classList.toggle("on", picked.has(+t.dataset.id)));
   const bar = $("#picks"); bar.hidden = !picked.size; if (!picked.size) return;
   const ids = [...picked], ix = new Map(lib.id.map((id, i) => [id, i])), every = key => ids.every(id => lib[key][ix.get(id)]);
-  const fav = every("favorite"), hid = every("hidden"), b = (label, fn) => h("button", { class: "btn", onclick: act(fn) }, label);
+  const sel = { ids, lib: lib.version }, fav = every("favorite"), hid = every("hidden"), b = (label, fn) => h("button", { class: "btn", onclick: act(fn) }, label);
   bar.replaceChildren(h("b", {}, `${num(ids.length)} selected`),
-    b(fav ? "Not a favourite" : "Favourite", () => setMark(ids, "favorite", !fav)), b(hid ? "Show again" : "Hide", () => setMark(ids, "hidden", !hid)),
-    b("Change date", () => changeDate(ids)), b("Copy to folder", async () => { const r = await api("copy_to", { ids }); if (!r.cancelled) { clearPicks(); poll(); } }),
-    b("Set aside", () => setAside(ids)), b("Cancel", clearPicks));
+    b(fav ? "Not a favourite" : "Favourite", () => setMark(sel, "favorite", !fav)), b(hid ? "Show again" : "Hide", () => setMark(sel, "hidden", !hid)),
+    b("Change date", () => changeDate(sel)), b("Copy to folder", async () => { const r = await api("copy_to", sel); if (!r.cancelled) { clearPicks(); poll(); } }),
+    b("Set aside", () => setAside(sel)), b("Cancel", clearPicks));
 }
-async function setMark(ids, key, on, quiet) {
-  await api("mark", { ids, [key]: on });
+async function setMark(sel, key, on, quiet) {
+  const ids = sel.ids; await api("mark", { ...sel, [key]: on });
   const want = new Set(ids); lib.id.forEach((id, i) => { if (want.has(id)) lib[key][i] = on ? 1 : 0; });
   clearPicks(); if (viewer.hidden) view.redraw?.(); else shown.dirty = true;
-  if (key === "hidden" && !quiet) toast(on ? `${count(ids.length, "item", "items")} hidden. Find them with the filter Hidden.` : `${count(ids.length, "item is", "items are")} back`, "Undo", act(() => setMark(ids, key, !on, true)));
+  if (key === "hidden" && !quiet) toast(on ? `${count(ids.length, "item", "items")} hidden. Find them with the filter Hidden.` : `${count(ids.length, "item is", "items are")} back`, "Undo", act(() => setMark(sel, key, !on, true)));
 }
 async function reload() { const y = main.scrollTop; clearPicks(); lib = null; await route(); main.scrollTop = y; }
-function changeDate(ids) {
-  const days = ids.map(id => lib.day[lib.id.indexOf(id)]).filter(Boolean).sort(), many = ids.length > 1;
+function changeDate(sel) {
+  const ids = sel.ids, days = ids.map(id => lib.day[lib.id.indexOf(id)]).filter(Boolean).sort(), many = ids.length > 1 && days.length > 0, undated = ids.length - days.length;
   const day = h("input", { class: "field", type: "date", required: true, value: days[0] }), shift = h("input", { type: "radio", name: "how", checked: many }), same = h("input", { type: "radio", name: "how", checked: !many });
-  const save = async body => { await api("set_date", { ids, ...body }); dialog.close(); toast(`Date changed for ${count(ids.length, "item", "items")}`); await reload(); };
+  const save = async body => {
+    const r = await api("set_date", { ...sel, ...body }); dialog.close();
+    if (!body.date) { closeViewer(); clearPicks(); return poll(); }
+    toast(`Date changed for ${count(r.count, "item", "items")}` + (r.left ? `. ${num(r.left)} without a date left as they were.` : "")); await reload();
+  };
   const form = h("form", {}, h("h1", {}, "Change date"), h("label", {}, h("span", {}, many ? "The earliest one was taken on" : "Taken on"), day),
-    many && h("div", { class: "choice" }, h("label", {}, shift, " Move the others by the same number of days (the camera's clock was wrong)"), h("label", {}, same, " Give all of them this day")),
+    many && h("div", { class: "choice" }, h("label", {}, shift, " Move the others by the same number of days (the camera's clock was wrong)" + (undated ? `. ${num(undated)} without a date stay as they are.` : "")), h("label", {}, same, " Give all of them this day")),
     h("p", { class: "dim" }, "Only Photo Vault remembers this. The files stay as they are."),
     h("div", { class: "end" }, h("button", { type: "button", class: "btn left", onclick: act(() => save({})) }, "Original date"),
       h("button", { type: "button", class: "btn", onclick: () => dialog.close() }, "Cancel"), h("button", { class: "main-btn" }, "Save")));
   form.onsubmit = act(async e => { e.preventDefault(); await save({ date: day.value, shift: shift.checked }); });
   dialog.replaceChildren(form); dialog.showModal();
 }
-function setAside(ids) {
+function setAside(sel) {
+  const ids = sel.ids;
   dialog.replaceChildren(h("h1", {}, `Set aside ${count(ids.length, "item", "items")}?`), h("p", {}, "They leave your library and wait in quarantine. Nothing is deleted, and Undo in Care brings them back."),
-    h("div", { class: "end" }, h("button", { class: "btn", onclick: () => dialog.close() }, "Cancel"), h("button", { class: "main-btn", onclick: act(async () => { dialog.close(); await api("set_aside", { ids }); closeViewer(); clearPicks(); poll(); }) }, "Set aside")));
+    h("div", { class: "end" }, h("button", { class: "btn", onclick: () => dialog.close() }, "Cancel"), h("button", { class: "main-btn", onclick: act(async () => { dialog.close(); await api("set_aside", sel); closeViewer(); clearPicks(); poll(); }) }, "Set aside")));
   dialog.showModal();
 }
 function drawZoom() { const r = $("#zoom"); if (r) r.value = zoom; }
@@ -219,7 +224,7 @@ addEventListener("keydown", e => {
   if (e.key === "Escape" && picked.size) clearPicks();
   else if (e.ctrlKey && e.key === "a") { e.preventDefault(); view.tl.items.forEach(i => picked.add(lib.id[i])); drawPicks(); }
   else if (e.key === "+" || e.key === "=" || e.key === "-") { e.preventDefault(); view.tl.zoomTo(zoom + (e.key === "-" ? -1 : 1)); }
-  else if (e.key === "Delete" && picked.size) setAside([...picked]);
+  else if (e.key === "Delete" && picked.size) setAside({ ids: [...picked], lib: lib.version });
 });
 
 /* ---------- viewer ---------- */
@@ -243,14 +248,15 @@ function step(d) { if (!shown) return; const p = shown.pos + d; if (p < 0 || p >
 function showItem() {
   const ix = shown.tl.items[shown.pos], id = lib.id[ix], video = lib.video[ix];
   const info = h("p", {}, lib.day[ix] ? dayName(lib.day[ix]) : "No date");
-  const media = video ? h("video", { src: `/file/${id}`, controls: true, autoplay: true, poster: `/thumb/${id}` }) : h("img", { src: `/file/${id}`, alt: "" });
+  const media = video ? h("video", { src: `/file/${id}?v=${lib.v[ix]}`, controls: true, autoplay: true, poster: `/thumb/${id}?v=${lib.v[ix]}` }) : h("img", { src: `/file/${id}?v=${lib.v[ix]}`, alt: "" });
   media.onerror = () => { media.replaceWith(h("span", {}, video ? "This video format can't play here. Use Open." : "This photo can't be shown.")); };
   const cover = view?.period ? h("button", { onclick: act(async () => { await api("cover", { period: view.period, file: id }); toast("Cover changed"); }) }, "Use as cover") : null;
-  const flag = (key, yes, no) => { const b = h("button", { onclick: act(async () => { await setMark([id], key, !lib[key][ix]); b.textContent = lib[key][ix] ? yes : no; }) }, lib[key][ix] ? yes : no); return b; };
+  const sel = { ids: [id], lib: lib.version };
+  const flag = (key, yes, no) => { const b = h("button", { onclick: act(async () => { await setMark(sel, key, !lib[key][ix]); b.textContent = lib[key][ix] ? yes : no; }) }, lib[key][ix] ? yes : no); return b; };
   shown.zoom = null; shown.fav = flag("favorite", "♥ Favourite", "♡ Favourite");
   viewer.replaceChildren(
     h("div", { class: "bar" }, info, cover, shown.fav, flag("hidden", "Show again", "Hide"),
-      h("button", { onclick: () => changeDate([id]) }, "Change date"), h("button", { onclick: () => setAside([id]) }, "Set aside"),
+      h("button", { onclick: () => changeDate(sel) }, "Change date"), h("button", { onclick: () => setAside(sel) }, "Set aside"),
       h("button", { onclick: act(() => api("reveal", { id, open: true })) }, "Open"),
       h("button", { onclick: act(() => api("reveal", { id })) }, "Show in folder"),
       h("button", { onclick: closeViewer }, "Close")),
@@ -259,13 +265,13 @@ function showItem() {
       shown.pos < shown.tl.items.length - 1 && h("button", { class: "side next", "aria-label": "Next", onclick: () => step(1) }, "›")));
   if (!video) zoomable(media, viewer.querySelector(".stage"));
   const next = shown.tl.items[shown.pos + 1];
-  if (next !== undefined && !lib.video[next]) new Image().src = `/file/${lib.id[next]}`;
+  if (next !== undefined && !lib.video[next]) new Image().src = `/file/${lib.id[next]}?v=${lib.v[next]}`;
   api(`item?id=${id}`).then(r => { if (info.isConnected) info.textContent = [r.date_taken && r.date_src !== "mtime" ? `${dayName(r.date_taken)}, ${r.date_taken.slice(11, 16)}` : "No date", r.camera, r.name].filter(Boolean).join("  ·  "); }).catch(() => {});
 }
 addEventListener("keydown", e => {
   if (viewer.hidden || dialog.open) return;
   if (e.key === "+" || e.key === "=") shown.zoom?.(1.4); else if (e.key === "-") shown.zoom?.(1 / 1.4); else if (e.key === "0") shown.zoom?.(0);
-  else if (e.key === "f") shown.fav.click(); else if (e.key === "Delete") setAside([lib.id[shown.tl.items[shown.pos]]]);
+  else if (e.key === "f") shown.fav.click(); else if (e.key === "Delete") setAside({ ids: [lib.id[shown.tl.items[shown.pos]]], lib: lib.version });
   else if (e.key === "Escape") closeViewer(); else if (e.key === "ArrowLeft") step(-1); else if (e.key === "ArrowRight") step(1);
 });
 
@@ -441,7 +447,8 @@ async function load(force) { if (!lib || force) lib = await api("timeline"); }
 function outcome(j) {
   const r = j.result || {};
   if ("restored" in r) return `${count(r.restored, "file", "files")} moved back` + (r.left ? `. ${num(r.left)} could not be moved, for example because they are open. You can press Undo again.` : r.skipped ? `. ${num(r.skipped)} no longer exist.` : "");
-  if ("exported" in r) return `${count(r.exported, "file", "files")} copied to ${r.folder}`;
+  if ("redated" in r) return `${count(r.redated, "original date", "original dates")} back` + (r.skipped ? `. ${num(r.skipped)} could not be reached and kept theirs.` : "");
+  if ("exported" in r) return `${r.exported < r.asked ? `${num(r.exported)} of ` : ""}${count(r.asked, "file", "files")} copied to ${r.folder}`;
   if ("moved" in r) return `${count(r.moved, "file", "files")} set aside` + (r.skipped ? `, ${num(r.skipped)} could not be moved` : "") + ". Undo is in Care.";
   if ("copied" in r) return r.status === "ok" ? `Backup finished: ${count(r.copied + r.updated, "file", "files")} copied` : `Backup ${r.status}. ${(r.error_list || [])[0] || ""}`;
   return `${j.title}: done`;

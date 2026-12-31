@@ -8,8 +8,10 @@ import mimetypes
 import os
 import re
 import secrets
+import sqlite3
 import threading
 import time
+import zlib
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
@@ -25,6 +27,20 @@ TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
 CSP = "default-src 'self'; img-src 'self' data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"
 MAX_BODY = 1 << 20
 MAX_FEEDBACK = 80 << 20  # screenshots and a voice message, as base64
+
+
+def file_version(r) -> int:
+    """Changes when an id means another file or the file changed. Part of the picture addresses, so the browser can
+    never show an old picture for a new id."""
+    return zlib.crc32(f"{r['path']}|{r['size']}|{r['mtime']}".encode("utf-8", "surrogatepass"))
+
+
+def unchanged(r) -> bool:
+    try:
+        st = os.stat(r["path"])
+    except OSError:
+        return False
+    return st.st_size == r["size"] and abs(st.st_mtime - r["mtime"]) < 1
 
 
 class Jobs:
@@ -79,7 +95,7 @@ class App:
     """What the pages can ask for. Every method gets its own connection for the current thread."""
 
     def __init__(self):
-        self.seen = {}  # what the page was last given: id -> (size, modified time)
+        self.seen = ("", {})  # what the page was last given: its version, and id -> (path, size, modified time)
         self.pick_folder = lambda: None  # the window puts its folder dialog here
         self.token = secrets.token_urlsafe(24)
         self.jobs = Jobs()
@@ -103,12 +119,13 @@ class App:
     def timeline(self, _q):
         """The whole library as compact columns, newest first; undated files last."""
         cams, cam_ids = [], {}
-        ids, days, kinds, cam, fav, hid, seen = [], [], [], [], [], [], {}
-        for r in self.conn.execute("SELECT files.id, date_taken, date_src, kind, camera, size, mtime, m.favorite, m.hidden "
+        ids, days, kinds, cam, fav, hid, ver, seen = [], [], [], [], [], [], [], {}
+        for r in self.conn.execute("SELECT files.id, path, date_taken, date_src, kind, camera, size, mtime, m.favorite, m.hidden "
                                    f"FROM files LEFT JOIN marks m ON m.key={marks.KEY} WHERE kind IN ('image','video') "
                                    "ORDER BY (date_src IS NULL OR date_src='mtime'), date_taken DESC, files.id DESC"):
             ids.append(r["id"])
-            seen[r["id"]] = (r["size"], r["mtime"])
+            seen[r["id"]] = (r["path"], r["size"], r["mtime"])
+            ver.append(file_version(r))
             fav.append(r["favorite"] or 0)
             hid.append(r["hidden"] or 0)
             days.append(r["date_taken"][:10] if r["date_taken"] and r["date_src"] not in (None, "mtime") else "")
@@ -118,18 +135,21 @@ class App:
                 cam_ids[c] = len(cams)
                 cams.append(c)
             cam.append(cam_ids[c])
-        self.seen = seen
-        return {"id": ids, "day": days, "video": kinds, "camera": cam, "cameras": cams, "favorite": fav, "hidden": hid}
+        version = secrets.token_hex(8)
+        self.seen = (version, seen)
+        return {"id": ids, "day": days, "video": kinds, "camera": cam, "cameras": cams, "favorite": fav, "hidden": hid,
+                "v": ver, "version": version}
 
     def _chosen(self, b):
-        """Rows of the photos the user picked. Ids can be given out again after a scan, so each one must still be the
-        file the page was showing."""
+        """Rows of the photos the user picked. Ids can be given out again after a scan, so the page also sends which
+        version of the library it was showing, and each id must still be the same file."""
+        version, seen = self.seen
         ids = b.get("ids")
         if not isinstance(ids, list) or not ids:
             raise ValueError("Select something first")
         rows = [self.file_row(i) for i in dict.fromkeys(int(i) for i in ids)]
-        if any(r is None or self.seen.get(r["id"]) != (r["size"], r["mtime"]) for r in rows):
-            raise LookupError("The library has changed. Reload and select again.")
+        if b.get("lib") != version or any(r is None or seen.get(r["id"]) != (r["path"], r["size"], r["mtime"]) for r in rows):
+            raise LookupError("The library has changed. Select again.")
         return rows
 
     def periods(self, _q):
@@ -233,18 +253,19 @@ class App:
         """Corrects the date in the library only. Without a date, the original one comes back."""
         ids = [r["id"] for r in self._chosen(b)]
         if b.get("date"):
-            marks.set_date(self.conn, ids, b["date"], bool(b.get("shift")))
-        else:
-            scanner.index_paths(marks.clear_date(self.conn, ids), self.settings, self.conn)
-            scanner.trust_file_times(self.conn)
-            marks.apply_dates(self.conn)
-            self.conn.commit()
-        return {"count": len(ids)}
+            n = marks.set_date(self.conn, ids, b["date"], bool(b.get("shift")))
+            return {"count": n, "left": len(ids) - n}
+        return self._start("Reading original dates", lambda c, p, x: scanner.original_dates(c, ids, self.settings, p, x))
 
     def set_aside(self, b):
-        items = [(r["path"], None) for r in self._chosen(b)]
-        return self._start("Setting aside", lambda c, p, x: quarantine.quarantine_files(
-            c, self.settings, items, "chosen by you", "Set aside by you", p, x))
+        rows = self._chosen(b)
+
+        def fn(c, p, x):
+            items = [(r["path"], None) for r in rows if unchanged(r)]
+            res = quarantine.quarantine_files(c, self.settings, items, "chosen by you", "Set aside by you", p, x)
+            res["skipped"] += len(rows) - len(items)
+            return res
+        return self._start("Setting aside", fn)
 
     def copy_to(self, b):
         paths = [r["path"] for r in self._chosen(b)]
@@ -384,7 +405,9 @@ class Handler(BaseHTTPRequestHandler):
                     p = thumbs.get(row)
                     if p:
                         with open(p, "rb") as f:
-                            return self._send(200, f.read(), "image/webp", [("Cache-Control", "max-age=604800")])
+                            keep = q.get("v") == str(file_version(row))
+                            return self._send(200, f.read(), "image/webp",
+                                              [("Cache-Control", "max-age=604800" if keep else "no-store")])
                 elif row and row["kind"] in ("image", "video") and os.path.isfile(row["path"]):
                     return self._file(row["path"])
                 return self._send(404)
@@ -421,6 +444,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body = json.loads(raw or b"{}")
             self._json(getattr(self.app, name)(body))
+        except sqlite3.OperationalError:
+            self._json({"error": "Photo Vault is busy. Try again in a moment."}, 503)
         except (LookupError, ValueError, TypeError, OSError) as e:
             self._json({"error": str(e)}, 400)
 

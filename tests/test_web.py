@@ -35,6 +35,8 @@ def site(tmp_path, monkeypatch):
     s = config.Settings(library_roots=[str(lib)], organized_root=str(lib), quarantine_dir=str(tmp_path / "_Q"),
                         backup_sources=[str(lib)], backup_target=str(tmp_path / "Backup"))
     conn = db.connect()
+    for i, p in enumerate(sorted(lib.rglob("*.*"))):
+        os.utime(p, (1_600_000_000 + i,) * 2)  # real photos are not all written in the same moment
     scanner.scan(s, conn=conn)
     s.save()
     srv, app, url = server.serve()
@@ -277,7 +279,7 @@ def test_feedback_is_saved_listed_and_removed(site, tmp_path, monkeypatch):
 
 # ---------- acting on selected photos ----------
 def _ids(ask, conn):
-    ask("/api/timeline")
+    ask.lib = ask("/api/timeline")[1]["version"]
     return {r["name"]: r["id"] for r in conn.execute("SELECT id, name FROM files WHERE kind IN ('image','video')")}
 
 
@@ -287,12 +289,12 @@ def test_favourite_and_hidden_marks(site):
     os.utime(path, (1_600_000_000, 1_600_000_000))  # generated files are all written in the same second
     scanner.scan(app.settings, conn=conn)
     ids = _ids(ask, conn)
-    assert ask("/api/mark", "POST", {"ids": [ids["a.jpg"]], "favorite": True, "hidden": True})[0].status == 200
+    assert ask("/api/mark", "POST", {"lib": ask.lib, "ids": [ids["a.jpg"]], "favorite": True, "hidden": True})[0].status == 200
     t = ask("/api/timeline")[1]
     i = t["id"].index(ids["a.jpg"])
     assert t["favorite"][i] == t["hidden"][i] == 1 and sum(t["hidden"]) == 1
-    assert ask("/api/mark", "POST", {"ids": [], "hidden": True})[0].status == 400
-    assert ask("/api/mark", "POST", {"ids": [ids["a.jpg"]], "evil": 1})[0].status == 400
+    assert ask("/api/mark", "POST", {"lib": ask.lib, "ids": [], "hidden": True})[0].status == 400
+    assert ask("/api/mark", "POST", {"lib": ask.lib, "ids": [ids["a.jpg"]], "evil": 1})[0].status == 400
 
 
 def test_hidden_photos_leave_periods(site):
@@ -300,9 +302,11 @@ def test_hidden_photos_leave_periods(site):
     ids = _ids(ask, conn)
     ask("/api/save_period", "POST", {"name": "All", "first_day": "1990-01-01", "kind": "chapter"})
     before = ask("/api/periods")[1]["periods"][0]["count"]
-    dated = next(i for i, d in zip(*[ask("/api/timeline")[1][k] for k in ("id", "day")]) if d)
+    tl = ask("/api/timeline")[1]
+    ask.lib = tl["version"]
+    dated = next(i for i, d in zip(*[tl[k] for k in ("id", "day")]) if d)
     assert dated in ids.values()
-    ask("/api/mark", "POST", {"ids": [dated], "hidden": True})
+    ask("/api/mark", "POST", {"lib": ask.lib, "ids": [dated], "hidden": True})
     assert ask("/api/periods")[1]["periods"][0]["count"] == before - 1
 
 
@@ -310,10 +314,11 @@ def test_change_date_and_get_the_original_back(site):
     ask, app, conn, lib = site
     pid = _ids(ask, conn)["a.jpg"]
     old = conn.execute("SELECT date_taken, date_src FROM files WHERE name='a.jpg'").fetchone()[:]
-    assert ask("/api/set_date", "POST", {"ids": [pid], "date": "2011-08-01"})[0].status == 200
+    assert ask("/api/set_date", "POST", {"lib": ask.lib, "ids": [pid], "date": "2011-08-01"})[0].status == 200
     assert conn.execute("SELECT substr(date_taken,1,10), date_src FROM files WHERE name='a.jpg'").fetchone()[:] == ("2011-08-01", "manual")
-    assert ask("/api/set_date", "POST", {"ids": [pid], "date": "soon"})[0].status == 400
-    assert ask("/api/set_date", "POST", {"ids": [pid]})[0].status == 200
+    assert ask("/api/set_date", "POST", {"lib": ask.lib, "ids": [pid], "date": "soon"})[0].status == 400
+    assert ask("/api/set_date", "POST", {"lib": ask.lib, "ids": [pid]})[0].status == 200
+    assert _wait(app, ask)["result"] == {"redated": 1, "skipped": 0}
     assert conn.execute("SELECT date_taken, date_src FROM files WHERE name='a.jpg'").fetchone()[:] == old
 
 
@@ -321,7 +326,7 @@ def test_set_aside_goes_to_quarantine_and_can_be_undone(site):
     ask, app, conn, lib = site
     pid = _ids(ask, conn)["a.jpg"]
     path = conn.execute("SELECT path FROM files WHERE id=?", (pid,)).fetchone()[0]
-    ask("/api/set_aside", "POST", {"ids": [pid]})
+    ask("/api/set_aside", "POST", {"lib": ask.lib, "ids": [pid]})
     assert _wait(app, ask)["result"]["moved"] == 1 and not os.path.exists(path)
     ask("/api/undo", "POST", {"id": ask("/api/care")[1]["ops"][0]["id"]})
     assert _wait(app, ask)["result"]["restored"] == 1 and os.path.exists(path)
@@ -333,7 +338,7 @@ def test_an_id_that_now_means_another_file_is_refused(site):
     conn.execute("UPDATE files SET size=size+1 WHERE id=?", (ids["a.jpg"],))
     conn.commit()
     for name, body in (("set_aside", {}), ("mark", {"hidden": True}), ("set_date", {"date": "2011-01-01"}), ("copy_to", {})):
-        r, d = ask(f"/api/{name}", "POST", {"ids": [ids["a.jpg"]], **body})
+        r, d = ask(f"/api/{name}", "POST", {"lib": ask.lib, "ids": [ids["a.jpg"]], **body})
         assert r.status == 400 and "changed" in d["error"]
 
 
@@ -343,10 +348,46 @@ def test_copy_to_folder_never_overwrites(site, tmp_path):
     out.mkdir()
     (out / "a.jpg").write_bytes(b"mine")
     path = conn.execute("SELECT path FROM files WHERE id=?", (pid,)).fetchone()[0]
-    assert ask("/api/copy_to", "POST", {"ids": [pid]})[1] == {"cancelled": True}
+    assert ask("/api/copy_to", "POST", {"lib": ask.lib, "ids": [pid]})[1] == {"cancelled": True}
     app.pick_folder = lambda: str(out)
-    ask("/api/copy_to", "POST", {"ids": [pid]})
+    ask("/api/copy_to", "POST", {"lib": ask.lib, "ids": [pid]})
     assert _wait(app, ask)["result"]["exported"] == 1
     new = [f for f in out.iterdir() if f.name != "a.jpg"]
     assert (out / "a.jpg").read_bytes() == b"mine" and len(new) == 1
     assert new[0].read_bytes() == open(path, "rb").read() and os.path.exists(path)
+
+
+def test_reused_ids_never_reach_the_wrong_photo(site):
+    ask, app, conn, lib = site
+    ids = _ids(ask, conn)
+    old_lib, a = ask.lib, ids["a.jpg"]
+    v = dict(zip(*[ask("/api/timeline")[1][k] for k in ("id", "v")]))[a]
+    ask.lib = old_lib
+    assert ask(f"/thumb/{a}?v={v}")[0].getheader("Cache-Control").startswith("max-age")
+    b = next(i for n, i in ids.items() if n != "a.jpg" and n.endswith(".jpg"))
+    conn.execute("UPDATE files SET id=-1 WHERE id=?", (a,))  # another file gets the id, as after a scan
+    conn.execute("UPDATE files SET id=? WHERE id=?", (a, b))
+    conn.execute("UPDATE files SET id=? WHERE id=-1", (b,))
+    conn.commit()
+    assert ask(f"/thumb/{a}?v={v}")[0].getheader("Cache-Control") == "no-store"
+    ask.lib = ask("/api/timeline")[1]["version"]
+    r, d = ask("/api/set_aside", "POST", {"lib": old_lib, "ids": [a]})  # e.g. an Undo button from before
+    assert r.status == 400 and "changed" in d["error"]
+
+
+def test_a_file_replaced_since_the_scan_is_not_set_aside(site):
+    ask, app, conn, lib = site
+    pid = _ids(ask, conn)["a.jpg"]
+    path = conn.execute("SELECT path FROM files WHERE id=?", (pid,)).fetchone()[0]
+    open(path, "ab").write(b"new content")
+    ask("/api/set_aside", "POST", {"lib": ask.lib, "ids": [pid]})
+    r = _wait(app, ask)["result"]
+    assert (r["moved"], r["skipped"]) == (0, 1) and os.path.exists(path)
+
+
+def test_copy_goes_on_after_one_missing_photo(tmp_path):
+    from photovault.core import export
+    (tmp_path / "b.jpg").write_bytes(b"b")
+    (tmp_path / "out").mkdir()
+    r = export.copy_to([str(tmp_path / "gone.jpg"), str(tmp_path / "b.jpg")], str(tmp_path / "out"))
+    assert (r["exported"], r["failed"]) == (1, 1) and os.listdir(tmp_path / "out") == ["b.jpg"]
