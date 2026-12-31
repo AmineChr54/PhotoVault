@@ -30,7 +30,7 @@ function toast(text, label, fn) {
   t.replaceChildren(text, ...(label ? [h("button", { class: "btn", onclick: () => { t.hidden = true; fn(); } }, label)] : []));
   clearTimeout(toastTimer); toastTimer = setTimeout(() => t.hidden = true, label ? 9000 : 5000);
 }
-const act = fn => async (...a) => { try { await fn(...a); } catch (e) { toast(e.message); } };
+const act = fn => async (...a) => { try { await fn(...a); } catch (e) { toast(e.message); if (e.message.startsWith("The library has changed")) { dialog.close(); await reload(); } } };
 const num = n => n.toLocaleString("en");
 const count = (n, one, many) => `${num(n)} ${n === 1 ? one : many}`;
 const monthName = ym => `${MONTHS[+ym.slice(5, 7) - 1]} ${ym.slice(0, 4)}`;
