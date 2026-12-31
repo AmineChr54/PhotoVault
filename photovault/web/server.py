@@ -402,11 +402,14 @@ class App:
             raise ValueError("Something else is still running")
         return {}
 
+    def _rescan(self, c, p, x):
+        lighten.settle(c, self.settings)  # first put right what a crash left half done
+        return scanner.scan(self.settings, p, x, conn=c)
+
     def scan(self, _b):
         # Settings are read when the job really starts, not when it was asked for.
         def fn(c, p, x):
-            lighten.settle(c, self.settings)  # first put right what a crash left half done
-            r = scanner.scan(self.settings, p, x, conn=c)
+            r = self._rescan(c, p, x)
             try:
                 places.update(c, p, x)
             except InterruptedError:
@@ -426,7 +429,7 @@ class App:
         if seen and seen["phone"] == out["phone"]:
             groups = [{"kind": k, "title": junk.KINDS[k][0], "files": len(g), "bytes": sum(i["size"] for i in g)}
                       for k in junk.KINDS if (g := [i for i in seen["items"] if i["suggest"] == k])]
-            out["new"] = {**{k: seen[k] for k in ("files", "bytes", "unsure", "known", "left", "complete", "pc")}, "groups": groups,
+            out["new"] = {**{k: seen[k] for k in ("files", "bytes", "unsure", "only_light", "known", "left", "complete", "pc")}, "groups": groups,
                           "videos": sum(i["kind"] == "video" for i in seen["items"]),
                           "fits": seen["pc"]["fits"] and all(t["fits"] is not False for t in seen["targets"])}
         if off and off["phone"] == out["phone"]:
@@ -451,7 +454,8 @@ class App:
     def phone_look(self, b):
         def fn(c, p, x):
             s = self.settings
-            self.off_phone = None
+            self.on_phone = self.off_phone = None
+            self._rescan(c, p, x)
             self.on_phone = phone.look(c, s, phone.connect(s, b.get("phone")), p, x)
             return {"phone_new": self.on_phone["files"]}
         return self._start("Looking at the phone", fn)
@@ -465,6 +469,7 @@ class App:
         def fn(c, p, x):
             s = self.settings
             device = phone.connect(s, seen["phone"])
+            self._rescan(c, p, x)  # somebody may have moved files since the look
             out = [i["id"] for i in seen["items"] if i["suggest"] in leave]
             if out:
                 phone.leave_out(c, out)

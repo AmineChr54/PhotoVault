@@ -32,10 +32,9 @@ import time
 from . import backup, config, dates, db, hashing, journal, junk, lighten, lighter, marks, originals, scanner
 from .edits import _patient
 from .lighten import RESERVE, _check, _full, _noop, _Skip, _Stop
-from .originals import key_of, stat_of
+from .originals import STORE, key_of, stat_of
 
 STORAGE = "/storage/emulated/0"
-STORE = "Phone"  # folder for the originals inside a target folder
 TEMP = "photovault-copy.pvtmp"  # the one unfinished file there can be on a drive, directly in STORE
 BATCH_FILES, BATCH_BYTES = 50, 1 << 30  # for one question about checksums
 STATES = {
@@ -65,6 +64,8 @@ _REMOVE = _IN + r"""sh -c 'for f do i=${f%%:*}; f=${f#*:}; w=${f%%:*}; f=${f#*:}
     r"""q="${p%/*}/.trashed-$(($(date +%s) + 2592000))-${p##*/}"; [ -e "$q" ] || mv -n "$p" "$q"; """ \
     r"""[ -f "$q" ] && [ ! -e "$p" ] && r=gone; else rm -f "$p"; [ -e "$p" ] || r=gone; fi; fi; echo "$i $r"; done' sh""" + _OUT
 _SPACE = _IN + "df -k" + _OUT
+_SDK = "{ getprop ro.build.version.sdk" + _OUT
+HAS_TRASH = 30  # Android 11. Before that a .trashed- file would only be hidden, and nothing would ever empty it
 _LENGTHS = "{ content query --uri content://media/external/video/media --projection _data:duration" + _OUT
 
 
@@ -263,6 +264,11 @@ class Phone:
         return int(m[1]) * 1024 if m else None
 
 
+    def has_trash(self) -> bool:
+        sdk = self._shell(_SDK).strip()
+        return sdk.isdigit() and int(sdk) >= HAS_TRASH
+
+
 # ---------- which phone ----------
 def find_adb(settings) -> str | None:
     sdk = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Android", "Sdk", "platform-tools", "adb.exe")
@@ -342,9 +348,9 @@ def _home_disks(settings) -> set:
 
 
 def _external(path, home) -> str | None:
-    """The physical disk of this file, if it is certainly not one of this PC."""
+    """The physical disk of this file, if it is certainly not one of this PC but one that can be unplugged."""
     d = originals.disk_of(path)
-    return d if d is not None and None not in home and d not in home else None
+    return d if d is not None and None not in home and d not in home and originals.plugged_in(path) else None
 
 
 def _own(settings) -> list:
@@ -621,9 +627,11 @@ def _refresh(conn, settings, phone, cancel) -> tuple:
     return now, other
 
 
-def _fetch_lost(conn, settings, phone, volumes, now, ready) -> None:
+def _fetch_lost(conn, settings, phone, volumes, now, ready) -> int:
     """Files that count as done or known, but a connected drive has lost the original (a power cut, damage, somebody deleted it) and
-    the library has only the lighter copy or nothing. As long as they are on the phone, they are copied again."""
+    the library has only the lighter copy, another content or nothing. As long as they are on the phone, they are copied again.
+    Returns how many of them can't be, because no drive is ready: this PC has a lighter copy, and only the phone the original."""
+    only_light = 0
     for r in conn.execute("SELECT * FROM phone_files WHERE phone=? AND last_seen=? AND state IN ('done', 'known')",
                           (phone.id, now)).fetchall():
         there = conn.execute("SELECT volume, path FROM originals WHERE size=? AND hash=?", (r["size"], r["hash"])).fetchall()
@@ -632,11 +640,14 @@ def _fetch_lost(conn, settings, phone, volumes, now, ready) -> None:
         path, state = _in_library(conn, r["size"], r["hash"]), None
         if path and os.path.getsize(path) != r["size"]:
             state = "copying" if ready else None  # brings the original to the drive, the lighter copy stays
-        elif not path and r["state"] == "known" and not originals.inside(r["library"], _own(settings)):
-            state = "new"  # otherwise the user has removed it from the library
+            only_light += not ready
+        elif not path and r["library"] and (os.path.exists(r["library"]) and not _is_it(r["library"], r) if
+                                            originals.inside(r["library"], _own(settings)) else r["state"] == "known"):
+            state = "new"  # a file that is gone from the library is different, the user has removed it
         if state:
             conn.execute("UPDATE phone_files SET state=? WHERE id=?", (state, r["id"]))
     conn.commit()
+    return only_light
 
 
 def _suggest(row, seconds, stills) -> str | None:
@@ -660,11 +671,12 @@ def waiting(conn) -> dict:
 
 
 def look(conn, settings, phone, progress=_noop, cancel=None) -> dict:
-    """What is new on the phone. Copies nothing.
+    """What is new on the phone. Copies nothing. Scan the library first: a photo that was moved by hand counts as new otherwise.
         items     [{"id", "path", "name", "folder", "kind", "size", "mtime", "seconds", "suggest"}], newest first. suggest: a kind
                   from junk.KINDS or None
         files, bytes   of these
         unsure    of these, how many could turn out to be known once copied, because the drive with the originals is away
+        only_light     files the phone has the only original of, while this PC has a lighter copy. Copied once a drive is ready
         known, left    files on the phone that are here already / that the user did not want
         other     neither photo nor video; `complete` is False if a folder could not be read, `odd` counts unusable names
         targets   see targets(), and "fits": room for everything new
@@ -676,7 +688,7 @@ def look(conn, settings, phone, progress=_noop, cancel=None) -> dict:
     now, other = _refresh(conn, settings, phone, cancel)
     goals = targets(settings, volumes)
     ready = [g for g in goals if g["state"] == "ready"]
-    _fetch_lost(conn, settings, phone, volumes, now, ready)
+    only_light = _fetch_lost(conn, settings, phone, volumes, now, ready)
     sql = "SELECT * FROM phone_files WHERE phone=? AND last_seen=? AND state IN ('new', 'copying') ORDER BY mtime DESC, id DESC"
     fresh = [r for r in conn.execute(sql, (phone.id, now)).fetchall() if r["state"] == "new"]
     unsure = _compare(conn, settings, phone, volumes, fresh, progress, cancel)
@@ -696,7 +708,7 @@ def look(conn, settings, phone, progress=_noop, cancel=None) -> dict:
     count = dict(conn.execute("SELECT state, COUNT(*) FROM phone_files WHERE phone=? AND last_seen=? GROUP BY state",
                               (phone.id, now)).fetchall())
     return {"phone": phone.id, "model": phone.model, "items": items, "files": len(items), "bytes": total,
-            "unsure": len(unsure), "known": count.get("known", 0) + count.get("done", 0), "left": count.get("left", 0),
+            "unsure": len(unsure), "only_light": only_light, "known": count.get("known", 0) + count.get("done", 0), "left": count.get("left", 0),
             "other": other, "complete": phone.complete, "odd": phone.odd, "targets": goals, "waiting": waiting(conn),
             "pc": {"free": shutil.disk_usage(_existing(settings.inbox)).free, "fits": not _pc_short(settings, rows, ready)}}
 
@@ -790,14 +802,35 @@ def _is_it(path, row) -> bool:
         return False
 
 
+def _own_time(conn, row, tmp) -> None:
+    """Marks belong to a size and a time, and a phone only knows full seconds. If another photo has both already (a burst in a
+    format with a fixed size), this one gets a later time, otherwise it would be hidden or captioned like the other."""
+    def taken(key):
+        for r in conn.execute(f"SELECT path, hash FROM files WHERE size=? AND {marks.KEY}=?", (row["size"], key)).fetchall():
+            try:
+                if (r["hash"] or hashing.full_hash(r["path"])) != row["hash"]:
+                    return True
+            except OSError:
+                return True
+        return conn.execute("SELECT 1 FROM lightened WHERE was=? AND orig_hash<>?", (key, row["hash"])).fetchone()
+    for later in range(0, 120, 2):  # every disk can store two seconds
+        os.utime(tmp, (row["mtime"] + later, row["mtime"] + later))
+        if not taken(key_of(os.stat(tmp))):
+            return
+    raise _Skip("other files have the same size and time")
+
+
 def _to_library(conn, settings, row, tmp, drive, cancel) -> tuple:
     """Put the photo into the Inbox: the lighter copy if `drive` has the original. Returns (its size there, why it is in full)."""
     why, dst = "no drive has the original", row["library"]
     if not dst or not _is_it(dst, row):
         dst = _in_library(conn, row["size"], row["hash"])
+    if dst and not drive and os.path.getsize(dst) != row["size"]:
+        raise _Skip("no drive took the original, and this PC has only a lighter copy")  # so it must not count as done
     if dst:
         why = "it was here in full already"
     else:  # otherwise the last run was cut off right after this step
+        _own_time(conn, row, tmp)
         src, dst = tmp, journal.unique_dest(os.path.join(settings.inbox, _local(row["model"]), _local(row["path"])))
         if drive:
             base, ext = os.path.splitext(tmp)
@@ -883,7 +916,7 @@ def _import(conn, settings, phone, volumes, row, now, goals, stage, cancel, mete
 
 
 def run(conn, settings, phone, ids=None, partly=False, progress=_noop, cancel=None) -> dict:
-    """Import from the phone: `ids` from look(), or everything new. Afterwards catch_up(), if a drive is connected.
+    """Import from the phone: `ids` from look(), or everything new. Scan the library before, see look(). Afterwards catch_up(), if a drive is connected.
     partly: also start when not everything fits. Can be stopped at any time, the next run goes on from there. Returns
         status    "ok", "cancelled" or "stopped: ..."
         copied, bytes      files that came over, and their size on the phone
@@ -1019,8 +1052,14 @@ def catch_up(conn, settings, progress=_noop, cancel=None) -> dict:
 # ---------- free space on the phone ----------
 def _on_disks(conn, settings, row, volumes, home, disk=_external) -> tuple:
     """({physical disk: [paths that should have the original]}, how many drives that are not connected should have it)"""
-    found = {}
+    found, mirrors, archive = {}, [], []
+    if settings.backup_target.strip():
+        mirrors = [backup.dest_for(settings, s) for s in settings.backup_sources]
+        archive = [os.path.join(settings.backup_target, backup.ARCHIVE)]
     for p in originals.candidates(conn, settings, row["size"], row["hash"]):
+        # The archive gets emptied, and what the library does not have any more goes there with the next backup
+        if originals.inside(p, archive) or originals.inside(p, mirrors) and not _in_library(conn, row["size"], row["hash"]):
+            continue
         st = stat_of(p)
         d = disk(p, home) if st and st.st_size == row["size"] else None
         if d:
@@ -1081,6 +1120,8 @@ def clear(conn, settings, phone, chosen, disks=1, trash=True, progress=_noop, ca
         if not r or r["phone"] != phone.id or not r["offered"] or r["cleared"] or r["state"] not in ("done", "known"):
             raise ValueError("Something chosen is not on the last list. Look again")  # before anything is removed
         rows.append(r)
+    if rows and trash and not phone.has_trash():
+        raise ValueError("This phone has no trash, that needs Android 11 or newer. Nothing was removed")
     volumes, home = _volumes(conn), _home_disks(settings)
     meter = _Meter(progress, sum(r["size"] for r in rows) * need)
     try:
@@ -1106,7 +1147,9 @@ def clear(conn, settings, phone, chosen, disks=1, trash=True, progress=_noop, ca
                                     f"no original could be read on {need} external disks" if need > 1 else
                                     "the original on the drive could not be read"))
                 continue
-            what = phone.remove(r["path"], r["size"], r["mtime"], r["sha256"], trash, cancel)
+            what = phone.remove(r["path"], r["size"], r["mtime"], r["sha256"], trash)  # no Stop here, the phone goes on anyway
+            if what == "changed":  # it has to be looked at again, there may be a new photo under this name
+                conn.execute("UPDATE phone_files SET state='new', sha256=NULL, offered=NULL WHERE id=?", (r["id"],))
             if what != "gone":
                 out["kept"].append((r["path"], "it was changed on the phone" if what == "changed" else "the phone did not allow it"))
                 continue

@@ -139,6 +139,8 @@ elif what == "remove":
 elif what == "lengths":
     for i, (path, ms) in enumerate(cfg["lengths"].items()):
         out += ("Row: %d _data=%s, duration=%s\n" % (i, path, ms)).encode()
+elif what == "sdk":
+    out = b"%d\n" % cfg.get("sdk", 36)
 elif what == "space":
     out = b"Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/fuse 1000 400 600 40% /storage/emulated\n"
 out = base64.b64encode(out + b"\0done\0")
@@ -173,7 +175,8 @@ class Env(base.Env):
 
     def fakes(self):
         """What a test and a process started by one replace."""
-        return [(originals, "disk_of", self.disk), (originals, "volume_of", self.volume), (lighten, "volume_of", self.volume),
+        return [(originals, "disk_of", self.disk), (originals, "plugged_in", lambda p: self.disk(p) in ("E", "F")),
+                (originals, "volume_of", self.volume), (lighten, "volume_of", self.volume),
                 (phone, "_roots", lambda: [str(self.tmp), *(str(self.tmp / n) for n in "EF" if (self.tmp / n).is_dir())]),
                 (phone, "find_adb", lambda s: [sys.executable, "-I", "-S", str(self.home / "adb.py"), str(self.home)]),
                 (config, "APP_DIR", self.tmp / "app")]
@@ -182,7 +185,7 @@ class Env(base.Env):
         (self.home / "files" / "storage" / "emulated" / "0" / "DCIM").mkdir(parents=True)
         (self.home / "adb.py").write_text(FAKE, encoding="utf-8")
         self.cfg = {"devices": [{"serial": SERIAL, "state": "device", "model": "Test 9"}], "faults": [], "lengths": {},
-                    "scripts": {"list": phone._LIST, "sums": phone._SUMS, "remove": phone._REMOVE, "space": phone._SPACE,
+                    "scripts": {"list": phone._LIST, "sums": phone._SUMS, "remove": phone._REMOVE, "space": phone._SPACE, "sdk": phone._SDK,
                                 "lengths": phone._LENGTHS}}
         self.set()
 
@@ -735,6 +738,122 @@ def test_a_known_original_that_turns_out_damaged_is_copied_again(env, library):
     assert env.clear()["cleared"] == 1
 
 
+def test_a_lighter_copy_is_no_original(env, monkeypatch):
+    """The drive lost the original and refuses it again: nobody may say that this PC has it."""
+    env.target("E")
+    raw = env.shoot()
+    env.imp()
+    os.remove(env.on("E"))
+    monkeypatch.setattr(phone, "_to_drive", lambda *a, **k: None)
+    r = env.imp()
+    assert (r["copied"], r["only_here"], r["op"]) == (0, 0, None) and "only a lighter copy" in r["skipped"][0][1]
+    assert env.states() == ["copying"] and env.clearable()["files"] == 0
+    monkeypatch.undo()
+    for owner, name, value in env.fakes():
+        monkeypatch.setattr(owner, name, value)
+    assert env.imp()["copied"] == 1 and read(env.on("E")) == raw
+
+
+def test_the_page_says_when_only_the_phone_has_the_original(env):
+    env.target("E")
+    env.shoot()
+    env.imp()
+    os.remove(env.on("E"))
+    targets, env.s.phone_targets = env.s.phone_targets, []
+    assert (env.look()["only_light"], env.look()["files"]) == (1, 0)
+    env.s.phone_targets = targets
+    assert (env.look()["only_light"], env.look()["files"]) == (0, 1)
+
+
+def test_a_library_file_that_was_overwritten_does_not_count(env):
+    raw = env.shoot()
+    (env.lib / "x.jpg").write_bytes(raw)
+    scanner.scan(env.s, conn=env.conn)
+    assert env.look()["known"] == 1
+    (env.lib / "x.jpg").write_bytes(b"something else")
+    scanner.scan(env.s, conn=env.conn)
+    assert env.look()["files"] == 1 and env.imp()["copied"] == 1 and read(env.inbox()) == raw
+
+
+def test_another_photo_under_the_same_name_is_imported(env):
+    env.target("E")
+    raw = env.shoot()
+    env.imp()
+    ids = [x["id"] for x in env.clearable()["items"]]
+    other = raw[:-5] + b"XXXXX"
+    env.shoot(data=other)  # same path, size and second
+    assert env.clear(ids)["kept"] == [(CAMERA + "a.jpg", "it was changed on the phone")]
+    assert env.look()["files"] == 1 and env.imp()["copied"] == 1
+    assert sorted(read(p) for p in (env.tmp / "E").rglob("a*.jpg")) == sorted([raw, other])
+    assert env.clear()["cleared"] == 1
+
+
+@pytest.mark.parametrize("name", ["a.dng", "a.jpg"])
+def test_marks_do_not_reach_another_photo(env, name):
+    """Two photos with the same size, taken in the same second. The first one is hidden."""
+    env.target("E")
+    raw = env.shoot(name)
+    p = env.lib / name
+    p.write_bytes(raw[:-5] + b"XXXXX")
+    os.utime(p, (T, T))
+    scanner.scan(env.s, conn=env.conn)
+    key = env.conn.execute(f"SELECT {marks.KEY} FROM files").fetchone()[0]
+    env.conn.execute("INSERT INTO marks(key, hidden) VALUES (?, 1)", (key,))
+    env.conn.commit()
+    if name == "a.jpg":  # hidden first, then made lighter
+        shutil.copy2(p, env.tmp / "E" / "old.jpg")
+        lighten.index_originals(env.conn, str(env.tmp / "E"))
+        assert lighten.run(env.conn, env.s)["lighter"] == 1
+    assert env.imp()["copied"] == 1
+    assert [os.path.normcase(str(x)) for x in env.visible()] == [os.path.normcase(env.inbox(name))]
+
+
+def test_a_second_disk_inside_the_pc_is_not_external(env, monkeypatch):
+    env.target("E", "F")
+    env.shoot()
+    env.imp()
+    assert env.clearable()["items"][0]["disks"] == 2
+    monkeypatch.setattr(originals, "plugged_in", lambda p: env.disk(p) == "E")
+    assert [t["state"] for t in phone.targets(env.s)] == ["ready", "refused"]
+    assert env.clearable()["items"][0]["disks"] == 1
+
+
+def test_how_the_disk_of_this_pc_is_attached():
+    assert originals.plugged_in("nowhere") is False
+    assert originals._disk(os.path.abspath(os.sep))[0] == originals.disk_of(os.path.abspath(os.sep))
+
+
+def test_the_backup_stays_away_from_the_originals(env):
+    env.target("E")
+    env.shoot()
+    env.imp()
+    src = env.tmp / "src" / "Phone"
+    src.mkdir(parents=True)
+    env.s.backup_sources, env.s.backup_target = [str(src)], str(env.tmp / "E" / "Mine")
+    env.s.phone_targets[0]["folder"] = os.path.splitdrive(str(env.tmp / "E" / "Mine"))[1].strip(os.sep)  # as on a real drive
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(originals, "volume_of", lambda p: "volume E")
+        with pytest.raises(RuntimeError, match="originals from the phone"):
+            backup.run(env.conn, env.s)
+        env.s.backup_target = str(env.tmp / "E" / "Backup")
+        assert backup.layout_problem(env.s) == ""
+    assert env.on("E").exists()
+
+
+def test_a_copy_in_the_backup_only_counts_while_the_library_has_the_photo(env):
+    raw = env.shoot()
+    env.s.backup_target = str(env.tmp / "E" / "Backup")
+    (env.lib / "x.jpg").write_bytes(raw)
+    scanner.scan(env.s, conn=env.conn)
+    backup.run(env.conn, env.s)
+    lighten.index_originals(env.conn, str(env.tmp / "E"))
+    assert env.look()["known"] == 1 and env.clearable()["files"] == 1
+    ids = [x["id"] for x in env.clearable()["items"]]
+    os.remove(env.lib / "x.jpg")
+    scanner.scan(env.s, conn=env.conn)
+    assert env.clear(ids)["cleared"] == 0 and env.clearable()["files"] == 0  # the next backup would archive the last copy
+
+
 def test_an_original_from_an_old_index_is_read_before_a_lighter_copy_relies_on_it(env):
     env.target("E")
     raw = env.shoot()
@@ -1116,6 +1235,17 @@ def test_nothing_is_removed_without_proof(env, monkeypatch, case, why):
     assert env.calls("remove") == (case in ("edited", "only another time", "other content", "refused"))
 
 
+@pytest.mark.parametrize("sdk", [29, 0])
+def test_no_trash_before_android_11(env, sdk):
+    env.target("E")
+    env.shoot()
+    env.imp()
+    env.set(sdk=sdk)
+    with pytest.raises(ValueError, match="no trash"):
+        env.clear()
+    assert env.names() == [CAMERA + "a.jpg"] and env.calls("remove") == 0
+
+
 def test_a_photo_only_on_this_pc_is_never_offered(env):
     env.shoot()
     env.imp()
@@ -1147,7 +1277,8 @@ def test_stop_while_clearing(env, monkeypatch):
 
     def remove(*a, **k):
         try:
-            return real(*a[:-1], None)
+            assert len(a) == 6 and not k  # it does not get the Stop, the phone would go on anyway
+            return real(*a)
         finally:
             stop.set()
     monkeypatch.setattr(phone.Phone, "remove", remove)
