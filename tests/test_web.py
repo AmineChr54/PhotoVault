@@ -273,3 +273,80 @@ def test_feedback_is_saved_listed_and_removed(site, tmp_path, monkeypatch):
     assert ask("/api/remove_note", "POST", {"id": "../.."})[0].status == 400
     assert ask("/api/remove_note", "POST", {"id": d["id"]})[0].status == 200 and not os.path.exists(folder)
     assert ask("/api/send_note", "POST", {"text": ""})[0].status == 400
+
+
+# ---------- acting on selected photos ----------
+def _ids(ask, conn):
+    ask("/api/timeline")
+    return {r["name"]: r["id"] for r in conn.execute("SELECT id, name FROM files WHERE kind IN ('image','video')")}
+
+
+def test_favourite_and_hidden_marks(site):
+    ask, app, conn, lib = site
+    path = conn.execute("SELECT path FROM files WHERE name='a.jpg'").fetchone()[0]
+    os.utime(path, (1_600_000_000, 1_600_000_000))  # generated files are all written in the same second
+    scanner.scan(app.settings, conn=conn)
+    ids = _ids(ask, conn)
+    assert ask("/api/mark", "POST", {"ids": [ids["a.jpg"]], "favorite": True, "hidden": True})[0].status == 200
+    t = ask("/api/timeline")[1]
+    i = t["id"].index(ids["a.jpg"])
+    assert t["favorite"][i] == t["hidden"][i] == 1 and sum(t["hidden"]) == 1
+    assert ask("/api/mark", "POST", {"ids": [], "hidden": True})[0].status == 400
+    assert ask("/api/mark", "POST", {"ids": [ids["a.jpg"]], "evil": 1})[0].status == 400
+
+
+def test_hidden_photos_leave_periods(site):
+    ask, app, conn, lib = site
+    ids = _ids(ask, conn)
+    ask("/api/save_period", "POST", {"name": "All", "first_day": "1990-01-01", "kind": "chapter"})
+    before = ask("/api/periods")[1]["periods"][0]["count"]
+    dated = next(i for i, d in zip(*[ask("/api/timeline")[1][k] for k in ("id", "day")]) if d)
+    assert dated in ids.values()
+    ask("/api/mark", "POST", {"ids": [dated], "hidden": True})
+    assert ask("/api/periods")[1]["periods"][0]["count"] == before - 1
+
+
+def test_change_date_and_get_the_original_back(site):
+    ask, app, conn, lib = site
+    pid = _ids(ask, conn)["a.jpg"]
+    old = conn.execute("SELECT date_taken, date_src FROM files WHERE name='a.jpg'").fetchone()[:]
+    assert ask("/api/set_date", "POST", {"ids": [pid], "date": "2011-08-01"})[0].status == 200
+    assert conn.execute("SELECT substr(date_taken,1,10), date_src FROM files WHERE name='a.jpg'").fetchone()[:] == ("2011-08-01", "manual")
+    assert ask("/api/set_date", "POST", {"ids": [pid], "date": "soon"})[0].status == 400
+    assert ask("/api/set_date", "POST", {"ids": [pid]})[0].status == 200
+    assert conn.execute("SELECT date_taken, date_src FROM files WHERE name='a.jpg'").fetchone()[:] == old
+
+
+def test_set_aside_goes_to_quarantine_and_can_be_undone(site):
+    ask, app, conn, lib = site
+    pid = _ids(ask, conn)["a.jpg"]
+    path = conn.execute("SELECT path FROM files WHERE id=?", (pid,)).fetchone()[0]
+    ask("/api/set_aside", "POST", {"ids": [pid]})
+    assert _wait(app, ask)["result"]["moved"] == 1 and not os.path.exists(path)
+    ask("/api/undo", "POST", {"id": ask("/api/care")[1]["ops"][0]["id"]})
+    assert _wait(app, ask)["result"]["restored"] == 1 and os.path.exists(path)
+
+
+def test_an_id_that_now_means_another_file_is_refused(site):
+    ask, app, conn, lib = site
+    ids = _ids(ask, conn)
+    conn.execute("UPDATE files SET size=size+1 WHERE id=?", (ids["a.jpg"],))
+    conn.commit()
+    for name, body in (("set_aside", {}), ("mark", {"hidden": True}), ("set_date", {"date": "2011-01-01"}), ("copy_to", {})):
+        r, d = ask(f"/api/{name}", "POST", {"ids": [ids["a.jpg"]], **body})
+        assert r.status == 400 and "changed" in d["error"]
+
+
+def test_copy_to_folder_never_overwrites(site, tmp_path):
+    ask, app, conn, lib = site
+    pid, out = _ids(ask, conn)["a.jpg"], tmp_path / "out"
+    out.mkdir()
+    (out / "a.jpg").write_bytes(b"mine")
+    path = conn.execute("SELECT path FROM files WHERE id=?", (pid,)).fetchone()[0]
+    assert ask("/api/copy_to", "POST", {"ids": [pid]})[1] == {"cancelled": True}
+    app.pick_folder = lambda: str(out)
+    ask("/api/copy_to", "POST", {"ids": [pid]})
+    assert _wait(app, ask)["result"]["exported"] == 1
+    new = [f for f in out.iterdir() if f.name != "a.jpg"]
+    assert (out / "a.jpg").read_bytes() == b"mine" and len(new) == 1
+    assert new[0].read_bytes() == open(path, "rb").read() and os.path.exists(path)

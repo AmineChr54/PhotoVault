@@ -4,6 +4,7 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 
 ## Unreleased
 ### Added
+- Timeline tools (#42): zoom with Ctrl and the mouse wheel, the slider or + and -; select with ticks, Shift, dragging, whole months or Ctrl+A; then favourite, hide, change the date (also moving a whole series from a camera with a wrong clock), copy to a folder or set aside. Photos zoom with the wheel or a double click. None of this edits a photo file.
 - Feedback button on every page (#36): write, paste screenshots or record a voice message. Notes stay on this PC until they are done.
 - People page in the new interface (#34): the largest unnamed face groups on one page, to name or hide. Hiding removes the name and the face group, never the photos.
 - New interface (#31): a fast web-style window with four pages. Periods (your life as one timeline, chapters with their trips beside them), Photos (one timeline of everything, with year scrubber, full-screen viewer and camera filter), People, and Care (backup, new photos, undo). The classic window opens from Care or with `--classic` and still has import, duplicates, sorting and settings.

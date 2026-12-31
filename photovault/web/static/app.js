@@ -25,9 +25,10 @@ async function api(name, body) {
   return data;
 }
 let toastTimer;
-function toast(text) {
-  const t = $("#toast"); t.textContent = text; t.hidden = false;
-  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.hidden = true, 5000);
+function toast(text, label, fn) {
+  const t = $("#toast"); t.hidden = false;
+  t.replaceChildren(text, ...(label ? [h("button", { class: "btn", onclick: () => { t.hidden = true; fn(); } }, label)] : []));
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.hidden = true, label ? 9000 : 5000);
 }
 const act = fn => async (...a) => { try { await fn(...a); } catch (e) { toast(e.message); } };
 const num = n => n.toLocaleString("en");
@@ -43,6 +44,8 @@ function span(p) {
 }
 
 /* ---------- timeline: draws only the rows on screen, so 100,000 photos cost the same as 100 ---------- */
+const SIZES = [72, 110, 150, 190, 270, 380];  // photo size per zoom step; the smallest groups by year, the largest two by day
+let zoom = 3;
 class Timeline {
   constructor(items, title, sub) {
     this.items = items;           // indexes into lib
@@ -56,22 +59,32 @@ class Timeline {
     this.onresize = () => { const pos = main.scrollTop > 200 ? this.first() : -1; this.layout(); if (pos >= 0) this.scrollToItem(pos); };
     main.addEventListener("scroll", this.onscroll, { passive: true });
     addEventListener("resize", this.onresize);
+    this.lane.onpointerdown = e => { const t = e.button === 0 && e.target.closest(".check") && this.tileAt(e); if (t) { e.preventDefault(); dragPick(this, t, e); } };
   }
+  tileAt(e) { const t = document.elementFromPoint(e.clientX, e.clientY)?.closest?.(".tile"); return t && this.lane.contains(t) ? t : null; }
+  zoomTo(step, at) {  // the photo under the pointer (or the first one on screen) stays where it is
+    step = Math.max(0, Math.min(SIZES.length - 1, step)); if (step === zoom) return;
+    const tile = at && this.tileAt(at), pos = tile ? +tile.dataset.pos : this.first();
+    const off = this.row(pos).y - main.scrollTop;
+    zoom = step; this.layout(); main.scrollTop = this.row(pos).y - off; this.draw(); drawZoom();
+  }
+  row(pos) { return this.blocks.find(b => b.n && pos < b.from + b.n) || { y: 0 }; }
   destroy() { main.removeEventListener("scroll", this.onscroll); removeEventListener("resize", this.onresize); cancelAnimationFrame(this.frame); }
   layout() {
     const width = main.clientWidth - 88, gap = 3;
-    const cols = Math.max(3, Math.round(width / 190));
+    const cols = Math.max(2, Math.round(width / SIZES[zoom]));
     this.size = (width - gap * (cols - 1)) / cols;
     this.blocks = [];
-    let y = 8, prev = null, row = null;
+    let y = 8, prev = null, row = null, head = null;
+    const part = zoom === 0 ? 4 : zoom >= 4 ? 10 : 7, label = zoom === 0 ? d => d : zoom >= 4 ? dayName : monthName;
     if (this.title) { this.blocks.push({ y, h: 84, big: true }); y += 84; }
     const years = [];
     this.items.forEach((ix, pos) => {
-      const ym = lib.day[ix].slice(0, 7);
+      const ym = lib.day[ix].slice(0, part);
       if (ym !== prev) {
         prev = ym;
         if (row) y += this.size + gap;
-        this.blocks.push({ y, h: 58, head: ym ? monthName(ym) : "No date" });
+        head = { y, h: 58, head: ym ? label(ym) : "No date", start: pos }; this.blocks.push(head);
         if (ym.slice(0, 4) !== years.at(-1)?.year) years.push({ year: ym.slice(0, 4), y });
         y += 58; row = null;
       }
@@ -79,7 +92,7 @@ class Timeline {
         if (row) y += this.size + gap;
         row = { y, h: this.size, from: pos, n: 0 }; this.blocks.push(row);
       }
-      row.n++;
+      row.n++; head.end = pos;
     });
     if (row) y += this.size;
     this.lane.style.height = y + 48 + "px";
@@ -108,28 +121,124 @@ class Timeline {
   make(b) {
     const style = `top:${b.y}px;height:${b.h}px`;
     if (b.big) return h("div", { style: `position:absolute;${style}` }, h("h1", {}, this.title), h("div", { class: "dim" }, this.sub));
-    if (b.head) return h("div", { class: "head", style }, h("b", {}, b.head));
+    if (b.head) return h("div", { class: "head", style }, h("b", {}, b.head), h("button", { class: "dim", onclick: () => {
+      const ids = this.items.slice(b.start, b.end + 1).map(i => lib.id[i]), on = !ids.every(i => picked.has(i));
+      ids.forEach(i => on ? picked.add(i) : picked.delete(i)); drawPicks(); } }, "Select"));
     const row = h("div", { class: "row", style });
     for (let i = 0; i < b.n; i++) {
       const pos = b.from + i, ix = this.items[pos], day = lib.day[ix];
       const img = h("img", { alt: "", src: `/thumb/${lib.id[ix]}`, decoding: "async", draggable: "false" });
       img.onerror = () => img.remove();
-      row.append(h("button", { class: "tile", style: `width:${this.size}px`, onclick: () => openViewer(this, pos),
-        "aria-label": `${lib.video[ix] ? "Video" : "Photo"}${day ? ", " + dayName(day) : ", no date"}` }, img, lib.video[ix] ? h("i") : null));
+      const id = lib.id[ix];
+      row.append(h("button", { class: picked.has(id) ? "tile on" : "tile", style: `width:${this.size}px`, "data-pos": pos, "data-id": id,
+        onclick: e => { if (e.target.closest(".check")) return; if (picked.size || e.ctrlKey || e.shiftKey) pick(this, pos, e.shiftKey); else openViewer(this, pos); },
+        onkeydown: e => { if (e.key === "x") pick(this, pos, false); },
+        "aria-label": `${lib.video[ix] ? "Video" : "Photo"}${day ? ", " + dayName(day) : ", no date"}` }, img, h("span", { class: "check", "aria-hidden": "true" }), lib.video[ix] ? h("i") : null, lib.favorite[ix] ? h("em", { "aria-label": "Favourite" }, "♥") : null));
     }
     return row;
   }
 }
 function select(items) {
   const cam = filter.camera === "" ? -1 : lib.cameras.indexOf(filter.camera);
-  return items.filter(i => (filter.kind === "" || lib.video[i] === +filter.kind) && (cam < 0 || lib.camera[i] === cam));
+  const kind = { "": () => true, "0": i => !lib.video[i], "1": i => lib.video[i], favorite: i => lib.favorite[i], hidden: () => true }[filter.kind];
+  return items.filter(i => !!lib.hidden[i] === (filter.kind === "hidden") && kind(i) && (cam < 0 || lib.camera[i] === cam));
 }
 const all = () => lib.id.map((_, i) => i);
 
+/* ---------- selecting: tick, Ctrl or Shift click, drag over ticks, a whole month, Ctrl+A ---------- */
+const picked = new Set();
+let pickFrom = -1;
+function pick(tl, pos, range) {
+  const id = lib.id[tl.items[pos]], on = range || !picked.has(id);
+  const a = range && pickFrom >= 0 ? Math.min(pickFrom, pos) : pos, b = range && pickFrom >= 0 ? Math.max(pickFrom, pos) : pos;
+  for (let i = a; i <= b; i++) on ? picked.add(lib.id[tl.items[i]]) : picked.delete(lib.id[tl.items[i]]);
+  pickFrom = pos; drawPicks();
+}
+function dragPick(tl, tile, e) {
+  const from = +tile.dataset.pos, before = new Set(picked), on = !before.has(+tile.dataset.id);
+  if (e.shiftKey) return pick(tl, from, true);
+  let last = e, timer = 0;
+  const update = () => {
+    const t = tl.tileAt(last), to = t ? +t.dataset.pos : null; if (to === null) return;
+    picked.clear(); before.forEach(i => picked.add(i));
+    for (let i = Math.min(from, to); i <= Math.max(from, to); i++) on ? picked.add(lib.id[tl.items[i]]) : picked.delete(lib.id[tl.items[i]]);
+    drawPicks();
+  };
+  const move = ev => { last = ev; update(); };
+  const stop = () => { clearInterval(timer); removeEventListener("pointermove", move); removeEventListener("pointerup", stop); removeEventListener("pointercancel", stop); };
+  timer = setInterval(() => { const r = main.getBoundingClientRect(), d = last.clientY < r.top + 50 ? -24 : last.clientY > r.bottom - 50 ? 24 : 0; if (d) { main.scrollTop += d; update(); } }, 30);
+  addEventListener("pointermove", move); addEventListener("pointerup", stop); addEventListener("pointercancel", stop);
+  pickFrom = from; update();
+}
+function clearPicks() { picked.clear(); pickFrom = -1; drawPicks(); }
+function drawPicks() {
+  main.classList.toggle("picking", picked.size > 0);
+  main.querySelectorAll(".tile").forEach(t => t.classList.toggle("on", picked.has(+t.dataset.id)));
+  const bar = $("#picks"); bar.hidden = !picked.size; if (!picked.size) return;
+  const ids = [...picked], ix = new Map(lib.id.map((id, i) => [id, i])), every = key => ids.every(id => lib[key][ix.get(id)]);
+  const fav = every("favorite"), hid = every("hidden"), b = (label, fn) => h("button", { class: "btn", onclick: act(fn) }, label);
+  bar.replaceChildren(h("b", {}, `${num(ids.length)} selected`),
+    b(fav ? "Not a favourite" : "Favourite", () => setMark(ids, "favorite", !fav)), b(hid ? "Show again" : "Hide", () => setMark(ids, "hidden", !hid)),
+    b("Change date", () => changeDate(ids)), b("Copy to folder", async () => { const r = await api("copy_to", { ids }); if (!r.cancelled) { clearPicks(); poll(); } }),
+    b("Set aside", () => setAside(ids)), b("Cancel", clearPicks));
+}
+async function setMark(ids, key, on, quiet) {
+  await api("mark", { ids, [key]: on });
+  const want = new Set(ids); lib.id.forEach((id, i) => { if (want.has(id)) lib[key][i] = on ? 1 : 0; });
+  clearPicks(); if (viewer.hidden) view.redraw?.(); else shown.dirty = true;
+  if (key === "hidden" && !quiet) toast(on ? `${count(ids.length, "item", "items")} hidden. Find them with the filter Hidden.` : `${count(ids.length, "item is", "items are")} back`, "Undo", act(() => setMark(ids, key, !on, true)));
+}
+async function reload() { const y = main.scrollTop; clearPicks(); lib = null; await route(); main.scrollTop = y; }
+function changeDate(ids) {
+  const days = ids.map(id => lib.day[lib.id.indexOf(id)]).filter(Boolean).sort(), many = ids.length > 1;
+  const day = h("input", { class: "field", type: "date", required: true, value: days[0] }), shift = h("input", { type: "radio", name: "how", checked: many }), same = h("input", { type: "radio", name: "how", checked: !many });
+  const save = async body => { await api("set_date", { ids, ...body }); dialog.close(); toast(`Date changed for ${count(ids.length, "item", "items")}`); await reload(); };
+  const form = h("form", {}, h("h1", {}, "Change date"), h("label", {}, h("span", {}, many ? "The earliest one was taken on" : "Taken on"), day),
+    many && h("div", { class: "choice" }, h("label", {}, shift, " Move the others by the same number of days (the camera's clock was wrong)"), h("label", {}, same, " Give all of them this day")),
+    h("p", { class: "dim" }, "Only Photo Vault remembers this. The files stay as they are."),
+    h("div", { class: "end" }, h("button", { type: "button", class: "btn left", onclick: act(() => save({})) }, "Original date"),
+      h("button", { type: "button", class: "btn", onclick: () => dialog.close() }, "Cancel"), h("button", { class: "main-btn" }, "Save")));
+  form.onsubmit = act(async e => { e.preventDefault(); await save({ date: day.value, shift: shift.checked }); });
+  dialog.replaceChildren(form); dialog.showModal();
+}
+function setAside(ids) {
+  dialog.replaceChildren(h("h1", {}, `Set aside ${count(ids.length, "item", "items")}?`), h("p", {}, "They leave your library and wait in quarantine. Nothing is deleted, and Undo in Care brings them back."),
+    h("div", { class: "end" }, h("button", { class: "btn", onclick: () => dialog.close() }, "Cancel"), h("button", { class: "main-btn", onclick: act(async () => { dialog.close(); await api("set_aside", { ids }); closeViewer(); clearPicks(); poll(); }) }, "Set aside")));
+  dialog.showModal();
+}
+function drawZoom() { const r = $("#zoom"); if (r) r.value = zoom; }
+let wheel = 0, wheelAt = 0;
+main.addEventListener("wheel", e => {
+  if (!e.ctrlKey || !view?.tl) return;
+  e.preventDefault(); if (e.timeStamp - wheelAt > 300) wheel = 0;
+  wheelAt = e.timeStamp; wheel += e.deltaY;
+  if (Math.abs(wheel) >= 40) { view.tl.zoomTo(zoom - Math.sign(wheel), e); wheel = 0; }
+}, { passive: false });
+addEventListener("keydown", e => {
+  if (!viewer.hidden || dialog.open || !view?.tl || /INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return;
+  if (e.key === "Escape" && picked.size) clearPicks();
+  else if (e.ctrlKey && e.key === "a") { e.preventDefault(); view.tl.items.forEach(i => picked.add(lib.id[i])); drawPicks(); }
+  else if (e.key === "+" || e.key === "=" || e.key === "-") { e.preventDefault(); view.tl.zoomTo(zoom + (e.key === "-" ? -1 : 1)); }
+  else if (e.key === "Delete" && picked.size) setAside([...picked]);
+});
+
 /* ---------- viewer ---------- */
 let shown = null;
+function zoomable(img, stage) {  // wheel or double click zooms to the pointer, drag moves
+  let z = 1, x = 0, y = 0;
+  const show = () => { img.style.transform = z === 1 ? "" : `translate(${x}px,${y}px) scale(${z})`; stage.classList.toggle("zoomed", z > 1); };
+  const to = (next, e) => {
+    next = Math.max(1, Math.min(10, next)); const r = stage.getBoundingClientRect();
+    const cx = e ? e.clientX - r.left - r.width / 2 : 0, cy = e ? e.clientY - r.top - r.height / 2 : 0;
+    x = cx - (cx - x) * next / z; y = cy - (cy - y) * next / z; z = next; if (z === 1) x = y = 0; show();
+  };
+  stage.addEventListener("wheel", e => { e.preventDefault(); to(z * Math.exp(-e.deltaY / 400), e); }, { passive: false });
+  img.ondblclick = e => to(z > 1 ? 1 : 2.5, e);
+  img.onpointerdown = e => { if (z === 1 || e.button) return; e.preventDefault(); img.setPointerCapture(e.pointerId); const sx = e.clientX - x, sy = e.clientY - y; img.onpointermove = m => { x = m.clientX - sx; y = m.clientY - sy; show(); }; img.onpointerup = img.onpointercancel = () => { img.onpointermove = null; }; };
+  shown.zoom = f => to(f ? z * f : 1);
+}
 function openViewer(tl, pos) { shown = { tl, pos, from: document.activeElement }; viewer.hidden = false; showItem(); }
-function closeViewer() { if (!shown) return; viewer.hidden = true; viewer.replaceChildren(); shown.tl.scrollToItem(shown.pos); shown.from?.focus?.(); shown = null; }
+function closeViewer() { if (!shown) return; viewer.hidden = true; viewer.replaceChildren(); shown.tl.scrollToItem(shown.pos); shown.from?.focus?.(); const dirty = shown.dirty; shown = null; if (dirty) view.redraw?.(); }
 function step(d) { if (!shown) return; const p = shown.pos + d; if (p < 0 || p >= shown.tl.items.length) return; shown.pos = p; showItem(); }
 function showItem() {
   const ix = shown.tl.items[shown.pos], id = lib.id[ix], video = lib.video[ix];
@@ -137,30 +246,38 @@ function showItem() {
   const media = video ? h("video", { src: `/file/${id}`, controls: true, autoplay: true, poster: `/thumb/${id}` }) : h("img", { src: `/file/${id}`, alt: "" });
   media.onerror = () => { media.replaceWith(h("span", {}, video ? "This video format can't play here. Use Open." : "This photo can't be shown.")); };
   const cover = view?.period ? h("button", { onclick: act(async () => { await api("cover", { period: view.period, file: id }); toast("Cover changed"); }) }, "Use as cover") : null;
+  const flag = (key, yes, no) => { const b = h("button", { onclick: act(async () => { await setMark([id], key, !lib[key][ix]); b.textContent = lib[key][ix] ? yes : no; }) }, lib[key][ix] ? yes : no); return b; };
+  shown.zoom = null; shown.fav = flag("favorite", "♥ Favourite", "♡ Favourite");
   viewer.replaceChildren(
-    h("div", { class: "bar" }, info, cover,
+    h("div", { class: "bar" }, info, cover, shown.fav, flag("hidden", "Show again", "Hide"),
+      h("button", { onclick: () => changeDate([id]) }, "Change date"), h("button", { onclick: () => setAside([id]) }, "Set aside"),
       h("button", { onclick: act(() => api("reveal", { id, open: true })) }, "Open"),
       h("button", { onclick: act(() => api("reveal", { id })) }, "Show in folder"),
       h("button", { onclick: closeViewer }, "Close")),
     h("div", { class: "stage" },
       shown.pos > 0 && h("button", { class: "side prev", "aria-label": "Previous", onclick: () => step(-1) }, "‹"), media,
       shown.pos < shown.tl.items.length - 1 && h("button", { class: "side next", "aria-label": "Next", onclick: () => step(1) }, "›")));
+  if (!video) zoomable(media, viewer.querySelector(".stage"));
   const next = shown.tl.items[shown.pos + 1];
   if (next !== undefined && !lib.video[next]) new Image().src = `/file/${lib.id[next]}`;
   api(`item?id=${id}`).then(r => { if (info.isConnected) info.textContent = [r.date_taken && r.date_src !== "mtime" ? `${dayName(r.date_taken)}, ${r.date_taken.slice(11, 16)}` : "No date", r.camera, r.name].filter(Boolean).join("  ·  "); }).catch(() => {});
 }
 addEventListener("keydown", e => {
-  if (viewer.hidden) return;
-  if (e.key === "Escape") closeViewer(); else if (e.key === "ArrowLeft") step(-1); else if (e.key === "ArrowRight") step(1);
+  if (viewer.hidden || dialog.open) return;
+  if (e.key === "+" || e.key === "=") shown.zoom?.(1.4); else if (e.key === "-") shown.zoom?.(1 / 1.4); else if (e.key === "0") shown.zoom?.(0);
+  else if (e.key === "f") shown.fav.click(); else if (e.key === "Delete") setAside([lib.id[shown.tl.items[shown.pos]]]);
+  else if (e.key === "Escape") closeViewer(); else if (e.key === "ArrowLeft") step(-1); else if (e.key === "ArrowRight") step(1);
 });
 
 /* ---------- pages ---------- */
 function filters(redraw) {
-  const pick = (label, key, opts) => { const s = h("select", { "aria-label": label, onchange: () => { filter[key] = s.value; redraw(); } }, ...opts.map(([v, t]) => h("option", { value: v }, t))); s.value = filter[key]; return s; };
+  const choose = (label, key, opts) => { const s = h("select", { "aria-label": label, onchange: () => { filter[key] = s.value; redraw(); } }, ...opts.map(([v, t]) => h("option", { value: v }, t))); s.value = filter[key]; return s; };
   const n = lib.cameras.map(() => 0); lib.camera.forEach(c => n[c]++);
   const cams = lib.cameras.map((c, i) => [c, n[i]]).filter(([c, k]) => c && k >= 20).sort((a, b) => b[1] - a[1]);
-  tools.replaceChildren(pick("Kind", "kind", [["", "Photos and videos"], ["0", "Photos"], ["1", "Videos"]]),
-    pick("Taken with", "camera", [["", "Every camera"], ...cams.map(([c]) => [c, c])]));
+  const size = h("input", { id: "zoom", type: "range", min: 0, max: SIZES.length - 1, value: zoom, "aria-label": "Photo size", title: "Photo size (Ctrl and mouse wheel)" });
+  size.oninput = () => view.tl?.zoomTo(+size.value);
+  tools.replaceChildren(size, choose("Kind", "kind", [["", "Photos and videos"], ["0", "Photos"], ["1", "Videos"], ["favorite", "Favourites"], ["hidden", "Hidden"]]),
+    choose("Taken with", "camera", [["", "Every camera"], ...cams.map(([c]) => [c, c])]));
 }
 function showTimeline(items, title, sub) {
   const draw = () => {
@@ -169,7 +286,8 @@ function showTimeline(items, title, sub) {
     if (list.length) view.tl = new Timeline(list, title, sub && `${sub}  ·  ${count(list.length, "item", "items")}`);
     else { view.tl = null; main.replaceChildren(h("div", { class: "page" }, title && h("h1", {}, title), h("p", { class: "dim" }, items.length ? "Nothing matches this filter." : "No photos here yet."))); }
   };
-  filters(draw); draw(); main.scrollTop = 0;
+  view.redraw = () => { const y = main.scrollTop; draw(); main.scrollTop = y; };
+  filters(() => { clearPicks(); draw(); }); draw(); main.scrollTop = 0;
 }
 const draw = {
   async periods(id) {
@@ -323,8 +441,17 @@ async function load(force) { if (!lib || force) lib = await api("timeline"); }
 function outcome(j) {
   const r = j.result || {};
   if ("restored" in r) return `${count(r.restored, "file", "files")} moved back` + (r.left ? `. ${num(r.left)} could not be moved, for example because they are open. You can press Undo again.` : r.skipped ? `. ${num(r.skipped)} no longer exist.` : "");
+  if ("exported" in r) return `${count(r.exported, "file", "files")} copied to ${r.folder}`;
+  if ("moved" in r) return `${count(r.moved, "file", "files")} set aside` + (r.skipped ? `, ${num(r.skipped)} could not be moved` : "") + ". Undo is in Care.";
   if ("copied" in r) return r.status === "ok" ? `Backup finished: ${count(r.copied + r.updated, "file", "files")} copied` : `Backup ${r.status}. ${(r.error_list || [])[0] || ""}`;
   return `${j.title}: done`;
+}
+let soon = 0;
+function refreshSoon() {  // show what a job changed, but never while someone is looking at a photo, selecting or typing
+  const quiet = () => viewer.hidden && !dialog.open && !picked.size && !(document.activeElement?.tagName === "INPUT" && document.activeElement.value && document.activeElement.type !== "range");
+  clearInterval(soon);
+  if (quiet()) return reload();
+  soon = setInterval(() => { if (quiet()) { clearInterval(soon); reload(); } }, 700);
 }
 let polling = false;
 async function poll() {
@@ -334,7 +461,7 @@ async function poll() {
     for (;;) {
       const j = await api("job");
       if (!j.running) {
-        if (!box.hidden) { box.hidden = true; toast(j.error ? `${j.title}: ${j.error}` : outcome(j)); lib = null; route(); }
+        if (!box.hidden) { box.hidden = true; toast(j.error ? `${j.title}: ${j.error}` : outcome(j)); refreshSoon(); }
         break;
       }
       box.hidden = false;
@@ -350,7 +477,7 @@ function go(page, id) { const to = "#" + page + (id ? "/" + id : ""); if (locati
 async function route() {
   const [page, id] = (location.hash.slice(1) || "periods").split("/"), name = draw[page] ? page : "periods";
   if (view?.page === "periods" && !view.period) lifeScroll = main.scrollTop;
-  closeViewer(); view?.tl?.destroy(); view = { page: name, restore: lifeScroll };
+  closeViewer(); if (picked.size) clearPicks(); view?.tl?.destroy(); view = { page: name, restore: lifeScroll };
   tools.replaceChildren();
   $("#nav").replaceChildren(...Object.entries(PAGES).map(([k, t]) => h("button", { "aria-current": k === name ? "page" : null, onclick: () => go(k) }, t)));
   try { await draw[name](id); } catch (e) { main.replaceChildren(h("div", { class: "page" }, h("p", {}, e.message))); }

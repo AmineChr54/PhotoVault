@@ -2,9 +2,11 @@
 so nothing is moved or written to the files. Periods may overlap (a trip inside a chapter)."""
 import datetime as dt
 
+from .marks import HIDDEN
+
 KINDS = ("chapter", "trip")
 # Only photos and videos with a real date (a file's modified time says nothing about when it was taken).
-DATED = "kind IN ('image','video') AND date_src IS NOT NULL AND date_src<>'mtime'"
+DATED = f"kind IN ('image','video') AND date_src IS NOT NULL AND date_src<>'mtime' AND NOT {HIDDEN}"
 
 
 def _day(value, name):
@@ -57,7 +59,7 @@ def listing(conn) -> list:
         rng = _range(p)
         n = conn.execute(f"SELECT COUNT(*) FROM files WHERE {DATED} AND date_taken>=? AND date_taken<?", rng).fetchone()[0]
         cover = p["cover"]
-        if cover and not conn.execute("SELECT 1 FROM files WHERE id=?", (cover,)).fetchone():
+        if cover and not conn.execute(f"SELECT 1 FROM files WHERE id=? AND NOT {HIDDEN}", (cover,)).fetchone():
             cover = None
         if not cover and n:
             row = conn.execute(f"SELECT id FROM files WHERE {DATED} AND kind='image' AND date_taken>=? AND date_taken<? "

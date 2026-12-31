@@ -23,6 +23,7 @@ def main():
 
     window = webview.create_window("Photo Vault", url, width=1360, height=880, min_size=(760, 520),
                                    background_color="#111112")
+    app.pick_folder = lambda: next(iter(window.create_file_dialog(webview.FileDialog.FOLDER) or ()), None)
     window.events.loaded += lambda: None if stop.is_set() else _once(fresh)
     try:
         webview.start()

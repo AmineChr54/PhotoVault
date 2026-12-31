@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from .. import __version__
-from ..core import backup, config, db, feedback, joblock, journal, periods, scanner
+from ..core import backup, config, db, export, feedback, joblock, journal, marks, periods, quarantine, scanner
 from ..ai import paths as ai_paths
 from ..ai import people, store
 from . import thumbs
@@ -79,6 +79,8 @@ class App:
     """What the pages can ask for. Every method gets its own connection for the current thread."""
 
     def __init__(self):
+        self.seen = {}  # what the page was last given: id -> (size, modified time)
+        self.pick_folder = lambda: None  # the window puts its folder dialog here
         self.token = secrets.token_urlsafe(24)
         self.jobs = Jobs()
         self.local = threading.local()
@@ -101,10 +103,14 @@ class App:
     def timeline(self, _q):
         """The whole library as compact columns, newest first; undated files last."""
         cams, cam_ids = [], {}
-        ids, days, kinds, cam = [], [], [], []
-        for r in self.conn.execute("SELECT id, date_taken, date_src, kind, camera FROM files WHERE kind IN ('image','video') "
-                                   "ORDER BY (date_src IS NULL OR date_src='mtime'), date_taken DESC, id DESC"):
+        ids, days, kinds, cam, fav, hid, seen = [], [], [], [], [], [], {}
+        for r in self.conn.execute("SELECT files.id, date_taken, date_src, kind, camera, size, mtime, m.favorite, m.hidden "
+                                   f"FROM files LEFT JOIN marks m ON m.key={marks.KEY} WHERE kind IN ('image','video') "
+                                   "ORDER BY (date_src IS NULL OR date_src='mtime'), date_taken DESC, files.id DESC"):
             ids.append(r["id"])
+            seen[r["id"]] = (r["size"], r["mtime"])
+            fav.append(r["favorite"] or 0)
+            hid.append(r["hidden"] or 0)
             days.append(r["date_taken"][:10] if r["date_taken"] and r["date_src"] not in (None, "mtime") else "")
             kinds.append(1 if r["kind"] == "video" else 0)
             c = r["camera"] or ""
@@ -112,7 +118,19 @@ class App:
                 cam_ids[c] = len(cams)
                 cams.append(c)
             cam.append(cam_ids[c])
-        return {"id": ids, "day": days, "video": kinds, "camera": cam, "cameras": cams}
+        self.seen = seen
+        return {"id": ids, "day": days, "video": kinds, "camera": cam, "cameras": cams, "favorite": fav, "hidden": hid}
+
+    def _chosen(self, b):
+        """Rows of the photos the user picked. Ids can be given out again after a scan, so each one must still be the
+        file the page was showing."""
+        ids = b.get("ids")
+        if not isinstance(ids, list) or not ids:
+            raise ValueError("Select something first")
+        rows = [self.file_row(i) for i in dict.fromkeys(int(i) for i in ids)]
+        if any(r is None or self.seen.get(r["id"]) != (r["size"], r["mtime"]) for r in rows):
+            raise LookupError("The library has changed. Reload and select again.")
+        return rows
 
     def periods(self, _q):
         return {"periods": periods.listing(self.conn)}
@@ -206,6 +224,35 @@ class App:
         periods.set_cover(self.conn, int(b["period"]), int(b["file"]))
         return {}
 
+    def mark(self, b):
+        rows = self._chosen(b)
+        marks.mark(self.conn, [r["id"] for r in rows], **{k: b[k] for k in ("favorite", "hidden") if k in b})
+        return {"count": len(rows)}
+
+    def set_date(self, b):
+        """Corrects the date in the library only. Without a date, the original one comes back."""
+        ids = [r["id"] for r in self._chosen(b)]
+        if b.get("date"):
+            marks.set_date(self.conn, ids, b["date"], bool(b.get("shift")))
+        else:
+            scanner.index_paths(marks.clear_date(self.conn, ids), self.settings, self.conn)
+            scanner.trust_file_times(self.conn)
+            marks.apply_dates(self.conn)
+            self.conn.commit()
+        return {"count": len(ids)}
+
+    def set_aside(self, b):
+        items = [(r["path"], None) for r in self._chosen(b)]
+        return self._start("Setting aside", lambda c, p, x: quarantine.quarantine_files(
+            c, self.settings, items, "chosen by you", "Set aside by you", p, x))
+
+    def copy_to(self, b):
+        paths = [r["path"] for r in self._chosen(b)]
+        folder = self.pick_folder()
+        if not folder:
+            return {"cancelled": True}
+        return self._start("Copying", lambda c, p, x: export.copy_to(paths, folder, p, x))
+
     def reveal(self, b):
         r = self.file_row(b["id"])
         if not r or r["kind"] not in ("image", "video") or not os.path.exists(r["path"]):
@@ -286,7 +333,8 @@ class App:
 
 GET = {"timeline", "periods", "item", "care", "job", "people", "person", "notes"}
 POST = {"save_period", "remove_period", "cover", "reveal", "scan", "backup", "undo", "cancel", "classic",
-        "name_group", "hide_group", "hide_person", "rename_person", "send_note", "remove_note"}
+        "name_group", "hide_group", "hide_person", "rename_person", "send_note", "remove_note",
+        "mark", "set_date", "set_aside", "copy_to"}
 
 
 class Handler(BaseHTTPRequestHandler):
