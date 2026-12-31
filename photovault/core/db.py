@@ -90,7 +90,8 @@ CREATE TABLE IF NOT EXISTS marks (
     favorite INTEGER NOT NULL DEFAULT 0,
     hidden INTEGER NOT NULL DEFAULT 0,
     trusted INTEGER NOT NULL DEFAULT 0,
-    date TEXT
+    date TEXT,
+    caption TEXT
 );
 
 CREATE TABLE IF NOT EXISTS ignored_groups (key TEXT PRIMARY KEY);
@@ -106,6 +107,12 @@ def connect(path=None) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.executescript(SCHEMA)
+    if not any(r["name"] == "caption" for r in conn.execute("PRAGMA table_info(marks)")):  # index from before captions
+        try:
+            conn.execute("ALTER TABLE marks ADD COLUMN caption TEXT")
+        except sqlite3.OperationalError as e:
+            if "duplicate column" not in str(e):  # another window was faster
+                raise
     return conn
 
 

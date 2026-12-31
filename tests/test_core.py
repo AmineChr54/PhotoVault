@@ -827,3 +827,37 @@ def test_mark_key_survives_an_exfat_disk():
         conn.execute("DELETE FROM files")
         conn.executemany("INSERT INTO files VALUES (1, ?)", [(ns * 1e-9,), (ns // 10**7 * 10**7 * 1e-9,)])
         assert conn.execute(f"SELECT COUNT(DISTINCT {marks.KEY}) FROM files").fetchone()[0] == 1, ns
+
+
+def test_caption_is_kept_and_added_to_an_older_index(tmp_path):
+    p = tmp_path / "old.db"
+    old = db.sqlite3.connect(p)
+    old.execute("CREATE TABLE marks (key TEXT PRIMARY KEY, favorite INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0, "
+                "trusted INTEGER NOT NULL DEFAULT 0, date TEXT)")
+    old.execute("INSERT INTO marks(key, favorite) VALUES ('1|2', 1)")
+    old.commit()
+    old.close()
+    conn = db.connect(p)
+    assert conn.execute("SELECT favorite, caption FROM marks").fetchone()[:] == (1, None)
+    conn.execute("INSERT INTO files(path, root, rel, top, name, ext, size, mtime, kind) "
+                 "VALUES ('x', 'r', 'x', 't', 'x', '.jpg', 5, 6.5, 'image')")
+    assert marks.set_caption(conn, 1, "  Our first snow ") == "Our first snow" == marks.caption(conn, 1)
+    marks.mark(conn, [1], favorite=True)
+    assert marks.caption(db.connect(p), 1) == "Our first snow"
+    marks.set_caption(conn, 1, "")
+    assert marks.caption(conn, 1) == ""
+
+
+def test_on_this_day(env):
+    from photovault.core import periods
+    s, conn, lib, org, tmp = env
+    for i, (n, d) in enumerate([("a", "2019:07:10"), ("b", "2019:07:10"), ("c", "2022:07:10"), ("d", "2022:07:11"), ("now", "2024:07:10")]):
+        make_jpg(str(lib / "A" / f"{n}.jpg"), color=(i * 40, 9, 9), size=(400 + i, 300), exif_date=d + " 08:00:00")
+        os.utime(lib / "A" / f"{n}.jpg", (1_600_000_000 + i,) * 2)
+    scanner.scan(s, conn=conn)
+    ids = {n: r["id"] for n, r in _by_name(conn).items()}
+    day = periods.dt.date(2024, 7, 10)
+    assert [(x["day"], x["years"], x["count"]) for x in periods.on_this_day(conn, day)] == [("2022-07-10", 2, 1), ("2019-07-10", 5, 2)]
+    marks.mark(conn, [ids["c.jpg"]], hidden=True)
+    left = periods.on_this_day(conn, day, without={_by_name(conn)["a.jpg"]["path"]})
+    assert [(x["day"], x["count"], x["cover"]) for x in left] == [("2019-07-10", 1, ids["b.jpg"])]

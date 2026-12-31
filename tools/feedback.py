@@ -38,6 +38,8 @@ def main(args):
         said = dict(zip(voices, r.stdout.splitlines()))
     for n in notes:
         print(f"== {n['id']}  page: {n['page']}  version: {n['version']}\n{n['text']}")
+        if n.get("photo"):
+            print("   about the photo:", "  ".join(f"{k}={v}" for k, v in n["photo"].items()))
         for f in n["files"]:
             p = os.path.join(feedback.folder(), n["id"], f)
             print(f"   {p}" + (f"\n   said: {said.get(p, '(not transcribed)')}" if f.startswith("voice") else ""))
