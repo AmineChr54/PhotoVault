@@ -225,6 +225,142 @@ def test_backup_refuses_missing_drive(env):
         backup.run(conn, s)
 
 
+def test_backup_with_missing_source_is_never_ok(env):
+    s, conn, lib, org, tmp = env
+    write(str(org / "a.jpg"), b"A")
+    gone = str(tmp / "Gone")
+    s.backup_sources = [str(org), gone]
+    r = backup.run(conn, s)
+    assert r["copied"] == 1  # the folder that exists is still backed up
+    assert r["status"] == "incomplete" and r["errors"] == 1
+    assert r["missing_sources"] == [gone] and gone in r["error_list"][0]
+    assert db.get_meta(conn, "last_backup") is None
+    assert backup.history(conn)[0]["status"] == "incomplete"
+    assert backup.verify(s)["missing_sources"] == [gone]
+
+
+def test_backup_with_no_usable_source_is_refused(env):
+    s, conn, lib, org, tmp = env
+    for sources in ([str(tmp / "Gone")], []):
+        s.backup_sources = sources
+        with pytest.raises(RuntimeError):
+            backup.run(conn, s)
+    assert db.get_meta(conn, "last_backup") is None and len(backup.history(conn)) == 0
+
+
+def _two_sources(s, lib, org):
+    """Two backed-up folders with one file each, already mirrored."""
+    write(str(lib / "l.jpg"), b"L")
+    write(str(org / "o.jpg"), b"O")
+    s.backup_sources = [str(lib), str(org)]
+
+
+def test_backup_source_that_drops_out_while_listing(env, monkeypatch):
+    s, conn, lib, org, tmp = env
+    _two_sources(s, lib, org)
+    assert backup.run(conn, s)["status"] == "ok"
+    before = db.get_meta(conn, "last_backup")
+    real = backup._listing
+
+    def listing(root, cancel=None, errors=None):
+        if root == str(org):
+            os.rename(org, tmp / "unplugged")
+            return {}
+        return real(root, cancel, errors)
+    monkeypatch.setattr(backup, "_listing", listing)
+    r = backup.run(conn, s)
+    assert r["status"] == "incomplete" and r["archived"] == 0 and str(org) in r["missing_sources"]
+    assert (tmp / "Backup" / "Photos" / "o.jpg").exists()
+    assert db.get_meta(conn, "last_backup") == before
+
+
+def test_backup_source_that_drops_out_while_copying(env, monkeypatch):
+    s, conn, lib, org, tmp = env
+    _two_sources(s, lib, org)
+    for i in range(5):
+        write(str(org / f"{i}.jpg"), b"x")
+    real = backup.hashing.copy_with_hash
+
+    def copy(src, dst, cancel=None):
+        if src.startswith(str(org)) and org.exists():
+            os.rename(org, tmp / "unplugged")
+        return real(src, dst, cancel)
+    monkeypatch.setattr(backup.hashing, "copy_with_hash", copy)
+    r = backup.run(conn, s)
+    assert r["status"] == "incomplete" and r["copied"] == 1
+    assert db.get_meta(conn, "last_backup") is None
+
+
+def test_backup_unreadable_files_are_not_archived_as_deleted(env, monkeypatch):
+    s, conn, lib, org, tmp = env
+    write(str(org / "a.jpg"), b"A")
+    write(str(org / "locked" / "b.jpg"), b"B")
+    assert backup.run(conn, s)["status"] == "ok"
+    real = os.stat
+
+    def stat(path, *a, **k):
+        if str(path) == str(org / "locked" / "b.jpg"):
+            raise PermissionError("no access")
+        return real(path, *a, **k)
+    monkeypatch.setattr(backup.os, "stat", stat)
+    r = backup.run(conn, s)
+    monkeypatch.undo()
+    assert r["archived"] == 0 and r["status"] == "incomplete"
+    assert (tmp / "Backup" / "Photos" / "locked" / "b.jpg").read_bytes() == b"B"
+
+
+def test_backup_suddenly_empty_source_keeps_its_mirror(env):
+    s, conn, lib, org, tmp = env
+    _two_sources(s, lib, org)
+    backup.run(conn, s)
+    os.remove(org / "o.jpg")
+    r = backup.run(conn, s)
+    assert r["status"] == "incomplete" and r["archived"] == 0
+    assert (tmp / "Backup" / "Photos" / "o.jpg").exists()
+    assert backup.verify(s)["problems"]
+
+
+def test_backup_refuses_layouts_that_would_mix_folders(env):
+    s, conn, lib, org, tmp = env
+    write(str(tmp / "x" / "Photos" / "a.jpg"), b"1")
+    write(str(tmp / "y" / "Photos" / "a.jpg"), b"2")
+    s.backup_sources = [str(tmp / "x" / "Photos"), str(tmp / "y" / "Photos")]
+    with pytest.raises(RuntimeError, match="both called"):
+        backup.run(conn, s)
+    s.backup_sources = [str(tmp)]
+    with pytest.raises(RuntimeError, match="inside"):
+        backup.run(conn, s)
+    assert not (tmp / "Backup").exists()
+
+
+def test_backup_of_a_whole_drive_gets_its_own_folder():
+    s = config.Settings(backup_target=r"T:\Backup")
+    assert backup.dest_for(s, "R:\\") == r"T:\Backup\Drive_R"
+
+
+def test_backup_never_replaces_an_unlisted_target_file(env, monkeypatch):
+    s, conn, lib, org, tmp = env
+    write(str(org / "a.jpg"), b"new")
+    write(str(tmp / "Backup" / "Photos" / "a.jpg"), b"older")
+    real = backup._listing
+    monkeypatch.setattr(backup, "_listing", lambda root, cancel=None, errors=None:
+                        {} if "Backup" in root else real(root, cancel, errors))
+    backup.run(conn, s)
+    kept = [p.read_bytes() for p in (tmp / "Backup" / backup.ARCHIVE).rglob("a.jpg")]
+    assert kept == [b"older"]
+
+
+def test_backup_names_library_folders_it_does_not_cover(env):
+    s, conn, lib, org, tmp = env
+    write(str(org / "a.jpg"), b"A")
+    write(str(lib / "b.jpg"), b"B")
+    assert backup.run(conn, s)["uncovered"] == [str(lib)]
+    s.backup_sources = [str(tmp)]  # a parent folder covers everything below it
+    assert backup.uncovered_roots(s) == []
+    s.backup_sources = [str(tmp / "Lib")]  # a name that only starts the same does not
+    assert backup.uncovered_roots(s) == [str(lib), str(org)]
+
+
 # ---------- import ----------
 def test_import_skips_existing_and_verifies(env):
     s, conn, lib, org, tmp = env
