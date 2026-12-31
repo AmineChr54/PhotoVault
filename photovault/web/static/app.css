@@ -137,7 +137,7 @@ dialog:has(.feedback) { width: 560px; }
 .tile em { position: absolute; left: 9px; bottom: 6px; font-style: normal; color: #fff; text-shadow: 0 0 3px rgb(0 0 0 / .9); }
 #lane .head button { opacity: 0; padding: 0 4px; } #lane .head:hover button, #lane .head button:focus-visible, .picking #lane .head button, .picking .head button { opacity: 1; }
 #lane .head button:hover { color: var(--text); }
-#picks { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 4; display: flex; align-items: center; gap: 8px; max-width: calc(100vw - 32px);
+#picks { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 4; width: max-content; display: flex; align-items: center; gap: 8px; max-width: calc(100vw - 32px);
   flex-wrap: wrap; padding: 10px 12px 10px 18px; border: 1px solid var(--line); border-radius: 14px; background: var(--bg); box-shadow: 0 8px 30px rgb(0 0 0 / .28); }
 #picks[hidden] { display: none; } #picks b { margin-right: 8px; font-variant-numeric: tabular-nums; }
 #zoom { width: 120px; accent-color: var(--accent); }
