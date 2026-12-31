@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from PIL import Image
 
-from . import organize
+from . import marks, organize
 
 TINY_PIXELS = 160 * 160
 
@@ -84,5 +84,4 @@ def set_manual_date(conn, ids, date_str: str) -> None:
     """date_str: 'YYYY-MM-DD' or 'YYYY-MM-DD HH:MM:SS'. Stored in the library only (files are not changed)."""
     if len(date_str) == 10:
         date_str += " 12:00:00"
-    conn.executemany("UPDATE files SET date_taken=?, date_src='manual' WHERE id=?", [(date_str, i) for i in ids])
-    conn.commit()
+    marks.set_date(conn, ids, date_str)

@@ -159,7 +159,11 @@ class HealthPage(Page):
         if not re.fullmatch(r"(19|20)\d\d-\d\d-\d\d", text.strip()):
             info(self, "Set date", "Please use the format YYYY-MM-DD, e.g. 2019-08-15.")
             return
-        health.set_manual_date(self.ctx.conn, [r["id"] for r in sel], text.strip())
+        try:
+            health.set_manual_date(self.ctx.conn, [r["id"] for r in sel], text.strip())
+        except (ValueError, LookupError, OSError) as e:
+            info(self, "Set date", str(e))
+            return
         self._drop("no_date", {r["path"] for r in sel})
 
 

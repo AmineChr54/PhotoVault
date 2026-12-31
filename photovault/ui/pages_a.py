@@ -185,7 +185,7 @@ class FileCard(QFrame):
         lay.addWidget(self.radio)
         res = f"{row['width']}×{row['height']}" if row["width"] else ""
         date_src = {"exif": "camera date", "video": "video date", "filename": "from filename",
-                    "mtime": "file date (unsure)", "manual": "set manually"}.get(row["date_src"], "")
+                    "mtime": "file date (unsure)", "file": "file date", "manual": "set manually"}.get(row["date_src"], "")
         txt = QLabel(f"<b>{row['name']}</b><br><span style='color:{theme.tokens()['text2']}'>{os.path.dirname(row['rel']) or row['top']}</span>"
                      f"<br>{human(row['size'])} {('· ' + res) if res else ''}<br>{(row['date_taken'] or '')[:16]} "
                      f"<span style='color:{theme.tokens()['text2']}'>({date_src})</span>")
