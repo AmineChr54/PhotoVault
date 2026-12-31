@@ -76,6 +76,15 @@ CREATE TABLE IF NOT EXISTS backups (
     status TEXT
 );
 
+CREATE TABLE IF NOT EXISTS periods (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    first_day TEXT NOT NULL,
+    last_day TEXT,
+    kind TEXT NOT NULL DEFAULT 'chapter',
+    cover INTEGER
+);
+
 CREATE TABLE IF NOT EXISTS ignored_groups (key TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 """
