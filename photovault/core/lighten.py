@@ -1,5 +1,5 @@
 """Lighter copies for the library on this PC: an original is swapped for a smaller version once its exact content was found
-on an external drive. The drive is only ever read.
+on another physical disk. That drive is only ever read.
 
 One file at a time, and at every moment a complete file is in the library or one step away from it:
     1. the lighter version is made in the staging folder (inside the quarantine folder)
@@ -10,52 +10,59 @@ settle() repairs whatever a crash left between two steps. It and everything else
 (core/joblock.py), never twice at the same time."""
 import collections
 import contextlib
-import ctypes
 import errno
-import mmap
+import functools
 import os
 import re
 import shutil
 import sqlite3
 import time
 
-from . import backup, config, dates, db, hashing, journal, lighter, marks, places, scanner
+from . import backup, config, dates, db, hashing, journal, lighter, marks, originals, places, scanner
 from .edits import _patient
+from .originals import key_of, stat_of, volume_of
 
 STAGE = "_Lighter"  # staging folder inside the quarantine folder
 REASON = "lighter copy in its place"
 RESERVE = 300 << 20  # free space that always stays
-KINDS = {".jpg", ".jpeg"} | lighter.VIDEO_EXT
 SKIP_DIRS = {backup.ARCHIVE.lower(), backup.DB_DIR.lower(), "$recycle.bin", "system volume information"}
-NOTES = ("marks", "geo", "quality", "kept_series", "kept_suggestions")  # tables with a marks.KEY in the column `key`
 # These say something about the PC and not about the file, so they are not remembered
 _PASSING = {"ffmpeg is not installed", "can't be read", "could not be made smaller (MemoryError)"}
 
 # In the database, so that it also holds when a file is moved back by code that knows nothing about lighter copies.
-# Created before the first swap.
-_SYNC = """BEGIN
-    INSERT INTO marks(key, favorite, hidden, trusted, date, caption)
+# Made new before every job here, so a changed definition arrives in every index.
+_MARKS = "favorite, hidden, trusted, date, caption"
+_SYNC = f"""BEGIN
+    INSERT INTO marks(key, {_MARKS})
     SELECT DISTINCT was, NEW.favorite, NEW.hidden, NEW.trusted, NEW.date, NEW.caption FROM lightened WHERE key=NEW.key AND was<>key
+        AND NOT EXISTS (SELECT 1 FROM files WHERE files.size=lightened.orig_size AND {marks.KEY}=lightened.was)
     ON CONFLICT(key) DO UPDATE SET favorite=excluded.favorite, hidden=excluded.hidden, trusted=excluded.trusted,
         date=excluded.date, caption=excluded.caption;
 END;"""
-TRIGGERS = f"""
+TRIGGERS = "".join(f"DROP TRIGGER IF EXISTS lightened_{x};\n" for x in (
+    "mark_new", "mark_set", "original_gone", "out_new", "out_moved")) + f"""
 -- What is marked on the lighter copy also counts for its original: a photo hidden later must not reappear after an undo.
-CREATE TRIGGER IF NOT EXISTS lightened_mark_new AFTER INSERT ON marks
+-- But not while another full copy of the photo is in the library, which has the same key and its own life.
+CREATE TRIGGER lightened_mark_new AFTER INSERT ON marks
 WHEN EXISTS (SELECT 1 FROM lightened WHERE key=NEW.key) {_SYNC}
-CREATE TRIGGER IF NOT EXISTS lightened_mark_set AFTER UPDATE ON marks
+CREATE TRIGGER lightened_mark_set AFTER UPDATE ON marks
 WHEN EXISTS (SELECT 1 FROM lightened WHERE key=NEW.key) {_SYNC}
 -- Once the original has left the quarantine, undo must not take the lighter copy out of the library.
-CREATE TRIGGER IF NOT EXISTS lightened_original_gone AFTER UPDATE OF state ON quarantine WHEN NEW.state IN ('emptied', 'restored')
+CREATE TRIGGER lightened_original_gone AFTER UPDATE OF state ON quarantine WHEN NEW.state IN ('emptied', 'restored')
 BEGIN
     DELETE FROM moves WHERE (op_id, src) IN (SELECT op_id, stage FROM lightened WHERE qpath=NEW.qpath AND state IN ('moving', 'in'));
     UPDATE lightened SET state=CASE NEW.state WHEN 'emptied' THEN 'emptied' ELSE 'undone' END
     WHERE qpath=NEW.qpath AND state IN ('moving', 'in');
+    -- The original is back: with another copy around, the marks were not passed on so far. In doubt it is hidden.
+    INSERT INTO marks(key, {_MARKS}) SELECT l.was, {", ".join("m." + x for x in _MARKS.split(", "))}
+    FROM lightened l JOIN marks m ON m.key=l.key WHERE l.qpath=NEW.qpath AND l.state='undone' AND l.was<>l.key
+    ON CONFLICT(key) DO UPDATE SET favorite=MAX(favorite, excluded.favorite), hidden=MAX(hidden, excluded.hidden),
+        trusted=MAX(trusted, excluded.trusted), date=COALESCE(excluded.date, date), caption=COALESCE(excluded.caption, caption);
 END;
 -- A lighter copy that was taken out again is not part of the library.
-CREATE TRIGGER IF NOT EXISTS lightened_out_new AFTER INSERT ON files WHEN EXISTS (SELECT 1 FROM lightened WHERE stage=NEW.path)
+CREATE TRIGGER lightened_out_new AFTER INSERT ON files WHEN EXISTS (SELECT 1 FROM lightened WHERE stage=NEW.path)
 BEGIN DELETE FROM files WHERE path=NEW.path; END;
-CREATE TRIGGER IF NOT EXISTS lightened_out_moved AFTER UPDATE OF path ON files WHEN EXISTS (SELECT 1 FROM lightened WHERE stage=NEW.path)
+CREATE TRIGGER lightened_out_moved AFTER UPDATE OF path ON files WHEN EXISTS (SELECT 1 FROM lightened WHERE stage=NEW.path)
 BEGIN DELETE FROM files WHERE path=NEW.path; END;
 """
 
@@ -75,23 +82,6 @@ def _noop(*a):
 def _check(cancel):
     if cancel is not None and cancel.is_set():
         raise InterruptedError
-
-
-def volume_of(path) -> str:
-    """The volume a file is really on, also behind junctions, links and subst drives."""
-    return str(os.stat(path).st_dev)
-
-
-def key_of(st) -> str:
-    """marks.KEY of a file on disk."""
-    return f"{st.st_size}|{int(st.st_mtime * 100 + 0.00005)}"
-
-
-def _stat(path):
-    try:
-        return os.stat(path)
-    except OSError:
-        return None
 
 
 def _full(e) -> bool:
@@ -160,24 +150,11 @@ def index_originals(conn, folder, progress=_noop, cancel=None) -> dict:
             "unreadable": unreadable[:200], "seconds": round(time.time() - t0, 1)}
 
 
-def _own_folders(settings) -> list:
-    """Folders the app itself moves files in. A copy there is no safe original."""
-    return [os.path.normcase(os.path.realpath(d)).rstrip("\\/") + os.sep
-            for d in [*settings.library_roots, settings.organized_root, settings.quarantine_dir] if d]
-
-
-def _candidates(conn, own, volume, size, hash_) -> list:
-    """Paths on other volumes that had this content when they were indexed."""
-    return [r["path"] for r in conn.execute("SELECT path FROM originals WHERE size=? AND hash=? AND volume<>? ORDER BY path",
-                                            (size, hash_, volume))
-            if not any(os.path.normcase(os.path.realpath(r["path"])).startswith(o) for o in own)]
-
-
 # ---------- what can be done ----------
 def plan(conn, settings, progress=_noop, cancel=None, ids=None) -> dict:
     """Sort the library's photos and videos (or just `ids`). Each group has "files" and "bytes":
         ready     a known original on a drive; also "ids", and "away": how many of those drives are not connected now
-        without   no known original, they stay as they are
+        without   no known original on another physical disk, they stay as they are
         keep      can't be made smaller; also "why": {reason: files}
         lighter   lighter copies already
         missing   not there right now
@@ -188,39 +165,52 @@ def plan(conn, settings, progress=_noop, cancel=None, ids=None) -> dict:
     sizes = {r[0] for r in conn.execute("SELECT DISTINCT size FROM originals")}
     kept = {r["hash"]: r["why"] for r in conn.execute("SELECT hash, why FROM lighten_kept")}
     light = {r[0] for r in conn.execute("SELECT key FROM lightened")}
-    own, volumes, there = _own_folders(settings), {}, {}
+    disks = {}
     rows = conn.execute(f"SELECT id, path, ext, size, hash, {marks.KEY} AS key FROM files "
                         "WHERE kind IN ('image','video') AND size>0 ORDER BY path").fetchall()
     if ids is not None:
         ids = {int(i) for i in ids}
         rows = [r for r in rows if r["id"] in ids]
 
+    def disk(path):
+        folder = os.path.dirname(path)
+        if folder not in disks:
+            disks[folder] = originals.disk_of(folder)
+        return disks[folder]
+
+    @functools.cache
+    def connected(root):
+        return os.path.exists(root)
+
+    def there(d):
+        return connected(os.path.splitdrive(d)[0] + os.sep)
+
+    def elsewhere(path, d):
+        return there(d) and None not in (disk(path), disk(d)) and disk(path) != disk(d)
+
     def group(r):
         if r["key"] in light:
             return "lighter"
-        if r["ext"] not in KINDS:
+        if r["ext"] not in originals.KINDS:
             why["kind of file"] += 1
             return "keep"
         if r["size"] not in sizes:
             return "without"
-        folder, h = os.path.dirname(r["path"]), r["hash"]
+        h = r["hash"]
         try:
-            if folder not in volumes:
-                volumes[folder] = volume_of(folder)
             if not h:
                 h = hashing.full_hash(r["path"], cancel)
                 conn.execute("UPDATE files SET hash=? WHERE id=?", (h, r["id"]))
         except OSError:
             return "missing"
-        drives = _candidates(conn, own, volumes[folder], r["size"], h)
-        if not drives:
+        drives = originals.candidates(conn, settings, r["size"], h)
+        away = not any(map(there, drives))
+        if not drives or not away and not any(elsewhere(r["path"], d) for d in drives):
             return "without"
         if h in kept:
             why[kept[h]] += 1
             return "keep"
-        letters = {os.path.splitdrive(d)[0] + os.sep for d in drives}
-        there.update({x: os.path.exists(x) for x in letters - set(there)})
-        out["ready"]["away"] += not any(there[x] for x in letters)
+        out["ready"]["away"] += away
         out["ready"]["ids"].append(r["id"])
         return "ready"
 
@@ -246,11 +236,15 @@ def try_again(conn) -> int:
     return n
 
 
-def stands_for(conn, h: str) -> str | None:
-    """Path of the lighter copy in the library whose original has this content hash."""
-    r = conn.execute(f"""SELECT files.path FROM files JOIN lightened l ON l.key={marks.KEY} AND l.size=files.size
-                         WHERE l.orig_hash=?""", (h,)).fetchone()
-    return r["path"] if r else None
+def stands_for(conn, settings, path, size, h, source, cancel=None) -> str | None:
+    """Path of the lighter copy in the library that was made from this file outside the library (content hash h) - only if the
+    same file could be read just now from another disk than the file's own, and not from the folder `source`."""
+    for r in conn.execute(f"""SELECT DISTINCT files.path, files.size, files.mtime FROM files
+                              JOIN lightened l ON l.key={marks.KEY} AND l.size=files.size WHERE l.orig_hash=?""", (h,)).fetchall():
+        st = stat_of(r["path"])
+        if st and st.st_size == r["size"] and abs(st.st_mtime - r["mtime"]) < 1 and not originals.inside(r["path"], [source]):
+            return r["path"] if originals.proof(conn, settings, path, size, h, cancel, [source])[0] else None
+    return None
 
 
 def summary(conn) -> dict:
@@ -263,50 +257,7 @@ def summary(conn) -> dict:
             "kept": conn.execute("SELECT COUNT(*) FROM lighten_kept").fetchone()[0]}
 
 
-# ---------- comparing ----------
-def _open_uncached(path):
-    """Open for reading past Windows' memory cache, so that what is compared really comes from the drive."""
-    if os.name == "nt":
-        import msvcrt
-        create = ctypes.WinDLL("kernel32", use_last_error=True).CreateFileW
-        create.argtypes = [ctypes.c_wchar_p, *[ctypes.c_uint32] * 2, ctypes.c_void_p, *[ctypes.c_uint32] * 2, ctypes.c_void_p]
-        create.restype = ctypes.c_void_p
-        # read, shared; existing file; no buffering + sequential
-        h = create(path, 0x80000000, 3, None, 3, 0x20000000 | 0x08000000, None)
-        if h not in (None, ctypes.c_void_p(-1).value):
-            return open(msvcrt.open_osfhandle(h, os.O_RDONLY), "rb", buffering=0)
-    return open(path, "rb", buffering=0)
-
-
-def _same(path, drive, cancel=None) -> bool:
-    """Byte for byte. The buffer comes from mmap because uncached reading needs an aligned one."""
-    with open(path, "rb") as a, _open_uncached(drive) as b, mmap.mmap(-1, hashing.CHUNK) as buf:
-        left = os.fstat(a.fileno()).st_size
-        if os.fstat(b.fileno()).st_size != left:
-            return False
-        while left:
-            _check(cancel)
-            n = b.readinto(buf)
-            if not n or a.read(n) != buf[:n]:
-                return False
-            left -= n
-    return True
-
-
 # ---------- notes about a file ----------
-def _notes(conn) -> list:
-    return [t for t in NOTES if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (t,)).fetchone()]
-
-
-def _copy_notes(conn, was, key) -> None:
-    """Everything known under the key `was` also counts for `key`."""
-    for t in _notes(conn):
-        rest = ", ".join(r["name"] for r in conn.execute(f"PRAGMA table_info({t})") if r["name"] != "key")
-        conn.execute(f"DELETE FROM {t} WHERE key=?", (key,))
-        rest = ", " + rest if rest else ""
-        conn.execute(f"INSERT INTO {t}(key{rest}) SELECT ?{rest} FROM {t} WHERE key=?", (key, was))
-
-
 def _own_key(conn, stage, st, was, hash_, path) -> str:
     """Give the lighter file the original's time and return its key. If a different file has this key already, the time moves
     by two seconds (every disk can store that), otherwise the two would share their marks."""
@@ -355,7 +306,7 @@ def _forget(conn, r) -> None:
     conn.execute("DELETE FROM lightened WHERE id=?", (r["id"],))
     if not conn.execute(f"""SELECT 1 FROM lightened WHERE key=? UNION ALL SELECT 1 FROM files WHERE size=? AND {marks.KEY}=?""",
                         (r["key"], r["size"], r["key"])).fetchone():
-        for t in _notes(conn):
+        for t in originals.note_tables(conn):
             conn.execute(f"DELETE FROM {t} WHERE key=?", (r["key"],))
     conn.commit()
 
@@ -363,6 +314,10 @@ def _forget(conn, r) -> None:
 def _finish(conn, settings, r) -> None:
     """The lighter copy is in its place: update the index. The row stays the same one and keeps its date."""
     st = os.stat(r["path"])
+    conn.commit()
+    conn.execute("BEGIN IMMEDIATE")  # nobody can mark anything until this is done
+    if conn.execute(f"SELECT 1 FROM files WHERE path=? AND {marks.KEY}=?", (r["path"], r["was"])).fetchone():
+        originals.copy_notes(conn, r["was"], r["key"])  # again: the user may have marked it since the swap began
     if not conn.execute("UPDATE files SET size=?, mtime=?, hash=? WHERE path=?",
                         (st.st_size, st.st_mtime, r["hash"], r["path"])).rowcount:
         scanner.index_paths([r["path"]], settings, conn)
@@ -370,16 +325,18 @@ def _finish(conn, settings, r) -> None:
     conn.commit()
 
 
-def _swap(conn, settings, row, op, own, cancel) -> dict:
+def _swap(conn, settings, row, op, cancel) -> dict:
     """One file. Returns {"after": size} or {"why": reason it can't be made smaller}."""
     path, size = row["path"], row["size"]
     st = os.stat(path)
     if os.path.islink(path) or st.st_size != size or key_of(st) != row["key"]:
         raise _Skip("changed since the last look for new photos")
     here = volume_of(path)
-    drives = [d for d in _candidates(conn, own, here, size, row["hash"]) if (s := _stat(d)) and s.st_size == size]
+    drives = [d for d in originals.candidates(conn, settings, size, row["hash"]) if (s := stat_of(d)) and s.st_size == size]
     if not drives:
         raise _Skip("the drive with the original is not connected")
+    if not any(originals.apart(path, d) for d in drives):
+        raise _Skip("the other copy is not certain to be on another disk")
     with open(path, "rb"):  # locked by another program? Then say so, before the file is called unsuitable
         pass
     folder = os.path.join(settings.quarantine_dir, STAGE, str(op))
@@ -398,11 +355,13 @@ def _swap(conn, settings, row, op, own, cancel) -> dict:
                 conn.execute("INSERT OR REPLACE INTO lighten_kept(hash, why) VALUES (?,?)", (row["hash"], why))
                 conn.commit()
             return {"why": why}
+        if originals.read_marker(stage)[:2] != (row["hash"], size):
+            raise _Skip("changed since the last look for new photos")
         with open(stage, "r+b") as f:
             os.fsync(f.fileno())
         light_hash = hashing.full_hash(stage, cancel)
 
-        drive = _verified(conn, path, here, drives, cancel)
+        drive = _verified(conn, path, drives, cancel)
         now = os.stat(path)
         if (now.st_size, now.st_mtime_ns) != (st.st_size, st.st_mtime_ns):
             raise _Skip("it was just changed by another program")
@@ -429,14 +388,14 @@ def _swap(conn, settings, row, op, own, cancel) -> dict:
     return {"after": r["size"]}
 
 
-def _verified(conn, path, here, drives, cancel) -> str:
-    """The first copy on another volume that has exactly this content right now."""
+def _verified(conn, path, drives, cancel) -> str:
+    """The first copy on another physical disk that has exactly this content right now."""
     differs = False
     for d in drives:
         try:
-            if volume_of(d) == here:  # the index was made when another drive had this letter
+            if not originals.apart(path, d):
                 continue
-            if _same(path, d, cancel):
+            if originals.same(path, d, cancel):
                 return d
         except InterruptedError:
             raise
@@ -469,7 +428,7 @@ def _announce(conn, settings, row, op, st, stage, light_hash, drive):
                                               qpath, drive, ts) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                      (op, path, key, was, new.st_size, new.st_mtime, light_hash, st.st_size, st.st_mtime, row["hash"], stage,
                       qpath, drive, time.time())).lastrowid
-    _copy_notes(conn, was, key)
+    originals.copy_notes(conn, was, key)
     conn.execute("INSERT OR REPLACE INTO quarantine(qpath, original, kept, reason, size, ts, op_id) VALUES (?,?,?,?,?,?,?)",
                  (qpath, path, drive, REASON, st.st_size, time.time(), op))
     return conn.execute("SELECT * FROM lightened WHERE id=?", (i,)).fetchone()
@@ -485,10 +444,9 @@ def run(conn, settings, progress=_noop, cancel=None, ids=None, ai=None) -> dict:
     todo = plan(conn, settings, progress, cancel, ids)["ready"]["ids"]
     if not todo:
         return {"lighter": 0, "before": 0, "after": 0, "kept": {}, "skipped": [], "status": "ok", "op": None, "ai_linked": None}
-    conn.executescript(TRIGGERS)
     op = db.new_op(conn, "lighten", "Lighter copies on this PC", True)
     conn.commit()
-    own, kept, skipped = _own_folders(settings), collections.Counter(), []
+    kept, skipped = collections.Counter(), []
     n = before = after = 0
     status, linked = "ok", None
     try:
@@ -496,7 +454,7 @@ def run(conn, settings, progress=_noop, cancel=None, ids=None, ai=None) -> dict:
             row = conn.execute(f"SELECT files.*, {marks.KEY} AS key FROM files WHERE id=?", (fid,)).fetchone()
             try:
                 _check(cancel)
-                r = _swap(conn, settings, row, op, own, cancel)
+                r = _swap(conn, settings, row, op, cancel)
                 if "why" in r:
                     kept[r["why"]] += 1
                 else:
@@ -535,12 +493,20 @@ def run(conn, settings, progress=_noop, cancel=None, ids=None, ai=None) -> dict:
 
 
 # ---------- after a crash, and undo ----------
+def _ready(conn) -> None:
+    """The index must reach the disk before files move: after a power cut, moves that nobody knows of would be left."""
+    conn.commit()
+    conn.execute("PRAGMA synchronous=FULL")
+    conn.executescript(f"BEGIN IMMEDIATE;\n{TRIGGERS}COMMIT;")  # at no moment without them
+
+
 def settle(conn, settings) -> dict:
-    """Bring every swap to a clean end that was cut off by a crash, or whose undo was. Returns {"finished", "restored",
-    "problems": [text]}. Cheap if there is nothing to do; good to call at the start of the app (as a job)."""
-    out = {"finished": 0, "restored": 0, "problems": []}
-    if not os.path.isdir(settings.quarantine_dir):  # maybe on a drive that is not there
-        return out
+    """Bring every swap to a clean end that was cut off by a crash, or whose undo was, and list originals in quarantine again
+    that the index has forgotten. Returns {"finished", "restored", "listed", "problems": [text]}. Good to call at the start
+    of the app and before a scan (as a job)."""
+    out = {"finished": 0, "restored": 0, "listed": 0, "problems": []}
+    _ready(conn)
+    conn.execute("UPDATE moves SET op_id=-op_id WHERE op_id<0")  # see undo()
     top = os.path.join(settings.quarantine_dir, STAGE)
     staged = {os.path.normcase(os.path.join(dp, n)) for dp, _, fns in os.walk(top) for n in fns}
     for r in conn.execute("SELECT * FROM lightened WHERE state<>'undone' ORDER BY id").fetchall():
@@ -571,16 +537,18 @@ def settle(conn, settings) -> dict:
             conn.execute("INSERT OR IGNORE INTO quarantine(qpath, original, kept, reason, size, ts, op_id) VALUES (?,?,?,?,?,?,?)",
                          (r["stage"], r["path"], r["path"], "lighter copy, the original is back", r["size"], time.time(), r["op_id"]))
     conn.commit()
+    _list_forgotten(conn, settings, out)
     return out
 
 
 def _settle_one(conn, settings, r, has_stage, out) -> None:
-    path, st = r["path"], _stat(r["path"])
+    path, st = r["path"], stat_of(r["path"])
     original_here = bool(st) and key_of(st) == r["was"]
     lighter_here = bool(st) and key_of(st) == r["key"]
 
     def state(new):  # TRIGGERS do the rest
-        conn.execute("UPDATE quarantine SET state=? WHERE qpath=? AND state='in'", (new, r["qpath"]))
+        if not conn.execute("UPDATE quarantine SET state=? WHERE qpath=? AND state='in'", (new, r["qpath"])).rowcount:
+            conn.execute("UPDATE lightened SET state=? WHERE id=?", ("undone" if new == "restored" else new, r["id"]))
 
     if os.path.exists(r["qpath"]):
         if st is None and (has_stage or r["state"] == "moving"):  # stopped half way: the original goes back
@@ -623,13 +591,75 @@ def _settle_one(conn, settings, r, has_stage, out) -> None:
             _forget(conn, r)
         else:
             state("restored")
-    else:  # the original was removed from quarantine by hand
+    else:
         if st is None and has_stage:
             _patient(journal.safe_move, r["stage"], path)
             _finish(conn, settings, r)
             out["restored"] += 1
-        state("emptied")
+        # Removed from quarantine by hand - or only out of sight, because that folder is away or another one was chosen
+        if os.path.isdir(settings.quarantine_dir) and originals.inside(r["qpath"], [settings.quarantine_dir]):
+            state("emptied")
     conn.commit()
+
+
+def _list_forgotten(conn, settings, out) -> None:
+    """Originals in quarantine that the index does not list: it lost its last entries in a power cut, or is an older one."""
+    listed = {os.path.normcase(r[0]) for r in conn.execute("SELECT qpath FROM quarantine WHERE state='in'")}
+    qdir = settings.quarantine_dir
+    for dp, dns, fns in os.walk(qdir):
+        dns[:] = [d for d in dns if d != STAGE or os.path.normcase(dp) != os.path.normcase(qdir)]
+        for n in fns:
+            q = os.path.join(dp, n)
+            if os.path.normcase(q) in listed or os.path.splitext(n)[1].lower() not in originals.KINDS:
+                continue
+            try:
+                _list_again(conn, settings, q, out)
+            except OSError as e:
+                conn.rollback()
+                out["problems"].append(f"{q}: {e}")
+
+
+def _list_again(conn, settings, q, out) -> None:
+    st = os.stat(q)
+    was, h, place = key_of(st), None, None
+    top, _, rest = os.path.relpath(q, settings.quarantine_dir).partition(os.sep)
+    stem, ext = os.path.splitext(rest)
+    for root in settings.existing_roots() if rest else ():
+        for name in dict.fromkeys((rest, re.sub(r"_\d+$", "", stem) + ext)):
+            p = os.path.join(root, name)
+            if os.path.normcase(os.path.basename(root.rstrip("\\/"))) != os.path.normcase(top) or place:
+                continue
+            if not os.path.exists(p):
+                if conn.execute(f"SELECT 1 FROM files WHERE path=? AND {marks.KEY}=?", (p, was)).fetchone():
+                    _patient(journal.safe_move, q, p)  # the index says it is still there, and nothing else is
+                    out["restored"] += 1
+                    return
+                continue
+            m = originals.read_marker(p)
+            if m and m.intact and m.size == st.st_size:
+                h = h or hashing.full_hash(q)
+                place = p if h == m.hash else None
+    if not place:  # the lighter copy may have been moved since
+        rows = conn.execute(f"""SELECT files.path, l.orig_hash FROM lightened l JOIN files ON l.key={marks.KEY}
+                                WHERE l.orig_size=?""", (st.st_size,)).fetchall()
+        if rows:
+            h = hashing.full_hash(q)
+            place = next((r["path"] for r in rows if r["orig_hash"] == h and os.path.exists(r["path"])), None)
+        if not place:
+            return
+    new = os.stat(place)
+    key = key_of(new)
+    if not conn.execute("""UPDATE lightened SET state='in', qpath=?, was=?, orig_mtime=? WHERE id=(
+                           SELECT id FROM lightened WHERE key=? AND orig_hash=? AND (state<>'in' OR qpath=?) LIMIT 1)""",
+                        (q, was, st.st_mtime, key, h, q)).rowcount:
+        conn.execute("""INSERT INTO lightened(op_id, path, key, was, size, mtime, hash, orig_size, orig_mtime, orig_hash, stage,
+                                              qpath, drive, ts, state) VALUES (0,?,?,?,?,?,?,?,?,?,'',?,'',?,'in')""",
+                     (place, key, was, new.st_size, new.st_mtime, hashing.full_hash(place), st.st_size, st.st_mtime, h, q, time.time()))
+    originals.copy_notes(conn, was, key, replace=False)  # so a hidden photo is hidden before the next scan sees it
+    conn.execute("INSERT OR REPLACE INTO quarantine(qpath, original, kept, reason, size, ts, op_id) VALUES (?,?,NULL,?,?,?,NULL)",
+                 (q, place, REASON, st.st_size, time.time()))
+    conn.commit()
+    out["listed"] += 1
 
 
 def undo(conn, settings, op_id, progress=_noop, cancel=None) -> dict:
@@ -638,9 +668,10 @@ def undo(conn, settings, op_id, progress=_noop, cancel=None) -> dict:
     files that still have to be indexed. Here restored, skipped and left count photos, not moves."""
     kind = conn.execute("SELECT kind FROM ops WHERE id=?", (op_id,)).fetchone()
     if not kind or kind["kind"] != "lighten":
+        _ready(conn)
         return journal.undo(conn, op_id, settings.library_roots, [settings.quarantine_dir], progress, cancel)
     settle(conn, settings)
-    for t in set(_notes(conn)) - {"marks"}:  # decided since the swap; marks are always the same for both
+    for t in set(originals.note_tables(conn)) - {"marks"}:  # decided since the swap; marks are always the same for both
         cols = [r["name"] for r in conn.execute(f"PRAGMA table_info({t})")]
         conn.executemany(f"INSERT OR IGNORE INTO {t}({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
                          [tuple(r["was"] if c == "key" else r[c] for c in cols)
@@ -648,14 +679,18 @@ def undo(conn, settings, op_id, progress=_noop, cancel=None) -> dict:
                                                 "WHERE l.op_id=?", (op_id,)).fetchall()])
     rows = conn.execute("""SELECT l.*, files.id AS file_id FROM lightened l LEFT JOIN files ON files.path=l.path
                            WHERE op_id=? AND state='in'""", (op_id,)).fetchall()
-    for x in rows:
-        st = _stat(x["path"])
-        if st and key_of(st) != x["key"]:  # a different or changed file is there now: leave it, the original stays in quarantine
-            conn.execute("DELETE FROM moves WHERE op_id=? AND src=?", (op_id, x["stage"]))
-    r = journal.undo(conn, op_id, settings.library_roots, [settings.quarantine_dir], progress, cancel)
+    try:
+        for x in rows:
+            st = stat_of(x["path"])
+            # Leave alone: the original is out of reach, or a different or changed file is there now. For now the moves of
+            # these get a number journal.undo does not look for. settle() turns it round again, also after a crash.
+            if not os.path.exists(x["qpath"]) or (st and key_of(st) != x["key"]):
+                conn.execute("UPDATE moves SET op_id=-op_id WHERE op_id=? AND (src=? OR dst=?)", (op_id, x["stage"], x["qpath"]))
+        r = journal.undo(conn, op_id, settings.library_roots, [settings.quarantine_dir], progress, cancel)
+    finally:
+        settle(conn, settings)
     if r.get("error"):
         return r
-    settle(conn, settings)
     back = [x for x in rows if conn.execute("SELECT state FROM lightened WHERE id=?", (x["id"],)).fetchone()[0] == "undone"]
     scanner.index_paths([x["path"] for x in back], settings, conn)
     for x in back:

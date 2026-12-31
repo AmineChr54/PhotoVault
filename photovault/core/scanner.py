@@ -3,7 +3,7 @@ import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from . import config, dates, db, marks
+from . import config, dates, db, marks, originals
 
 BATCH = 400
 INDEX_VERSION = 3
@@ -94,6 +94,7 @@ def scan(settings, progress=_noop, cancel=None, conn=None) -> dict:
             chunk = todo[i:i + BATCH]
             rows = list(pool.map(lambda it: _meta(it, roots), chunk))
             conn.executemany(sql, (r + (stamp,) for r in rows))
+            originals.recognise(conn, chunk)
             marks.apply_dates(conn)  # in the same commit, so stopping here never leaves a corrected date undone
             conn.commit()
             done += len(chunk)
@@ -154,4 +155,5 @@ def index_paths(paths, settings, conn) -> None:
     sql = """INSERT OR REPLACE INTO files(path, root, rel, top, name, ext, kind, size, mtime, date_taken,
              date_src, camera, width, height, seen) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
     conn.executemany(sql, (_meta(it, roots) + (stamp,) for it in items))
+    originals.recognise(conn, items)
     marks.apply_dates(conn)

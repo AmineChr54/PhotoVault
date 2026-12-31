@@ -1,11 +1,12 @@
 """Quarantine: files are moved here instead of being deleted. Restore or empty (to Recycle Bin) later."""
+import collections
 import csv
 import os
 import time
 
 from send2trash import send2trash
 
-from . import db, hashing, journal, scanner
+from . import db, hashing, journal, originals, scanner
 
 
 def _noop(*a):
@@ -92,41 +93,87 @@ def restore(conn, settings, ids, progress=_noop, cancel=None) -> dict:
     return {"restored": ok, "failed": failed}
 
 
+def _reachable(settings, qpath) -> bool:
+    """Would the file be found if it was still there? Not if the quarantine is on a drive that is away, or was changed."""
+    return os.path.isdir(settings.quarantine_dir) and originals.inside(qpath, [settings.quarantine_dir])
+
+
 def empty(conn, settings, ids, progress=_noop, cancel=None) -> dict:
-    """Send quarantined files to the Windows Recycle Bin."""
+    """Send quarantined files to the Windows Recycle Bin. The original of a lighter copy only goes if the same file was found
+    on another disk just now. Returns {"emptied", "failed", "bytes", "stayed": files that had to stay, "stayed_why":
+    {reason: files}}."""
     rows = conn.execute(f"SELECT * FROM quarantine WHERE state='in' AND id IN ({','.join('?' * len(ids))})",
                         list(ids)).fetchall()
-    done = failed = 0
-    size = 0
-    batch = 200
-    for i in range(0, len(rows), batch):
-        if cancel is not None and cancel.is_set():
-            break
-        chunk = [r for r in rows[i:i + batch] if os.path.exists(r["qpath"])]
-        missing = [r for r in rows[i:i + batch] if not os.path.exists(r["qpath"])]
-        for r in missing:
+    known = originals.Known(conn, cancel)
+    waiting = {r["qpath"]: r["orig_hash"] for r in conn.execute("SELECT qpath, orig_hash FROM lightened WHERE state IN ('moving', 'in')")}
+    done = failed = size = 0
+    stayed = collections.Counter()
+
+    def gone(r):
+        nonlocal done, size
+        if not os.path.exists(r["qpath"]):
             conn.execute("UPDATE quarantine SET state='emptied' WHERE id=?", (r["id"],))
-        try:
-            if chunk:
-                send2trash([r["qpath"] for r in chunk])
-        except OSError:
-            for r in chunk:
+            done += 1
+            size += r["size"] or 0
+
+    def single(r) -> str:
+        """Empty string if this file may go, otherwise why it has to stay."""
+        n, h = os.path.getsize(r["qpath"]), waiting.get(r["qpath"])
+        if not h and n in known.hashes:
+            h = hashing.full_hash(r["qpath"], cancel)
+            h = h if h in known.hashes[n] else None
+        if not h:
+            return ""
+        why = originals.proof(conn, settings, r["qpath"], n, h, cancel)[1]
+        if not why:
+            send2trash(r["qpath"])  # at once, while the proof is fresh
+            gone(r)
+        return why
+
+    batch = 200
+    try:
+        for i in range(0, len(rows), batch):
+            chunk = []
+            for j, r in enumerate(rows[i:i + batch], i + 1):
+                if cancel is not None and cancel.is_set():
+                    raise InterruptedError
+                if not os.path.exists(r["qpath"]):
+                    if _reachable(settings, r["qpath"]):
+                        conn.execute("UPDATE quarantine SET state='emptied' WHERE id=?", (r["id"],))
+                    else:
+                        stayed["the quarantine folder is not connected"] += 1
+                    continue
                 try:
-                    send2trash(r["qpath"])
+                    why = single(r)
                 except OSError:
                     failed += 1
                     continue
-        for r in chunk:
-            if not os.path.exists(r["qpath"]):
-                conn.execute("UPDATE quarantine SET state='emptied' WHERE id=?", (r["id"],))
-                done += 1
-                size += r["size"] or 0
-        conn.commit()
-        progress(min(i + batch, len(rows)), len(rows), f"Sending to Recycle Bin {min(i + batch, len(rows)):,}/{len(rows):,}")
+                if why:
+                    stayed[why] += 1
+                elif os.path.exists(r["qpath"]):
+                    chunk.append(r)
+                conn.commit()
+                progress(j, len(rows), f"Checking {j:,}/{len(rows):,}")
+            try:
+                if chunk:
+                    send2trash([r["qpath"] for r in chunk])
+            except OSError:
+                for r in chunk:
+                    try:
+                        send2trash(r["qpath"])
+                    except OSError:
+                        failed += 1
+            for r in chunk:
+                gone(r)
+            conn.commit()
+            progress(min(i + batch, len(rows)), len(rows), f"Sending to Recycle Bin {min(i + batch, len(rows)):,}/{len(rows):,}")
+    except InterruptedError:
+        pass
     journal.remove_empty_dirs([r["qpath"] for r in rows], stop_at=[settings.quarantine_dir])
-    db.new_op(conn, "empty", f"Sent {done:,} quarantined files ({size / 1024**3:.2f} GB) to the Recycle Bin", False)
+    db.new_op(conn, "empty", f"Sent {done:,} quarantined files ({size / 1024**3:.2f} GB) to the Recycle Bin"
+              + (f", {stayed.total():,} stayed" if stayed else ""), False)
     conn.commit()
-    return {"emptied": done, "failed": failed, "bytes": size}
+    return {"emptied": done, "failed": failed, "bytes": size, "stayed": stayed.total(), "stayed_why": dict(stayed)}
 
 
 def import_legacy_log(conn, settings) -> int:

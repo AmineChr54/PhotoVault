@@ -389,7 +389,9 @@ class QuarantinePage(Page):
                        "for the Recycle Bin, Windows may delete it permanently.)\n\nTip: do this after a backup."):
             return
         self.run("Sending to Recycle Bin", lambda conn, prog, cancel: quarantine.empty(conn, self.ctx.settings, ids, prog, cancel),
-                 lambda r: (self.on_show(), info(self, "Done", f"{r['emptied']:,} files ({human(r['bytes'])}) sent to the Recycle Bin.")))
+                 lambda r: (self.on_show(), info(self, "Done", f"{r['emptied']:,} files ({human(r['bytes'])}) sent to the Recycle Bin."
+                                                 + (f"\n\n{r['stayed']:,} stayed in quarantine:\n" + "\n".join(f"{n:,}: {why}" for why, n in r["stayed_why"].items())
+                                                    if r.get("stayed") else ""))))
 
 
 # =================================================================== Activity log

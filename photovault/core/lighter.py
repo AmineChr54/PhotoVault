@@ -1,16 +1,18 @@
 """Smaller copies of photos and videos, for the phone import and for core/lighten.py.
 
 The rule: a lighter version is only used if it passes every check. In any doubt the original is copied instead.
-The source file is only ever read."""
+The source file is only ever read. Every lighter file says which original it was made from (core/originals.py)."""
 import errno
 import json
 import os
 import shutil
+import struct
 import subprocess
+from xml.etree import ElementTree
 
-from PIL import Image
+from PIL import Image, IptcImagePlugin
 
-from . import hashing
+from . import hashing, originals
 
 PHOTO_QUALITY = 82
 AV1_QP = 100            # AV1 quantizer (0-255) and HEVC quantizer (0-51), measured on phone clips
@@ -39,6 +41,44 @@ def _run(args, cancel=None):
                 raise InterruptedError from None
 
 
+# XMP that only says how the file is stored (HDR layer, motion photo) or repeats the camera data. It can go.
+_ADOBE, _GOOGLE = "http://ns.adobe.com/", "http://ns.google.com/photos/1.0/"
+_TECHNICAL = ("adobe:ns:meta/", "http://www.w3.org/", _ADOBE + "hdr-gain-map/", _ADOBE + "xap/1.0/mm/", _ADOBE + "xap/1.0/sType/",
+              _ADOBE + "xmp/note/", _GOOGLE + "camera/", _GOOGLE + "container/", "http://ns.apple.com/HDRGainMap/",
+              "http://ns.apple.com/pixeldatainfo/")
+_CAMERA = (_ADOBE + "tiff/1.0/", _ADOBE + "exif/1.0/", "http://cipa.jp/exif/1.0/")
+_WORDS = {"ImageDescription", "UserComment", "Artist", "Copyright"}  # there, but written by people
+_BASIC = {_ADOBE + "xap/1.0/": {"CreatorTool", "CreateDate", "ModifyDate", "MetadataDate"}, _ADOBE + "photoshop/1.0/": {"DateCreated"}}
+
+
+def _has_notes(im) -> bool:
+    """Does the photo have a rating, keywords, a description, 360 degree data or anything else that would get lost?"""
+    if set(IptcImagePlugin.getiptcinfo(im) or ()) & {(2, 5), (2, 25), (2, 105), (2, 116), (2, 120)}:
+        return True
+    parts, mark = {}, b"http://ns.adobe.com/xmp/extension/\0"  # a long description goes on in further blocks
+    for name, data in getattr(im, "applist", ()):
+        if name == "APP1" and data.startswith(mark):
+            guid, at = data[len(mark):len(mark) + 32], len(mark) + 32
+            parts.setdefault(guid, []).append((struct.unpack_from(">I", data, at + 4)[0], data[at + 8:]))
+    for xmp in [im.info.get("xmp"), *(b"".join(x for _, x in sorted(p)) for p in parts.values())]:
+        if not xmp:
+            continue
+        try:
+            tree = ElementTree.fromstring(xmp.strip(b"\0 \r\n\t"))
+        except (ElementTree.ParseError, ValueError):
+            return True
+        if (tree.text or "").strip():  # not the usual form
+            return True
+        for el in tree.iter():
+            for full, value in [(el.tag, el.text), *el.attrib.items()]:
+                space, _, name = full[1:].partition("}") if full.startswith("{") else ("", "", full)
+                if space.startswith(_TECHNICAL) or not space or (space.startswith(_CAMERA) and name not in _WORDS) or \
+                        name in _BASIC.get(space, ()) or (name == "Rating" and str(value).strip() == "0"):
+                    continue
+                return True
+    return False
+
+
 def _photo(src, tmp, still_only=False):
     with open(src, "rb") as f:
         data = f.read()
@@ -51,8 +91,13 @@ def _photo(src, tmp, still_only=False):
         size, exif, icc = im.size, im.info.get("exif", b""), im.info.get("icc_profile")
         if im.mode not in ("RGB", "L"):
             raise _Keep("unusual colours")
+        if _has_notes(im):
+            raise _Keep("has a rating, keywords or other notes")
+        text = originals.marker_text(hashing.xxhash.xxh3_128_hexdigest(data), len(data)).encode()
         # Without the XMP block: it describes the HDR layer, which the lighter file no longer has.
-        im.save(tmp, "JPEG", quality=PHOTO_QUALITY, optimize=True, progressive=True, exif=exif, icc_profile=icc, xmp=b"")
+        im.save(tmp, "JPEG", quality=PHOTO_QUALITY, optimize=True, progressive=True, exif=exif, icc_profile=icc, xmp=b"",
+                extra=b"\xff\xfe" + struct.pack(">H", len(text) + 2) + text)  # a comment of its own, before the old one
+    originals.seal(tmp)
     with Image.open(tmp) as new:
         new.load()
         if new.size != size or new.info.get("exif", b"") != exif:
@@ -67,13 +112,15 @@ def _probe(path):
     video = [s for s in d["streams"] if s["codec_type"] == "video" and not s.get("disposition", {}).get("attached_pic")]
     if len(video) != 1:
         raise _Keep("no single video track")
+    if len(d["streams"]) > 1 + sum(s["codec_type"] == "audio" for s in d["streams"]):
+        raise _Keep("has extra tracks")
     v = video[0]
     turned = any(abs(int(x.get("rotation", 0))) in (90, 270) for x in v.get("side_data_list", []))
     w, h = v["width"], v["height"]
     return {"codec": v["codec_name"], "size": (h, w) if turned else (w, h), "transfer": v.get("color_transfer", ""),
             "deep": "10" in v.get("pix_fmt", "") or "12" in v.get("pix_fmt", ""),
-            "seconds": float(d["format"]["duration"]), "audio": sum(s["codec_type"] == "audio" for s in d["streams"]),
-            "created": (d["format"].get("tags") or {}).get("creation_time")}
+            "seconds": float(d["format"]["duration"]), "frames": int(v.get("nb_frames") or 0), "audio": sum(s["codec_type"] == "audio" for s in d["streams"]),
+            "created": (d["format"].get("tags") or {}).get("creation_time"), "comment": (d["format"].get("tags") or {}).get("comment")}
 
 
 def _video(src, tmp, cancel):
@@ -90,7 +137,11 @@ def _video(src, tmp, cancel):
         codec, qp = ["-c:v", "av1_amf"], str(AV1_QP)
     else:
         codec, qp = ["-c:v", "hevc_amf", "-tag:v", "hvc1"], str(HEVC_QP)
+    text = originals.marker_text(hashing.full_hash(src, cancel), os.path.getsize(src))
+    if a["comment"]:
+        text = f"{a['comment']}\n{text}"
     code, _, err = _run(["ffmpeg", "-v", "error", "-y", "-i", src, "-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0",
+                         "-metadata", f"comment={text}",
                          "-fps_mode", "passthrough", *codec, "-quality", "quality", "-rc", "cqp",
                          "-qp_i", qp, "-qp_p", qp, "-c:a", "copy", "-movflags", "+faststart",
                          "-f", "mp4", tmp], cancel)
@@ -98,9 +149,10 @@ def _video(src, tmp, cancel):
         if "No space left" in err:
             raise OSError(errno.ENOSPC, "The disk is full")
         raise _Keep("the graphics chip could not encode it")
+    originals.seal(tmp)
     b = _probe(tmp)
     if b["size"] != a["size"] or b["audio"] != a["audio"] or b["created"] != a["created"] \
-            or abs(b["seconds"] - a["seconds"]) > 0.5:
+            or abs(b["seconds"] - a["seconds"]) > 0.5 or not a["frames"] or abs(b["frames"] - a["frames"]) > 1:
         raise _Keep("check failed")
     code, _, err = _run(["ffmpeg", "-v", "error", "-xerror", "-i", tmp, "-fps_mode", "passthrough",
                          "-enc_time_base", "demux", "-f", "null", "-"], cancel)  # plays to the end?
@@ -119,7 +171,10 @@ def shrink(src: str, tmp: str, cancel=None, still_only=False) -> str:
             _video(src, tmp, cancel)
         else:
             return "kind of file"
-        return "would save too little" if os.path.getsize(tmp) > os.path.getsize(src) * WORTH_IT else ""
+        if os.path.getsize(tmp) > os.path.getsize(src) * WORTH_IT:
+            return "would save too little"
+        m = originals.read_marker(tmp)
+        return "" if m and m.intact else "check failed"
     except _Keep as e:
         return str(e)
     except InterruptedError:

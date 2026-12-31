@@ -4,18 +4,19 @@ The backup folder ends up identical to the library, but nothing on the backup di
 files that were removed or changed on the laptop are moved into _Deleted_Archive\\<date> first.
 Where the laptop only has a lighter copy (core/lighten.py), the original on the backup disk stays exactly where it is.
 """
+import itertools
 import os
 import re
 import shutil
 import sqlite3
 import time
 
-from . import config, db, hashing, journal
+from . import config, db, hashing, journal, originals
 
 ARCHIVE = "_Deleted_Archive"
 DB_DIR = "_PhotoVault_Database"
 RESTORED = os.path.join(config._pictures(), "_Restored")
-MTIME_SLACK = 2.0  # FAT/exFAT store times with 2 s resolution
+MTIME_SLACK = originals.MTIME_SLACK
 
 
 def _noop(*a):
@@ -45,27 +46,40 @@ def _listing(root, cancel=None, errors=None):
     return out
 
 
-class _Lighter:
-    """Tells lighter copies and their originals apart from other files, by size and modified time. Without a connection
-    it knows none."""
+def _known(conn, settings, progress=_noop, cancel=None):
+    if conn:  # this index may be newer or older than the one that made the lighter copies
+        originals.merge(conn, os.path.join(settings.backup_target, DB_DIR, "library.db"))
+    return originals.Known(conn, cancel, progress)
 
-    def __init__(self, conn):
-        self.copies, self.originals = {}, {}
-        for r in conn.execute("SELECT * FROM lightened") if conn else ():
-            self.copies.setdefault(r["size"], []).append((r["mtime"], r["orig_size"], r["orig_hash"]))
-            if r["state"] != "undone":
-                self.originals.setdefault(r["orig_size"], []).append((r["orig_mtime"],))
 
-    @staticmethod
-    def _find(known, st):
-        return next((x for x in known.get(st[0], ()) if abs(x[0] - st[1]) <= MTIME_SLACK), None)
-
-    def copy(self, st):
-        """(modified time, size of the original, hash of the original) if this is a lighter copy."""
-        return self._find(self.copies, st)
-
-    def original(self, st) -> bool:
-        return self._find(self.originals, st) is not None
+def _compare(known, src, dst, s, t) -> dict:
+    """What differs between a folder and its mirror: {"new", "changed", "removed": relative paths, "stay": originals in the
+    mirror of which the library has the lighter copy, or nothing. "beside": {relative path: other name in the mirror}}.
+    Where such an original has the name of a different file, that file is backed up next to it."""
+    def at(root, r):
+        return os.path.join(root, r)
+    new = [r for r in s if r not in t]
+    changed = [r for r in s if r in t and (s[r][0] != t[r][0] or abs(s[r][1] - t[r][1]) > MTIME_SLACK)]
+    removed = [r for r in t if r not in s]
+    of = {r: known.copy_of(at(src, r), s[r]) for r in new + changed}  # first, it learns which originals there are
+    stay = {r: h for r in changed + removed if (h := known.keep(at(dst, r), t[r]))}
+    beside, here = {}, {os.path.normcase(r) for r in s}
+    for r in [r for r in changed if r in stay and of[r] != stay[r]]:
+        del stay[r]
+        stem, ext = os.path.splitext(r)
+        for n in itertools.count(1):
+            name = f"{stem} (from the library{f' {n}' if n > 1 else ''}){ext}"
+            if os.path.normcase(name) not in here and not (name in t and known.keep(at(dst, name), t[name])):
+                break
+        beside[r] = name
+        if name not in t:
+            new.append(r)
+        elif s[r][0] != t[name][0] or abs(s[r][1] - t[name][1]) > MTIME_SLACK:
+            continue
+        changed.remove(r)
+    used = set(beside.values())
+    return {"new": new, "changed": [r for r in changed if r not in stay], "beside": beside, "stay": stay,
+            "removed": [r for r in removed if r not in stay and r not in used]}
 
 
 def target_ready(settings):
@@ -123,11 +137,12 @@ def uncovered_roots(settings) -> list:
     return out
 
 
-def plan(settings, progress=_noop, cancel=None, conn=None) -> dict:
-    """What a backup would do. With conn it knows the lighter copies: `lighter` counts originals on the backup disk that are
-    left alone, `lighter_changed` lists files that are neither the original nor its lighter copy any more."""
-    lighter = _Lighter(conn)
-    result = {"sources": [], "new": 0, "changed": 0, "removed": 0, "bytes": 0, "lighter": 0, "lighter_changed": [],
+def plan(settings, progress=_noop, cancel=None, conn=None, known=None) -> dict:
+    """What a backup would do. `lighter` counts originals of lighter copies on the backup disk, they are left alone. `beside`
+    counts files that are backed up under another name because such an original has theirs. Always pass conn: without
+    it, lighter copies are only known by the marker in the files."""
+    known = known or _known(conn, settings, progress, cancel)
+    result = {"sources": [], "new": 0, "changed": 0, "removed": 0, "bytes": 0, "lighter": 0, "beside": 0,
               "missing_sources": [], "problems": [], "uncovered": uncovered_roots(settings)}
     problem = layout_problem(settings)
     if problem:
@@ -150,24 +165,22 @@ def plan(settings, progress=_noop, cancel=None, conn=None) -> dict:
             result["problems"].append(f"{src} is empty but its backup is not, so the backup was left as it is. "
                                       "If you emptied it on purpose, take it off the backup list")
             continue
-        new = [r for r in s if r not in t]
-        changed = [r for r in s if r in t and (s[r][0] != t[r][0] or abs(s[r][1] - t[r][1]) > MTIME_SLACK)]
-        removed = [r for r in t if r not in s]
+        c = _compare(known, src, dst, s, t)
+        new, changed, removed = c["new"], c["changed"], c["removed"]
         if unreadable:  # can't tell deleted from unreadable: archive nothing this time
             removed = []
             result["problems"] += [f"Could not read: {u}" for u in unreadable[:50]]
-        edited = [r for r in changed if lighter.original(t[r]) and not lighter.copy(s[r])]
-        stay = {r for r in changed if lighter.copy(s[r])} | {r for r in removed if lighter.original(t[r])} | set(edited)
-        changed, removed = [r for r in changed if r not in stay], [r for r in removed if r not in stay]
-        result["lighter"] += len(stay)
-        result["lighter_changed"] += [os.path.join(src, r) for r in edited]
+        result["lighter"] += len(c["stay"])
+        result["beside"] += len(c["beside"])
         nbytes = sum(s[r][0] for r in new + changed)
         result["sources"].append({"src": src, "dst": dst, "new": new, "changed": changed,
-                                  "removed": removed, "bytes": nbytes, "files": len(s)})
+                                  "removed": removed, "beside": c["beside"], "bytes": nbytes, "files": len(s)})
         result["new"] += len(new)
         result["changed"] += len(changed)
         result["removed"] += len(removed)
         result["bytes"] += nbytes
+    if conn:
+        conn.commit()
     return result
 
 
@@ -177,7 +190,8 @@ def run(conn, settings, progress=_noop, cancel=None) -> dict:
         raise RuntimeError(msg)
     if not settings.backup_sources:
         raise RuntimeError("No folders to back up - add one under Backup")
-    p = plan(settings, progress, cancel, conn)
+    known = _known(conn, settings, progress, cancel)
+    p = plan(settings, progress, cancel, conn, known)
     if not p["sources"]:
         raise RuntimeError("Nothing was backed up. " + ". ".join(p["problems"]))
     os.makedirs(settings.backup_target, exist_ok=True)
@@ -192,15 +206,16 @@ def run(conn, settings, progress=_noop, cancel=None) -> dict:
     conn.commit()
     stamp = time.strftime("%Y-%m-%d_%H%M%S")
     archive_root = os.path.join(settings.backup_target, ARCHIVE, stamp)
-    copied = updated = archived = 0
+    copied = updated = archived = errors = 0
     done_bytes = 0
-    error_list = [f"{x}: changed after it was made lighter. The original on the backup disk was kept, this version was not "
-                  "backed up" for x in p["lighter_changed"]]
-    errors = len(error_list)
+    error_list = []
     status = "ok"
 
     def archive(dst_root, src_name, rel):
         old = os.path.join(dst_root, rel)
+        st = os.stat(old)
+        if known.keep(old, (st.st_size, st.st_mtime)):  # looked at again: this is the moment that counts
+            raise OSError("the original of a lighter copy is there, it was left alone")
         journal.safe_move(old, journal.unique_dest(os.path.join(archive_root, src_name, rel)))
 
     try:
@@ -222,8 +237,8 @@ def run(conn, settings, progress=_noop, cancel=None) -> dict:
             for rel in s["new"] + s["changed"]:
                 if cancel is not None and cancel.is_set():
                     raise InterruptedError
-                src = os.path.join(src_root, rel)
-                dst = os.path.join(dst_root, rel)
+                src, to = os.path.join(src_root, rel), s["beside"].get(rel, rel)
+                dst = os.path.join(dst_root, to)
                 tmp = f"{dst}.{os.getpid()}.pvtmp"
                 try:
                     st = os.stat(src)
@@ -233,7 +248,7 @@ def run(conn, settings, progress=_noop, cancel=None) -> dict:
                         raise OSError("verification failed (copy differs from original)")
                     os.utime(tmp, (st.st_atime, st.st_mtime))
                     if os.path.exists(dst):  # also when it was not listed: never replace without archiving
-                        archive(dst_root, src_name, rel)
+                        archive(dst_root, src_name, to)
                     if rel in changed:
                         updated += 1
                     else:
@@ -289,7 +304,7 @@ def run(conn, settings, progress=_noop, cancel=None) -> dict:
                               + (f", {p['lighter']:,} originals of lighter copies left alone" if p["lighter"] else ""), False)
     conn.commit()
     return {"copied": copied, "updated": updated, "archived": archived, "errors": errors,
-            "error_list": error_list[:200], "bytes": done_bytes, "status": status, "lighter": p["lighter"],
+            "error_list": error_list[:200], "bytes": done_bytes, "status": status, "lighter": p["lighter"], "beside": p["beside"],
             "missing_sources": p["missing_sources"], "uncovered": p["uncovered"],
             "seconds": round(time.time() - t0)}
 
@@ -307,7 +322,10 @@ def _copy_database(conn, settings):
     d = os.path.join(settings.backup_target, DB_DIR)
     os.makedirs(d, exist_ok=True)
     conn.commit()
-    out = sqlite3.connect(os.path.join(d, "library.db"))
+    there = os.path.join(d, "library.db")
+    if os.path.exists(there) and not db.get_meta(conn, "last_backup"):  # this index is new: keep what the lost one knew
+        os.rename(there, journal.unique_dest(os.path.join(d, f"library until {time.strftime('%Y-%m-%d')}.db")))
+    out = sqlite3.connect(there)
     with out:
         conn.backup(out)
     out.close()
@@ -316,14 +334,14 @@ def _copy_database(conn, settings):
 
 
 def verify(settings, full=False, progress=_noop, cancel=None, conn=None) -> dict:
-    """quick: compare names/sizes/dates. full: also compare file contents (slow). With conn, `lighter` counts the files that
-    are a lighter copy here; full then compares the backup with the content the original had."""
+    """quick: compare names/sizes/dates. full: also compare file contents (slow). `lighter` counts the files that are a
+    lighter copy here and in full on the backup; full then compares that with the content the original had. Always pass conn."""
     ok, msg = target_ready(settings)
     if not ok:
         raise RuntimeError(msg)
     missing, different, extra, problems = [], [], [], []
     checked = lighter = 0
-    known = _Lighter(conn)
+    known = _known(conn, settings, progress, cancel)
     for src in settings.backup_sources:
         if not os.path.isdir(src):
             problems.append(f"Folder not found: {src}")
@@ -336,33 +354,36 @@ def verify(settings, full=False, progress=_noop, cancel=None, conn=None) -> dict
         problems += [f"Could not read: {u}" for u in unreadable[:50]]
         if not s:
             problems.append(f"{src} is empty, so there was nothing to check")
-        extra += [os.path.join(dst, r) for r in t if r not in s and not known.original(t[r])]
+        c = _compare(known, src, dst, s, t)
+        extra += [os.path.join(dst, r) for r in c["removed"]]
         items = list(s.items())
         for i, (rel, (size, mtime)) in enumerate(items, 1):
             if cancel is not None and cancel.is_set():
                 raise InterruptedError
-            if rel not in t:
+            to = c["beside"].get(rel, rel)
+            if to not in t:
                 missing.append(os.path.join(src, rel))
                 continue
-            was = known.copy((size, mtime))
-            if was and t[rel][0] != size:
+            if rel in c["stay"]:
                 lighter += 1
                 try:
-                    if full and t[rel][0] == was[1] and hashing.full_hash(os.path.join(dst, rel), cancel) != was[2]:
+                    if full and hashing.full_hash(os.path.join(dst, rel), cancel) != c["stay"][rel]:
                         different.append(os.path.join(src, rel))
                 except OSError:
                     different.append(os.path.join(src, rel))
-            elif t[rel][0] != size:
+            elif t[to][0] != size:
                 different.append(os.path.join(src, rel))
             elif full:
                 try:
-                    if hashing.full_hash(os.path.join(src, rel), cancel) != hashing.full_hash(os.path.join(dst, rel), cancel):
+                    if hashing.full_hash(os.path.join(src, rel), cancel) != hashing.full_hash(os.path.join(dst, to), cancel):
                         different.append(os.path.join(src, rel))
                 except OSError:
                     different.append(os.path.join(src, rel))
             checked += 1
             if full and i % 50 == 0:
                 progress(i, len(items), f"Checking file contents {i:,}/{len(items):,}")
+    if conn:
+        conn.commit()
     return {"checked": checked, "lighter": lighter, "missing": missing, "different": different, "extra": extra, "full": full,
             "missing_sources": missing_sources(settings), "problems": problems, "uncovered": uncovered_roots(settings)}
 

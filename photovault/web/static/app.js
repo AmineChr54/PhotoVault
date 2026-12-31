@@ -481,7 +481,7 @@ const draw = {
     main.replaceChildren(h("div", { class: "page narrow" }, h("div", { class: "rows" },
       row("Backup", `${last}${b.target ? `, to ${b.target}` : ""}${problem ? `. ${problem}` : ""}`, run("backup", "Back up now", "main-btn", !b.ready), problem),
       row("Tidy up", "Near-identical photos, screenshots, blurry pictures and more. You decide what goes.", h("button", { class: "btn", onclick: () => go("tidy") }, "See suggestions")),
-      row("Lighter copies", "Save space on this PC. Originals stay on your drives, untouched.", h("button", { class: "btn", onclick: () => go("light") }, "Open")),
+      row("Lighter copies", "Save space on this PC. The full versions stay on your drives.", h("button", { class: "btn", onclick: () => go("light") }, "Open")),
       row("New photos", `${count(c.files, "photo or video", "photos and videos")} in the library`, run("scan", "Look for new photos")),
       row("No date", `${count(c.undated, "file has", "files have")} no real date, so no period shows them`, null),
       row("Set aside", `${count(c.quarantine, "file", "files")} waiting in quarantine. Nothing there has been deleted.`, null),
@@ -588,7 +588,7 @@ function outcome(j) {
   if ("redated" in r) return `${count(r.redated, "original date", "original dates")} back` + (r.skipped ? `. ${num(r.skipped)} could not be reached and kept theirs.` : "");
   if ("edited" in r) return `Saved as ${r.edited}. The original is unchanged.`;
   if ("lighter" in r) return `${count(r.lighter, "lighter copy", "lighter copies")} made, ${gb(r.before - r.after)} smaller` + (r.left ? `. ${count(r.left, "file was", "files were")} left as they are` : "") + (r.status.startsWith("stopped") ? `. ${r.status}` : "");
-  if ("originals" in r) return `${count(r.originals, "file has", "files have")} a checked original on a drive`;
+  if ("originals" in r) return `${count(r.originals, "file has", "files have")} a known original on a drive` + (r.unreadable ? `. ${count(r.unreadable, "file", "files")} on the drive could not be read` : "");
   if ("series" in r) return r.series || r.kinds ? "Suggestions are ready" : "Nothing to tidy up";
   if ("exported" in r) return `${r.exported < r.asked ? `${num(r.exported)} of ` : ""}${count(r.asked, "file", "files")} copied to ${r.folder}`;
   if ("moved" in r) return `${count(r.moved, "file", "files")} set aside` + (r.skipped ? `, ${num(r.skipped)} could not be moved` : "") + ". Undo is in Care.";

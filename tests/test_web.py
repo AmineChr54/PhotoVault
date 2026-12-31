@@ -560,7 +560,7 @@ def test_series_needs_the_photo_that_stays(series):
 
 def test_lighter_copies_from_the_page_and_back(site, tmp_path, monkeypatch):
     ask, app, conn, lib = site
-    from photovault.core import importer, lighten
+    from photovault.core import importer, originals
     big = lib / "big.jpg"
     Image.merge("RGB", [Image.effect_noise((640, 480), 40) for _ in range(3)]).save(big, quality=98)
     os.utime(big, (1_630_000_000,) * 2)
@@ -568,8 +568,7 @@ def test_lighter_copies_from_the_page_and_back(site, tmp_path, monkeypatch):
     for d in (drive, phone):
         d.mkdir()
         (d / "big.jpg").write_bytes(original)
-    real = lighten.volume_of
-    monkeypatch.setattr(lighten, "volume_of", lambda p: "drive" if str(p).startswith(str(drive)) else real(p))
+    monkeypatch.setattr(originals, "disk_of", lambda p: "drive" if str(p).startswith(str(drive)) else "PC")
     scanner.scan(app.settings, conn=conn)
     i = conn.execute("SELECT id FROM files WHERE name='big.jpg'").fetchone()[0]
     marks.mark(conn, [i], hidden=True)

@@ -1,5 +1,5 @@
 """Swapping originals for lighter copies, on generated files only. The "external drive" is a folder that is said to be on
-another volume."""
+another disk."""
 import os
 import shutil
 import subprocess
@@ -12,11 +12,11 @@ import pytest
 from PIL import Image
 
 from photovault.ai import store
-from photovault.core import (backup, bestshot, config, db, dupes, hashing, journal, junk, lighten, lighter, marks, organize,
-                             places, quarantine, scanner)
+from photovault.core import (backup, bestshot, config, db, dupes, hashing, importer, journal, junk, lighten, lighter, marks,
+                             organize, originals, places, quarantine, scanner)
 
 T = 1_700_000_000.12
-real_volume = lighten.volume_of
+real_disk = originals.disk_of
 
 
 def photo(path, date="2026:05:10 14:00:00", extra=b"", size=(640, 480), mtime=T, gps=False):
@@ -48,9 +48,12 @@ class Env:
                                  quarantine_dir=str(tmp / "_Q"), backup_sources=[str(self.lib)], backup_target=str(tmp / "Backup"))
         self.conn = db.connect(tmp / "lib.db")
 
-    def volume(self, path):
-        p = os.path.normcase(os.path.abspath(path))
-        return "drive" if p.startswith(os.path.normcase(str(self.drive))) else real_volume(path)
+    def disk(self, path):
+        """The folders E and Backup are two external drives, the rest is this PC."""
+        p = os.path.normcase(os.path.abspath(path)) + os.sep
+        if not os.path.exists(path):
+            return None
+        return next((n for n in ("E", "Backup") if p.startswith(os.path.normcase(str(self.tmp / n)) + os.sep)), "PC")
 
     def add(self, name="a.jpg", on_drive=True, **kw):
         """A photo in the library, with its original on the drive."""
@@ -90,7 +93,7 @@ class Env:
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     e = Env(tmp_path)
-    monkeypatch.setattr(lighten, "volume_of", e.volume)
+    monkeypatch.setattr(originals, "disk_of", e.disk)
     monkeypatch.setattr(backup, "RESTORED", str(tmp_path / "_Restored"))
     monkeypatch.setattr(config, "SETTINGS_FILE", tmp_path / "settings.json")  # a backup copies it
     yield e
@@ -200,12 +203,12 @@ def test_undo_by_a_page_that_knows_nothing_about_lighter_copies(env):
     assert env.visible() == [] and lighten.summary(env.conn)["waiting"] == 0
 
 
-@pytest.mark.parametrize("case", ["same volume", "in the library", "gone", "other content", "changed here", "unplugged"])
+@pytest.mark.parametrize("case", ["same disk", "in the library", "gone", "other content", "changed here", "unplugged"])
 def test_nothing_happens_without_a_verified_original(env, monkeypatch, case):
     a = env.add()
     other = env.drive / "a.jpg"
-    if case == "same volume":
-        monkeypatch.setattr(lighten, "volume_of", real_volume)
+    if case == "same disk":
+        monkeypatch.setattr(originals, "disk_of", lambda p: "PC")
     elif case == "in the library":
         env.s.library_roots.append(str(env.drive))
     elif case == "gone":
@@ -220,16 +223,12 @@ def test_nothing_happens_without_a_verified_original(env, monkeypatch, case):
         with open(a, "ab") as f:
             f.write(b"more")
     elif case == "unplugged":
-        def volume(p):
-            if str(env.drive) in str(p):
-                raise OSError(21, "The device is not ready")
-            return real_volume(p)
-        monkeypatch.setattr(lighten, "volume_of", volume)
+        os.rename(env.drive, env.tmp / "away")
     raw = read(a)
     r = env.run()
     assert r["lighter"] == 0 and r["op"] is None and read(a) == raw and env.staged() == []
     assert [env.conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("moves", "quarantine", "lightened", "ops")] == [0] * 4
-    if case in ("gone", "other content", "changed here", "unplugged"):
+    if case in ("gone", "other content", "changed here"):
         assert len(r["skipped"]) == 1 and r["skipped"][0][0] == a
 
 
@@ -237,7 +236,7 @@ def test_a_junction_does_not_look_like_another_volume(tmp_path):
     import _winapi
     a = photo(str(tmp_path / "real" / "a.jpg"))
     _winapi.CreateJunction(str(tmp_path / "real"), str(tmp_path / "junction"))
-    assert lighten.volume_of(str(tmp_path / "junction" / "a.jpg")) == lighten.volume_of(a)
+    assert originals.volume_of(str(tmp_path / "junction" / "a.jpg")) == originals.volume_of(a)
 
 
 def test_comparing_reads_every_byte(tmp_path):
@@ -247,14 +246,14 @@ def test_comparing_reads_every_byte(tmp_path):
         for p in (a, b):
             with open(p, "wb") as f:
                 f.write(data)
-        assert lighten._same(a, b)
+        assert originals.same(a, b)
         with open(b, "r+b") as f:
             f.seek(size - 1)
             f.write(bytes([data[-1] ^ 1]))
-        assert not lighten._same(a, b)
+        assert not originals.same(a, b)
         with open(b, "wb") as f:
             f.write(data + b"x")
-        assert not lighten._same(a, b)
+        assert not originals.same(a, b)
 
 
 def test_what_cannot_be_made_smaller_is_remembered(env, monkeypatch):
@@ -317,7 +316,7 @@ def notes(env, path):
     i = env.row(path)["id"]
     k = env.row(path)["key"]
     m = env.conn.execute("SELECT favorite, hidden, trusted, date, caption FROM marks WHERE key=?", (k,)).fetchone()
-    there = lighten._notes(env.conn)
+    there = originals.note_tables(env.conn)
     has = [t in there and bool(env.conn.execute(f"SELECT 1 FROM {t} WHERE key=?", (k,)).fetchone())
            for t in ("quality", "kept_series", "kept_suggestions")]
     p = places.place(env.conn, i)
@@ -487,7 +486,7 @@ def test_a_drive_unplugged_while_comparing(env, monkeypatch):
 
     def gone(path):
         raise OSError(21, "The device is not ready")
-    monkeypatch.setattr(lighten, "_open_uncached", gone)
+    monkeypatch.setattr(originals, "open_uncached", gone)
     r = env.run()
     assert r["skipped"] == [(a, "the drive with the original can't be read")] and read(a) == raw and env.staged() == []
     assert env.conn.execute("SELECT COUNT(*) FROM originals").fetchone()[0] == 1
@@ -566,12 +565,12 @@ def test_quarantine_on_another_drive(env, monkeypatch):
 
 def test_stop_in_the_middle_of_a_file(env, monkeypatch):
     a = env.add()
-    raw, stop, real = read(a), threading.Event(), lighten._same
+    raw, stop, real = read(a), threading.Event(), originals.same
 
     def same(*x):
         stop.set()
         return real(*x)
-    monkeypatch.setattr(lighten, "_same", same)
+    monkeypatch.setattr(originals, "same", same)
     r = env.run(cancel=stop)
     assert (r["status"], r["op"], r["lighter"]) == ("cancelled", None, 0) and read(a) == raw and env.staged() == []
 
@@ -580,10 +579,10 @@ CRASH = """
     import os, sys
     from pathlib import Path
     from tests import test_lighten as t
-    from photovault.core import journal, lighten, lighter
+    from photovault.core import journal, lighten, lighter, originals
     point, far = sys.argv[2], sys.argv[3] == "far"
     env = t.Env(Path(sys.argv[1]))
-    lighten.volume_of = env.volume
+    originals.disk_of = env.disk
     if far:
         journal._same_drive = lambda a, b: False
     def crash(module, name, nth, before):
@@ -673,7 +672,7 @@ def test_backup_never_touches_the_original_of_a_lighter_copy(env):
     r = env.run()
     small = read(a)
     p = backup.plan(env.s, conn=env.conn)
-    assert (p["new"], p["changed"], p["removed"], p["lighter"], p["lighter_changed"]) == (0, 0, 0, 1, [])
+    assert (p["new"], p["changed"], p["removed"], p["lighter"], p["beside"]) == (0, 0, 0, 1, 0)
     b = backup.run(env.conn, env.s)
     assert (b["copied"], b["updated"], b["archived"], b["errors"], b["lighter"], b["status"]) == (0, 0, 0, 0, 1, "ok")
     assert read(there) == raw and _archived(env) == []
@@ -700,16 +699,122 @@ def test_backup_never_touches_the_original_of_a_lighter_copy(env):
     assert b["lighter"] == 0 and read(there) == raw
 
 
-def test_backup_of_a_lighter_copy_changed_by_another_program(env):
+def in_mirror(env):
+    return env.tmp / "Backup" / "Library"
+
+
+@pytest.mark.parametrize("case", ["edited", "another photo"])
+def test_a_different_file_under_the_name_of_an_original_is_backed_up_beside_it(env, case):
     a = env.add()
     raw = read(a)
     backup.run(env.conn, env.s)
     env.run()
-    with open(a, "ab") as f:
-        f.write(b"rating")
+    if case == "edited":
+        with open(a, "ab") as f:
+            f.write(b"rating")
+    else:
+        os.makedirs(env.lib / "New")
+        os.rename(a, env.lib / "New" / "a.jpg")
+        photo(a, size=(320, 240), mtime=T + 90000)
+    scanner.scan(env.s, conn=env.conn)
+    beside = in_mirror(env) / "a (from the library).jpg"
+    for copied in (1 if case == "edited" else 2, 0, 0):  # once, not every time
+        b = backup.run(env.conn, env.s)
+        assert (b["copied"], b["updated"], b["archived"], b["status"], b["beside"]) == (copied, 0, 0, "ok", 1)
+        assert read(in_mirror(env) / "a.jpg") == raw and read(beside) == read(a)
+        v = backup.verify(env.s, True, conn=env.conn)
+        assert v["missing"] == v["different"] == v["extra"] == []
+    photo(a, size=(330, 240), mtime=T + 99000)  # changed again: the copy beside is a normal mirror file
+    v = backup.verify(env.s, conn=env.conn)
+    assert v["different"] == [a]
     b = backup.run(env.conn, env.s)
-    assert b["status"] == "done with errors" and "original on the backup disk was kept" in b["error_list"][0]
-    assert read(env.tmp / "Backup" / "Library" / "a.jpg") == raw and _archived(env) == []
+    assert (b["copied"], b["updated"], b["archived"]) == (0, 1, 0) and read(beside) == read(a)
+    assert read(in_mirror(env) / "a.jpg") == raw and _archived(env) == ["a (from the library).jpg"]
+
+
+def test_the_index_is_lost(env):
+    a = env.add()
+    raw = read(a)
+    backup.run(env.conn, env.s)
+    env.run()
+    backup.run(env.conn, env.s)
+    env.conn.close()
+    for source in ("copy on the backup disk", "marker in the file"):
+        for x in env.tmp.glob("lib.db*"):
+            os.remove(x)
+        env.conn = db.connect(env.tmp / "lib.db")
+        if source.startswith("marker"):
+            shutil.rmtree(env.tmp / "Backup" / backup.DB_DIR)
+        else:
+            assert originals.merge(env.conn, str(env.tmp / "Backup" / backup.DB_DIR / "library.db")) == 1
+            env.conn.execute("DELETE FROM lightened")
+        if source.startswith("marker"):
+            scanner.scan(env.s, conn=env.conn)
+            assert lighten.summary(env.conn)["files"] == 1
+        b = backup.run(env.conn, env.s)
+        assert (b["updated"], b["archived"], b["lighter"]) == (0, 0, 1) and read(in_mirror(env) / "a.jpg") == raw
+        assert lighten.summary(env.conn)["files"] == 1 or source.startswith("copy")
+        env.conn.commit()
+        env.conn.close()
+        kept = list((env.tmp / "Backup" / backup.DB_DIR).glob("library until*.db"))
+        assert len(kept) == source.startswith("copy")  # the old index is not overwritten by an empty one
+    env.conn = db.connect(env.tmp / "lib.db")
+
+
+def test_the_original_in_the_mirror_is_known_by_its_content(env):
+    a = env.add()
+    raw = read(a)
+    backup.run(env.conn, env.s)
+    os.utime(a, (T + 3600, T + 3600))
+    env.index()
+    env.run()
+    os.makedirs(env.lib / "New")
+    os.rename(a, env.lib / "New" / "a.jpg")
+    scanner.scan(env.s, conn=env.conn)
+    b = backup.run(env.conn, env.s)
+    assert (b["copied"], b["archived"], b["lighter"]) == (1, 0, 1) and read(in_mirror(env) / "a.jpg") == raw
+
+
+def test_the_checked_drive_copy_is_never_archived_even_if_damaged(env):
+    env.drive = in_mirror(env)
+    os.makedirs(env.drive)
+    env.add("b.png")
+    a = env.add()
+    env.run()
+    there = env.drive / "a.jpg"
+    there.write_bytes(read(there)[:-9] + b"123456789")
+    b = backup.run(env.conn, env.s)
+    assert b["archived"] == b["updated"] == 0 and read(there).endswith(b"123456789")
+    assert read(env.drive / "a (from the library).jpg") == read(a)
+    os.remove(a)
+    assert backup.run(env.conn, env.s)["archived"] == 1 and there.exists()  # only the lighter one
+
+
+def test_protection_ends_once_the_original_is_back(env, monkeypatch):
+    a = env.add()
+    backup.run(env.conn, env.s)
+    r = env.run()
+    env.undo(r["op"])
+    os.makedirs(env.lib / "New")
+    os.rename(a, env.lib / "New" / "a.jpg")
+    scanner.scan(env.s, conn=env.conn)
+    monkeypatch.setattr(originals, "disk_of", lambda p: None)  # unknown means no
+    p = backup.plan(env.s, conn=env.conn)
+    assert (p["removed"], p["lighter"]) == (0, 1)
+    monkeypatch.setattr(originals, "disk_of", env.disk)
+    b = backup.run(env.conn, env.s)
+    assert (b["copied"], b["archived"], b["lighter"]) == (1, 1, 0)
+
+
+def test_another_photo_in_the_mirror_is_not_taken_for_the_original(env):
+    a = env.add()
+    photo(str(in_mirror(env) / "a.jpg"), size=(200, 150), mtime=T - 9e6)
+    env.run()
+    v = backup.verify(env.s, conn=env.conn)
+    assert (v["different"], v["lighter"]) == ([a], 0)
+    b = backup.run(env.conn, env.s)
+    assert (b["updated"], b["archived"], b["lighter"]) == (1, 0, 0) and read(in_mirror(env) / "a.jpg") == read(a)
+    assert _archived(env) == ["a.jpg"]
 
 
 def test_full_verify_notices_a_damaged_original(env):
@@ -747,3 +852,227 @@ def test_ignored_duplicates_stay_ignored(env):
     dupes.ignore_group(env.conn, groups[0]["key"])
     assert env.run()["lighter"] == 2
     assert dupes.exact_groups(env.conn, env.s) == [] and dupes.similar_groups(env.conn, env.s) == []
+
+
+# ---------- the last original ----------
+@pytest.fixture
+def bin_(monkeypatch):
+    """The Recycle Bin."""
+    out = []
+
+    def trash(paths):
+        for p in [paths] if isinstance(paths, str) else paths:
+            out.append(p)
+            os.remove(p)
+    monkeypatch.setattr(quarantine, "send2trash", trash)
+    return out
+
+
+def empty(env):
+    return quarantine.empty(env.conn, env.s, [r[0] for r in env.conn.execute("SELECT id FROM quarantine WHERE state='in'")])
+
+
+@pytest.mark.parametrize("case,safe", [("fine", True), ("drive away", False), ("differs", False), ("same disk", False),
+                                       ("unknown disk", False), ("from the drive", False), ("lighter copy gone", False)])
+def test_import_calls_a_file_deletable_only_with_another_original(env, monkeypatch, bin_, case, safe):
+    a = env.add()
+    raw = read(a)
+    env.run()
+    assert empty(env)["emptied"] == 1
+    phone = env.tmp / "Phone"
+    phone.mkdir()
+    (phone / "IMG.jpg").write_bytes(raw)
+    if case == "drive away":
+        os.rename(env.drive, env.tmp / "away")
+    elif case == "differs":
+        (env.drive / "a.jpg").write_bytes(raw[:-1] + b"x")
+    elif case == "same disk":
+        monkeypatch.setattr(originals, "disk_of", lambda p: "PC")
+    elif case == "unknown disk":
+        monkeypatch.setattr(originals, "disk_of", lambda p: None if "Phone" in str(p) else "E")
+    elif case == "lighter copy gone":
+        os.remove(a)
+    r = importer.import_folder(env.conn, env.s, str(env.drive if case == "from the drive" else phone), "Phone")
+    assert r["safe_to_delete"]  # because it is there twice, or was imported now
+    assert (r["already"], r["copied"]) == ((1, 0) if safe else (0, 1))
+    if not safe:
+        assert any(read(p) == raw for p in (env.tmp / "Photos").rglob("*.jpg"))
+
+
+def test_import_does_not_trust_an_old_index(env):
+    a = env.add()
+    raw = read(a)
+    lighten.plan(env.conn, env.s)  # the hash of the original is in the index
+    assert not lighter.shrink(a, str(env.tmp / "x.jpg"))
+    os.replace(env.tmp / "x.jpg", a)  # swapped, but the index lost it
+    phone = env.tmp / "Phone"
+    phone.mkdir()
+    (phone / "IMG.jpg").write_bytes(raw)
+    assert importer.import_folder(env.conn, env.s, str(phone), "Phone")["copied"] == 1
+    assert importer.import_folder(env.conn, env.s, str(env.tmp / "Photos"), "Itself")["already"] == 0
+
+
+@pytest.mark.parametrize("case,why", [("gone", "not connected"), ("differs", "not the same"), ("same disk", "another disk")])
+def test_originals_stay_in_quarantine_without_a_copy_on_a_drive(env, monkeypatch, bin_, case, why):
+    a = env.add()
+    photo(str(env.lib / "other.jpg"), size=(100, 100))
+    env.index()
+    env.run()
+    quarantine.quarantine_files(env.conn, env.s, [(str(env.lib / "other.jpg"), None)], "x", "x")
+    if case == "gone":
+        os.remove(env.drive / "a.jpg")
+    elif case == "differs":
+        (env.drive / "a.jpg").write_bytes(read(env.drive / "a.jpg")[:-1] + b"x")
+    else:
+        monkeypatch.setattr(originals, "disk_of", lambda p: "PC")
+    r = empty(env)
+    assert (r["emptied"], r["failed"], r["stayed"]) == (1, 0, 1) and why in list(r["stayed_why"])[0]
+    assert [os.path.basename(p) for p in bin_] == ["other.jpg"] and lighten.summary(env.conn)["waiting_files"] == 1
+    assert os.path.exists(a)
+
+
+def test_an_original_set_aside_by_hand_stays_too(env, bin_):
+    env.add()
+    env.run()
+    quarantine.restore(env.conn, env.s, [env.conn.execute("SELECT id FROM quarantine").fetchone()[0]])
+    env.conn.commit()
+    quarantine.quarantine_files(env.conn, env.s, [(str(env.lib / "a_1.jpg"), None)], "x", "x")
+    os.rename(env.drive, env.tmp / "away")
+    assert empty(env)["stayed"] == 1 and bin_ == []
+    os.rename(env.tmp / "away", env.drive)
+    assert empty(env)["emptied"] == 1
+
+
+def test_disk_numbers():
+    assert real_disk("C:\\") is None or real_disk("C:\\").isdigit()
+    assert real_disk("Z:\\not there") is None and real_disk("\\\\127.0.0.1\\nothing\\x") is None
+    assert not originals.apart(__file__, __file__)
+
+
+# ---------- an index that is older than the files ----------
+def test_a_swap_the_index_has_forgotten(env):
+    a = env.add("Trip/a.jpg")
+    raw = read(a)
+    marks.mark(env.conn, [env.row(a)["id"]], hidden=True)
+    env.conn.commit()
+    old = db.connect(env.tmp / "old.db")
+    env.conn.backup(old)
+    env.run()
+    env.conn.close()
+    old.close()
+    for x in env.tmp.glob("lib.db*"):
+        os.remove(x)
+    shutil.copy(env.tmp / "old.db", env.tmp / "lib.db")
+    env.conn = db.connect(env.tmp / "lib.db")
+    assert env.visible() == []
+    assert lighten.settle(env.conn, env.s)["listed"] == 1 and lighten.settle(env.conn, env.s)["listed"] == 0
+    scanner.scan(env.s, conn=env.conn)
+    q = env.conn.execute("SELECT * FROM quarantine WHERE state='in'").fetchone()
+    assert env.visible() == [] and read(q["qpath"]) == raw and q["original"] == a
+    assert lighten.summary(env.conn)["files"] == lighten.summary(env.conn)["waiting_files"] == 1
+    # the same without looking at the quarantine first
+    env.conn.execute("DELETE FROM lightened")
+    env.conn.execute("DELETE FROM marks WHERE key=?", (env.row(a)["key"],))
+    env.conn.execute("DELETE FROM files")
+    scanner.scan(env.s, conn=env.conn)
+    assert env.visible() == [] and lighten.summary(env.conn)["files"] == 1
+
+
+def test_only_the_first_half_of_a_swap_was_done_and_forgotten(env):
+    a = env.add("Trip/a.jpg")
+    raw = read(a)
+    q = env.tmp / "_Q" / "Library" / "Trip" / "a.jpg"
+    os.makedirs(q.parent)
+    os.rename(a, q)
+    stranger = photo(str(env.tmp / "_Q" / "Library" / "b.jpg"))
+    assert lighten.settle(env.conn, env.s)["restored"] == 1 and read(a) == raw and os.path.exists(stranger)
+
+
+def test_commits_reach_the_disk_before_files_move(env, monkeypatch):
+    env.add()
+    levels, real = [], journal.safe_move
+    monkeypatch.setattr(journal, "safe_move", lambda *x, **k: (levels.append(
+        env.conn.execute("PRAGMA synchronous").fetchone()[0]), real(*x, **k))[1])
+    r = env.run()
+    env.conn.execute("PRAGMA synchronous=NORMAL")
+    env.undo(r["op"])
+    assert levels == [2] * 4
+
+
+def test_marks_set_during_the_swap(env, monkeypatch):
+    a = env.add()
+    real = lighten._finish
+
+    def finish(conn, s, r):
+        other = db.connect(env.tmp / "lib.db")
+        marks.mark(other, [env.row(a)["id"]], hidden=True)
+        other.close()
+        real(conn, s, r)
+    monkeypatch.setattr(lighten, "_finish", finish)
+    env.run()
+    assert env.visible() == []
+
+
+def test_marks_do_not_reach_another_full_copy(env):
+    a = env.add()
+    b = str(env.lib / "b.jpg")
+    shutil.copy2(a, b)
+    env.index()
+    r = env.run(ids=[env.row(a)["id"]])
+    marks.set_caption(env.conn, env.row(b)["id"], "on b")
+    marks.mark(env.conn, [env.row(a)["id"]], hidden=True)
+    assert env.visible() == [b] and marks.caption(env.conn, env.row(b)["id"]) == "on b"
+    env.undo(r["op"])  # now both are the same photo with one key again, and hidden wins
+    assert env.visible() == [] and marks.caption(env.conn, env.row(b)["id"]) == "on b"
+
+
+def test_a_quarantine_folder_out_of_sight_is_not_an_empty_one(env, bin_):
+    a = env.add()
+    r = env.run()
+    small = read(a)
+    old = env.s.quarantine_dir
+    os.rename(old, env.tmp / "unplugged")
+    for new in (old, str(env.tmp / "_Q2")):
+        env.s.quarantine_dir = new
+        if new != old:
+            os.makedirs(new)
+        lighten.settle(env.conn, env.s)
+        assert empty(env)["stayed_why"] == {"the quarantine folder is not connected": 1}
+        u = env.undo(r["op"])
+        assert (u["restored"], u["left"]) == (0, 1) and read(a) == small and env.row(a)
+        assert lighten.summary(env.conn)["waiting_files"] == 1
+    os.rename(env.tmp / "unplugged", old)
+    env.s.quarantine_dir = old
+    assert env.undo(r["op"])["restored"] == 1 and read(a) == read(env.drive / "a.jpg")
+
+
+def test_the_index_is_lost_while_originals_wait_in_quarantine(env):
+    a = env.add()
+    env.run()
+    backup.run(env.conn, env.s)
+    env.conn.close()
+    for x in env.tmp.glob("lib.db*"):
+        os.remove(x)
+    env.conn = db.connect(env.tmp / "lib.db")
+    scanner.scan(env.s, conn=env.conn)
+    backup.run(env.conn, env.s)
+    for _ in range(2):
+        lighten.settle(env.conn, env.s)
+        assert lighten.summary(env.conn)["files"] == lighten.summary(env.conn)["waiting_files"] == 1
+        assert env.conn.execute("SELECT COUNT(*) FROM quarantine WHERE original=?", (a,)).fetchone()[0] == 1
+
+
+def test_import_reads_a_full_copy_again_before_the_last_original_may_go(env):
+    a = env.add()
+    raw, b = read(a), env.lib / "b.jpg"
+    shutil.copy2(a, b)
+    env.index()
+    env.run(ids=[env.row(a)["id"]])
+    phone = env.tmp / "Phone"
+    phone.mkdir()
+    (phone / "IMG.jpg").write_bytes(raw)
+    os.rename(env.drive, env.tmp / "away")
+    b.write_bytes(raw[:-1] + b"x")  # damaged without a trace
+    os.utime(b, (T, T))
+    r = importer.import_folder(env.conn, env.s, str(phone), "Phone")
+    assert (r["copied"], r["already"]) == (1, 0)
