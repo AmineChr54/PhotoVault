@@ -149,6 +149,7 @@ class MainWindow(QMainWindow):
                            lambda c, prog, cancel: scanner.scan(settings, prog, cancel, conn=c),
                            lambda r: label.setText(f"Library up to date: {r['total']:,} files "
                                                    f"({r['new_or_changed']:,} new/changed, {r['removed']:,} gone)"),
+                           on_fail=label.setText,  # e.g. the other window is scanning already: no pop-up at start
                            parent=self)
 
     def _restore_geometry(self):

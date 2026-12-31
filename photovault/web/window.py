@@ -7,17 +7,17 @@ from . import server
 
 def main():
     import webview
-    settings = config.Settings.load()
     conn = db.connect()
-    quarantine.import_legacy_log(conn, settings)
+    quarantine.import_legacy_log(conn, config.Settings.load())
     conn.close()
-    srv, app, url = server.serve(settings)
+    srv, app, url = server.serve()
     stop = threading.Event()
 
     def fresh():
         """After the window is up: look for new photos, then build missing previews."""
         app.scan({})
-        app.jobs.thread.join()
+        if app.jobs.thread:
+            app.jobs.thread.join()
         if not stop.is_set():
             app.warm_previews(stop)
 
@@ -28,9 +28,7 @@ def main():
         webview.start()
     finally:
         stop.set()
-        app.jobs.cancel.set()
-        if app.jobs.thread:
-            app.jobs.thread.join(15)  # let a running copy or move finish its current file
+        app.jobs.close()
         srv.shutdown()
 
 

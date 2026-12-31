@@ -36,7 +36,8 @@ def site(tmp_path, monkeypatch):
                         backup_sources=[str(lib)], backup_target=str(tmp_path / "Backup"))
     conn = db.connect()
     scanner.scan(s, conn=conn)
-    srv, app, url = server.serve(s)
+    s.save()
+    srv, app, url = server.serve()
 
     def ask(path, method="GET", body=None, **headers):
         c = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=10)
@@ -194,3 +195,63 @@ def test_rename_to_an_existing_name_joins_people(faces):
     pid = {p["name"]: p["id"] for p in ask("/api/people")[1]["people"]}
     assert ask("/api/rename_person", "POST", {"id": pid["Samuel"], "name": "sam"})[1]["id"] == pid["Sam"]
     assert [(p["name"], p["photos"]) for p in ask("/api/people")[1]["people"]] == [("Sam", 3)]
+
+
+# ---------- jobs, undo, two windows ----------
+def _wait(app, ask):
+    app.jobs.thread.join(20)
+    return ask("/api/job")[1]
+
+
+def test_undo_from_the_page_brings_files_back_into_the_timeline(site):
+    from photovault.core import quarantine
+    ask, app, conn, lib = site
+    path = conn.execute("SELECT path FROM files WHERE name='a.jpg'").fetchone()[0]
+    op = quarantine.quarantine_files(conn, app.settings, [(path, None)], "junk", "x")["op"]
+    assert len(ask("/api/timeline")[1]["id"]) == 3
+    assert ask("/api/undo", "POST", {"id": op})[0].status == 200
+    assert _wait(app, ask)["result"] == {"restored": 1, "skipped": 0, "left": 0}
+    assert os.path.exists(path) and len(ask("/api/timeline")[1]["id"]) == 4
+    ask("/api/undo", "POST", {"id": op})
+    assert "can't be undone" in _wait(app, ask)["error"]
+
+
+def test_settings_changed_in_the_other_window_count_at_once(site, tmp_path):
+    ask, app, conn, lib = site
+    s = config.Settings.load()
+    s.backup_target = str(tmp_path / "Second disk")
+    s.save()
+    assert ask("/api/care")[1]["backup"]["target"] == s.backup_target
+    ask("/api/backup", "POST", {})
+    assert _wait(app, ask)["result"]["status"] == "ok"
+    assert (tmp_path / "Second disk").is_dir() and not (tmp_path / "Backup").exists()
+
+
+def test_job_waits_its_turn_when_another_window_works(site):
+    from photovault.core import joblock
+    ask, app, conn, lib = site
+    with joblock.hold():
+        ask("/api/backup", "POST", {})
+        assert "Another Photo Vault window" in _wait(app, ask)["error"]
+    assert conn.execute("SELECT COUNT(*) FROM backups").fetchone()[0] == 0
+
+
+def test_closing_stops_the_job_and_takes_no_new_one(site):
+    ask, app, conn, lib = site
+    stopped = []
+    app.jobs.start("slow", lambda c, p, x: stopped.append(x.wait(10)))
+    app.jobs.close()
+    assert stopped == [True] and not app.jobs.thread.is_alive()
+    assert ask("/api/scan", "POST", {})[0].status == 400
+
+
+def test_open_only_starts_photos_and_videos(site, monkeypatch):
+    ask, app, conn, lib = site
+    (lib / "run.bat").write_text("echo hi")
+    scanner.scan(app.settings, conn=conn)
+    opened = []
+    monkeypatch.setattr(os, "startfile", opened.append, raising=False)
+    ids = {r["name"]: r["id"] for r in conn.execute("SELECT id, name FROM files")}
+    assert ask("/api/reveal", "POST", {"id": ids["run.bat"], "open": True})[0].status == 400 and not opened
+    assert ask("/api/reveal", "POST", {"id": ids["a.jpg"], "open": True})[0].status == 200
+    assert [os.path.basename(p) for p in opened] == ["a.jpg"]

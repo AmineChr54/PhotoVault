@@ -13,7 +13,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from ..core import backup, config, db, journal, periods, scanner
+from ..core import backup, config, db, joblock, journal, periods, scanner
 from ..ai import paths as ai_paths
 from ..ai import people, store
 from . import thumbs
@@ -32,15 +32,25 @@ class Jobs:
         self.state = {"running": False, "title": "", "done": 0, "total": 0, "text": "", "error": "", "result": None}
         self.cancel = threading.Event()
         self.thread = None
+        self.closed = False
+
+    def close(self):
+        """Take no new jobs, stop the running one and wait for it. Jobs look for this every megabyte or few files,
+        so nothing is cut off in the middle of a file."""
+        with self.lock:
+            self.closed = True
+            self.cancel.set()
+        if self.thread:
+            self.thread.join()
 
     def start(self, title, fn) -> bool:
         with self.lock:
-            if self.state["running"]:
+            if self.state["running"] or self.closed:
                 return False
             self.cancel = threading.Event()
             self.state = {"running": True, "title": title, "done": 0, "total": 0, "text": "", "error": "", "result": None}
-        self.thread = threading.Thread(target=self._run, args=(fn,), daemon=True)
-        self.thread.start()
+            self.thread = threading.Thread(target=self._run, args=(fn,), daemon=True)
+            self.thread.start()
         return True
 
     def _progress(self, done, total, text=""):
@@ -49,11 +59,12 @@ class Jobs:
     def _run(self, fn):
         result, error = None, ""
         try:
-            conn = db.connect()
-            try:
-                result = fn(conn, self._progress, self.cancel)
-            finally:
-                conn.close()
+            with joblock.hold():
+                conn = db.connect()
+                try:
+                    result = fn(conn, self._progress, self.cancel)
+                finally:
+                    conn.close()
         except InterruptedError:
             error = "Stopped"
         except Exception as e:
@@ -64,11 +75,15 @@ class Jobs:
 class App:
     """What the pages can ask for. Every method gets its own connection for the current thread."""
 
-    def __init__(self, settings):
-        self.settings = settings
+    def __init__(self):
         self.token = secrets.token_urlsafe(24)
         self.jobs = Jobs()
         self.local = threading.local()
+
+    @property
+    def settings(self):
+        """Read fresh every time: the classic window can change them while this one is open."""
+        return config.Settings.load()
 
     @property
     def conn(self):
@@ -190,7 +205,7 @@ class App:
 
     def reveal(self, b):
         r = self.file_row(b["id"])
-        if not r or not os.path.exists(r["path"]):
+        if not r or r["kind"] not in ("image", "video") or not os.path.exists(r["path"]):
             raise LookupError("That file is not there any more")
         if b.get("open"):
             os.startfile(r["path"])  # noqa: S606 - a photo or video from the library, in its default app
@@ -205,14 +220,24 @@ class App:
         return {}
 
     def scan(self, _b):
+        # Settings are read when the job really starts, not when it was asked for.
         return self._start("Looking for new photos", lambda c, p, x: scanner.scan(self.settings, p, x, conn=c))
 
     def backup(self, _b):
         return self._start("Backing up", lambda c, p, x: backup.run(c, self.settings, p, x))
 
     def undo(self, b):
-        op, s = int(b["id"]), self.settings
-        return self._start("Undoing", lambda c, p, x: journal.undo(c, op, s.existing_roots(), [s.quarantine_dir], p, x))
+        op = int(b["id"])
+
+        def fn(c, p, x):
+            s = self.settings
+            r = journal.undo(c, op, s.library_roots, [s.quarantine_dir], p, x)
+            if r.get("error"):
+                raise ValueError(r["error"])
+            scanner.index_paths(r.pop("paths"), s, c)
+            c.commit()
+            return r
+        return self._start("Undoing", fn)
 
     def classic(self, _b):
         """Open the older window for the tools that are not here yet."""
@@ -228,8 +253,14 @@ class App:
         from concurrent.futures import ThreadPoolExecutor
         rows = self.conn.execute("SELECT name, path, size, mtime, kind FROM files WHERE kind IN ('image','video') "
                                  "ORDER BY date_taken DESC").fetchall()
+
+        def one(r):
+            while self.jobs.state["running"] and not stop.is_set():
+                stop.wait(0.5)  # a job may want to move files; don't hold them open
+            if not stop.is_set():
+                thumbs.get(r)
         with ThreadPoolExecutor(3) as pool:
-            for _ in pool.map(lambda r: None if stop.is_set() else thumbs.get(r), rows):
+            for _ in pool.map(one, rows):
                 pass
 
     def cancel(self, _b):
@@ -308,6 +339,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": str(e)}, 404)
         except (ConnectionError, TimeoutError):
             self.close_connection = True
+        except OSError as e:
+            self._json({"error": str(e)}, 500)
 
     def do_POST(self):
         size = int(self.headers.get("Content-Length") or 0)
@@ -368,9 +401,9 @@ class Server(ThreadingHTTPServer):
         pass  # the window closed a request half way (fast scrolling); nothing to report
 
 
-def serve(settings=None):
+def serve():
     """Start the server on a free port. Returns (server, app, url)."""
-    app = App(settings or config.Settings.load())
+    app = App()
     srv = Server(("127.0.0.1", 0), type("BoundHandler", (Handler,), {"app": app}))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, app, f"http://127.0.0.1:{srv.server_port}/?t={app.token}"

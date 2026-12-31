@@ -5,7 +5,7 @@ import struct
 import pytest
 from PIL import Image
 
-from photovault.core import (backup, config, db, dates, dupes, health, importer, journal, organize,
+from photovault.core import (backup, config, db, dates, dupes, health, importer, joblock, journal, organize,
                              quarantine, scanner, stats)
 
 
@@ -507,3 +507,119 @@ def test_default_layout_scan_skips_quarantine(tmp_path):
     s = config.Settings(library_roots=[str(pics)], organized_root=str(pics / "Photos"),
                         quarantine_dir=str(pics / "_Duplicates_To_Review"))
     assert [os.path.basename(p) for p, _, _ in scanner.walk_roots(s)] == ["a.jpg"]
+
+
+# ---------- one job at a time, safe moves, undo that can be retried ----------
+def _organized(env, n=4):
+    s, conn, lib, org, tmp = env
+    for i in range(n):
+        make_jpg(str(lib / "Redmi 10" / f"IMG_2021081{i}_101010.jpg"), color=(i * 9, 40, 90))
+    scanner.scan(s, conn=conn)
+    return organize.apply(conn, s, organize.build_plan(conn, s))["op"]
+
+
+def _undone(conn, op):
+    return conn.execute("SELECT undone FROM ops WHERE id=?", (op,)).fetchone()[0]
+
+
+def test_job_lock_is_exclusive_and_released(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "APP_DIR", tmp_path)
+    with joblock.hold():
+        with pytest.raises(joblock.Busy):
+            with joblock.hold():
+                pass
+    with pytest.raises(ZeroDivisionError):
+        with joblock.hold():
+            1 / 0
+    with joblock.hold():
+        pass
+
+
+def test_job_lock_works_between_processes_and_dies_with_them(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    monkeypatch.setattr(config, "APP_DIR", tmp_path)
+    code = "import sys,time; from photovault.core import joblock; c=joblock.hold(); c.__enter__(); print('held',flush=True); time.sleep(60)"
+    p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True,
+                         env={**os.environ, "PHOTOVAULT_HOME": str(tmp_path)}, cwd=os.path.dirname(os.path.dirname(__file__)))
+    try:
+        assert p.stdout.readline().strip() == "held"
+        with pytest.raises(joblock.Busy):
+            with joblock.hold():
+                pass
+    finally:
+        p.kill()
+        p.wait()
+    with joblock.hold():
+        pass
+
+
+def test_undo_can_be_retried_for_files_in_use(env, monkeypatch):
+    s, conn, lib, org, tmp = env
+    op = _organized(env)
+    real = os.rename
+
+    def rename(a, b):
+        if "IMG_20210812" in a:
+            raise PermissionError("in use")
+        real(a, b)
+    monkeypatch.setattr(journal.os, "rename", rename)
+    r = journal.undo(conn, op, s.library_roots)
+    monkeypatch.undo()
+    assert (r["restored"], r["left"]) == (3, 1) and not _undone(conn, op)
+    r = journal.undo(conn, op, s.library_roots)
+    assert (r["restored"], r["skipped"], r["left"]) == (1, 0, 0) and _undone(conn, op)
+    assert len(list((lib / "Redmi 10").iterdir())) == 4
+
+
+def test_nothing_moves_when_the_journal_cannot_be_written(env):
+    s, conn, lib, org, tmp = env
+    make_jpg(str(lib / "Redmi 10" / "IMG_20210812_101010.jpg"))
+    scanner.scan(s, conn=conn)
+    path = conn.execute("SELECT path FROM files").fetchone()[0]
+    op = db.new_op(conn, "organize", "x", True)
+    conn.commit()
+    conn.execute("PRAGMA busy_timeout=50")
+    other = db.connect(tmp / "lib.db")
+    other.execute("BEGIN IMMEDIATE")
+    with pytest.raises(Exception, match="locked"):
+        journal.logged_move(conn, op, path, str(org / "a.jpg"), 1, "organize")
+    other.rollback()
+    assert os.path.exists(path) and not (org / "a.jpg").exists()
+
+
+def test_failed_move_leaves_no_journal_or_quarantine_entry(env, monkeypatch):
+    s, conn, lib, org, tmp = env
+    make_jpg(str(lib / "A" / "a.jpg"))
+    scanner.scan(s, conn=conn)
+    path = conn.execute("SELECT path FROM files").fetchone()[0]
+
+    def fail(*a):
+        raise PermissionError("in use")
+    monkeypatch.setattr(journal.os, "rename", fail)
+    r = quarantine.quarantine_files(conn, s, [(path, None)], "junk", "x")
+    assert r["moved"] == 0 and r["skipped"] == 1 and os.path.exists(path)
+    assert conn.execute("SELECT (SELECT COUNT(*) FROM moves)+(SELECT COUNT(*) FROM quarantine)").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("trouble", ["none", "cancel", "bad copy", "original in use"])
+def test_move_between_drives_never_loses_the_file(tmp_path, monkeypatch, trouble):
+    import threading
+    src, dst, data = tmp_path / "a" / "v.mp4", tmp_path / "b" / "v.mp4", os.urandom(3 << 20)
+    write(str(src), data)
+    monkeypatch.setattr(journal, "_same_drive", lambda a, b: False)
+    cancel = threading.Event()
+    if trouble == "cancel":
+        cancel.set()
+    elif trouble == "bad copy":
+        monkeypatch.setattr(journal.hashing, "full_hash", lambda *a: "different")
+    elif trouble == "original in use":
+        real = os.remove
+        monkeypatch.setattr(journal.os, "remove", lambda p: real(p) if str(p) != str(src) else (_ for _ in ()).throw(PermissionError("in use")))
+    if trouble == "none":
+        journal.safe_move(str(src), str(dst), cancel)
+        assert dst.read_bytes() == data and not src.exists()
+    else:
+        with pytest.raises(OSError):
+            journal.safe_move(str(src), str(dst), cancel)
+        assert src.read_bytes() == data and list(dst.parent.iterdir()) == []

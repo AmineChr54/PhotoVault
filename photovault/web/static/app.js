@@ -226,7 +226,7 @@ const draw = {
     const problem = !b.ready ? b.message : b.missing.length ? `Folder not found: ${b.missing.join(", ")}` : b.uncovered.length ? `Not in the backup yet: ${b.uncovered.join(", ")}` : "";
     const last = b.last ? `Last backup ${new Date(b.last * 1000).toLocaleDateString("en", { day: "numeric", month: "long", year: "numeric" })}` : "Never backed up";
     main.replaceChildren(h("div", { class: "page" }, h("div", { class: "rows" },
-      row("Backup", problem ? `${last}. ${problem}` : last, run("backup", "Back up now", "main-btn", !b.ready), problem),
+      row("Backup", `${last}${b.target ? `, to ${b.target}` : ""}${problem ? `. ${problem}` : ""}`, run("backup", "Back up now", "main-btn", !b.ready), problem),
       row("New photos", `${count(c.files, "photo or video", "photos and videos")} in the library`, run("scan", "Look for new photos")),
       row("No date", `${count(c.undated, "file has", "files have")} no real date, so no period shows them`, null),
       row("Set aside", `${count(c.quarantine, "file", "files")} waiting in quarantine. Nothing there has been deleted.`, null),
@@ -260,6 +260,12 @@ function editPeriod(p) {
 async function load(force) { if (!lib || force) lib = await api("timeline"); }
 
 /* ---------- running job ---------- */
+function outcome(j) {
+  const r = j.result || {};
+  if ("restored" in r) return `${count(r.restored, "file", "files")} moved back` + (r.left ? `. ${num(r.left)} could not be moved, for example because they are open. You can press Undo again.` : r.skipped ? `. ${num(r.skipped)} no longer exist.` : "");
+  if ("copied" in r) return r.status === "ok" ? `Backup finished: ${count(r.copied + r.updated, "file", "files")} copied` : `Backup ${r.status}. ${(r.error_list || [])[0] || ""}`;
+  return `${j.title}: done`;
+}
 let polling = false;
 async function poll() {
   if (polling) return; polling = true;
@@ -268,7 +274,7 @@ async function poll() {
     for (;;) {
       const j = await api("job");
       if (!j.running) {
-        if (!box.hidden) { box.hidden = true; toast(j.error || (j.result?.status && j.result.status !== "ok" ? `${j.title}: ${j.result.status}` : `${j.title}: done`)); lib = null; route(); }
+        if (!box.hidden) { box.hidden = true; toast(j.error ? `${j.title}: ${j.error}` : outcome(j)); lib = null; route(); }
         break;
       }
       box.hidden = false;

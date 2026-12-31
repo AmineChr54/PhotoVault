@@ -176,11 +176,10 @@ def apply(conn, settings, plan: dict, progress=_noop, cancel=None) -> dict:
         if os.path.exists(dst):
             dst = journal.unique_dest(dst)
         try:
-            journal.safe_move(src, dst)
+            journal.logged_move(conn, op, src, dst, it["size"], "organize", cancel)
         except OSError:
             skipped += 1
             continue
-        journal.record(conn, op, src, dst, it["size"], "organize")
         db.update_path(conn, src, dst, roots)
         srcs.append(src)
         moved += 1
