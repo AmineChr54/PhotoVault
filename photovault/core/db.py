@@ -89,6 +89,7 @@ CREATE TABLE IF NOT EXISTS marks (
     key TEXT PRIMARY KEY,
     favorite INTEGER NOT NULL DEFAULT 0,
     hidden INTEGER NOT NULL DEFAULT 0,
+    trusted INTEGER NOT NULL DEFAULT 0,
     date TEXT
 );
 

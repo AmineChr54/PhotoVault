@@ -62,6 +62,7 @@ def scan(settings, progress=_noop, cancel=None, conn=None) -> dict:
 
     # When the date/metadata rules change, INDEX_VERSION is bumped and every file is re-read once.
     reread_all = db.get_meta(conn, "index_version") != str(INDEX_VERSION)
+    marks.adopt(conn)
     todo, same = [], []
     for item in found:
         old = existing.get(item[0])
@@ -93,6 +94,7 @@ def scan(settings, progress=_noop, cancel=None, conn=None) -> dict:
             chunk = todo[i:i + BATCH]
             rows = list(pool.map(lambda it: _meta(it, roots), chunk))
             conn.executemany(sql, (r + (stamp,) for r in rows))
+            marks.apply_dates(conn)  # in the same commit, so stopping here never leaves a corrected date undone
             conn.commit()
             done += len(chunk)
             progress(done, len(todo), f"Reading photo info {done:,}/{len(todo):,}")
@@ -110,16 +112,38 @@ def scan(settings, progress=_noop, cancel=None, conn=None) -> dict:
 def trust_file_times(conn) -> None:
     """A file's modified time usually says nothing, because copying changes it. But in a folder where it matches the
     camera date of (nearly) every photo that has one, it survived, and is a good date for the others there."""
-    conn.execute("UPDATE files SET date_src='mtime' WHERE date_src='file'")
     tops = conn.execute("""SELECT root, top FROM files WHERE date_src IN ('exif','video') GROUP BY root, top
         HAVING COUNT(*)>=20 AND AVG(abs(mtime - CAST(strftime('%s', date_taken, 'utc') AS REAL)) < 86400)>=0.95""").fetchall()
-    conn.executemany("UPDATE files SET date_src='file' WHERE root=? AND top=? AND date_src='mtime'", [tuple(t) for t in tops])
+    # Remembered per file, so it still counts after the file was sorted into another folder.
+    conn.executemany(f"""INSERT INTO marks(key, trusted) SELECT DISTINCT {marks.KEY}, 1 FROM files
+                         WHERE root=? AND top=? AND date_src='mtime' ON CONFLICT(key) DO UPDATE SET trusted=1""",
+                     [tuple(t) for t in tops])
+    marks.apply_dates(conn)
+
+
+def original_dates(conn, ids, settings, progress=_noop, cancel=None) -> dict:
+    """Forget dates set by hand and read the original ones again. Files that can't be reached keep theirs."""
+    roots, new = settings.existing_roots(), []
+    for n, i in enumerate(ids, 1):
+        if cancel is not None and cancel.is_set():
+            raise InterruptedError
+        r = conn.execute("SELECT id, path, size, mtime FROM files WHERE id=?", (int(i),)).fetchone()
+        if r and os.path.isfile(r["path"]):
+            m = _meta((r["path"], r["size"], r["mtime"]), roots)
+            new.append((m[9], m[10], r["id"]))
+        progress(n, len(ids), f"Reading dates {n:,}/{len(ids):,}")
+    marks.forget_dates(conn, [x[2] for x in new])  # everything is read; from here on only a short write
+    conn.executemany("UPDATE files SET date_taken=?, date_src=? WHERE id=?", new)
+    marks.apply_dates(conn)
+    conn.commit()
+    return {"redated": len(new), "skipped": len(ids) - len(new)}
 
 
 def index_paths(paths, settings, conn) -> None:
     """Add/refresh specific files (after import or restore) without a full scan."""
     roots = settings.existing_roots()
     stamp = conn.execute("SELECT COALESCE(MAX(seen), 0) FROM files").fetchone()[0]
+    marks.adopt(conn)
     items = []
     for p in paths:
         try:

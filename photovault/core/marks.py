@@ -1,20 +1,29 @@
 """What the user decided about single photos: favourite, hidden, corrected date.
 
-Only the index knows this; the files are never changed. The key is size and modified time instead of the path, so
-a mark survives moving, renaming and a rebuilt index."""
+Only the index knows this; the files are never changed. The key is size and modified time (to 1/100 s) instead of the
+path, so a mark survives moving, renaming and a rebuilt index. `trusted` remembers that this file's modified time was
+found to be its real date."""
 import datetime as dt
 
-KEY = "(files.size || '|' || CAST(ROUND(files.mtime) AS INTEGER))"
+from . import hashing
+
+KEY = "(files.size || '|' || CAST(ROUND(files.mtime * 100) AS INTEGER))"
 HIDDEN = f"{KEY} IN (SELECT key FROM marks WHERE hidden=1)"  # SQL condition on files
 
 
 def _keys(conn, ids) -> list:
-    out = []
+    """The keys of these files. Refuses if a different photo has the same key, since it would be marked too."""
+    out, owners = [], {}
+    for r in conn.execute(f"SELECT id, path, {KEY} AS k FROM files"):
+        owners.setdefault(r["k"], []).append(r["path"])
+        owners[r["id"]] = r["k"]
     for i in ids:
-        r = conn.execute(f"SELECT {KEY} FROM files WHERE id=?", (int(i),)).fetchone()
-        if not r:
+        k = owners.get(int(i))
+        if k is None:
             raise LookupError("A selected photo is not there any more")
-        out.append(r[0])
+        if len(owners[k]) > 1 and len({hashing.full_hash(p) for p in owners[k]}) > 1:
+            raise ValueError("Two different files can't be told apart by size and time. Leave this one out: " + owners[k][0])
+        out.append(k)
     return out
 
 
@@ -39,13 +48,20 @@ def _parse(value) -> dt.datetime:
     return d
 
 
-def set_date(conn, ids, date: str, shift: bool = False) -> None:
-    """Give photos a date. With shift, the earliest one gets it and the others keep their distance to it, which is
-    what a camera with a wrong clock needs. A date without a time keeps each photo's own time of day."""
-    keys, target = _keys(conn, ids), _parse(date)
-    old = [dt.datetime.fromisoformat(conn.execute("SELECT date_taken FROM files WHERE id=?", (int(i),)).fetchone()[0]) for i in ids]
-    if not old:
-        return
+def set_date(conn, ids, date: str, shift: bool = False) -> int:
+    """Give photos a date and return how many got it. With shift, the earliest one gets it and the others keep their
+    distance to it, which is what a camera with a wrong clock needs; photos without a real date are left out then.
+    A date without a time keeps each photo's own time of day."""
+    target = _parse(date)
+    rows = [conn.execute("SELECT id, date_taken, date_src FROM files WHERE id=?", (int(i),)).fetchone() for i in ids]
+    if None in rows:
+        raise LookupError("A selected photo is not there any more")
+    if shift:
+        rows = [r for r in rows if r["date_src"] not in (None, "mtime")]
+    if not rows:
+        raise ValueError("None of these has a date to move. Give all of them this day instead.")
+    keys = _keys(conn, [r["id"] for r in rows])
+    old = [dt.datetime.fromisoformat(r["date_taken"]) for r in rows]
     if len(str(date).strip()) == 10:
         first = min(old)
         new = [d + (target.date() - first.date()) if shift else dt.datetime.combine(target.date(), d.time()) for d in old]
@@ -57,15 +73,22 @@ def set_date(conn, ids, date: str, shift: bool = False) -> None:
                      [(k, d.strftime("%Y-%m-%d %H:%M:%S")) for k, d in zip(keys, new)])
     apply_dates(conn)
     conn.commit()
+    return len(rows)
 
 
-def clear_date(conn, ids) -> list:
-    """Forget the corrected date. Returns the paths, to be indexed again."""
+def forget_dates(conn, ids) -> None:
+    """Drop corrected dates (scanner.original_dates puts the original ones back). Does not commit."""
     conn.executemany("UPDATE marks SET date=NULL WHERE key=?", [(k,) for k in _keys(conn, ids)])
-    conn.commit()
-    return [conn.execute("SELECT path FROM files WHERE id=?", (int(i),)).fetchone()[0] for i in ids]
+
+
+def adopt(conn) -> None:
+    """Older versions kept dates set by hand only in the index. Take them over before files are read again."""
+    conn.execute(f"""INSERT INTO marks(key, date) SELECT {KEY}, files.date_taken FROM files WHERE files.date_src='manual'
+                     ON CONFLICT(key) DO UPDATE SET date=excluded.date WHERE marks.date IS NULL""")
 
 
 def apply_dates(conn) -> None:
+    conn.execute(f"""UPDATE files SET date_src='file' WHERE date_src='mtime'
+                     AND {KEY} IN (SELECT key FROM marks WHERE trusted=1)""")
     conn.execute(f"""UPDATE files SET date_src='manual', date_taken=(SELECT date FROM marks WHERE key={KEY})
                      WHERE {KEY} IN (SELECT key FROM marks WHERE date IS NOT NULL)""")

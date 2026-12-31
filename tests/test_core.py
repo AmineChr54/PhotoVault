@@ -693,6 +693,7 @@ def test_reading_dates_again_keeps_hashes_health_and_manual_dates(env):
     s, conn, lib, org, tmp = env
     for n in "ab":
         make_jpg(str(lib / "A" / f"{n}.jpg"), color=(ord(n), 9, 9))
+        os.utime(lib / "A" / f"{n}.jpg", (1_600_000_000 + ord(n),) * 2)
     scanner.scan(s, conn=conn)
     conn.execute("UPDATE files SET hash='h', dhash='d', health='ok'")
     a = conn.execute("SELECT id FROM files WHERE name='a.jpg'").fetchone()[0]
@@ -722,8 +723,94 @@ def test_marks_survive_moving_and_wrong_clock_is_shifted(env):
     assert rows["renamed.jpg"]["date_taken"] == "2013-07-10 08:00:00" and rows["renamed.jpg"]["hid"]
     assert rows["1.jpg"]["date_taken"] == "2013-07-12 21:00:00" and not rows["1.jpg"]["hid"]
     assert [(lib / "A" / n).read_bytes() for n in ("renamed.jpg", "1.jpg")] == before
-    path = marks.clear_date(conn, [rows["1.jpg"]["id"]])
-    scanner.index_paths(path, s, conn)
+    assert scanner.original_dates(conn, [rows["1.jpg"]["id"]], s) == {"redated": 1, "skipped": 0}
     assert conn.execute("SELECT date_taken, date_src FROM files WHERE name='1.jpg'").fetchone()[:] == ("2012-01-03 21:00:00", "exif")
     with pytest.raises(ValueError):
         marks.set_date(conn, [rows["renamed.jpg"]["id"]], "2999-01-01")
+
+
+def _by_name(conn):
+    return {r["name"]: r for r in conn.execute("SELECT * FROM files")}
+
+
+def test_dates_set_by_an_older_version_survive_the_upgrade(env):
+    s, conn, lib, org, tmp = env
+    make_jpg(str(lib / "A" / "a.jpg"), exif_date="2012:01:01 08:00:00")
+    scanner.scan(s, conn=conn)
+    conn.execute("UPDATE files SET date_taken='1998-05-05 12:00:00', date_src='manual'")  # how it used to be stored
+    db.set_meta(conn, "index_version", "2")
+    conn.commit()
+    scanner.scan(s, conn=conn)
+    assert (_by_name(conn)["a.jpg"]["date_taken"], _by_name(conn)["a.jpg"]["date_src"]) == ("1998-05-05 12:00:00", "manual")
+
+
+def test_stopping_a_re_read_keeps_dates_set_by_hand(env, monkeypatch):
+    import threading
+    s, conn, lib, org, tmp = env
+    for i in range(6):
+        make_jpg(str(lib / "A" / f"{i}.jpg"), color=(i * 30, 5, 5), size=(400 + i, 300), exif_date="2012:01:01 08:00:00")
+        os.utime(lib / "A" / f"{i}.jpg", (1_600_000_000 + i,) * 2)
+    scanner.scan(s, conn=conn)
+    marks.set_date(conn, [r["id"] for r in _by_name(conn).values()], "2009-07-01")
+    db.set_meta(conn, "index_version", "0")
+    conn.commit()
+    monkeypatch.setattr(scanner, "BATCH", 2)
+    stop = threading.Event()
+    with pytest.raises(InterruptedError):
+        scanner.scan(s, lambda d, t, m: d and stop.set(), stop, conn)
+    assert {r["date_taken"][:10] for r in _by_name(conn).values()} == {"2009-07-01"}
+
+
+def test_different_files_with_the_same_key_are_not_marked_together(env):
+    s, conn, lib, org, tmp = env
+    for n, c in (("a", b"1"), ("b", b"2")):
+        write(str(lib / "A" / f"{n}.bmp"), c * 500)
+        os.utime(lib / "A" / f"{n}.bmp", (1_600_000_000, 1_600_000_000))
+    write(str(lib / "A" / "c.bmp"), b"3" * 500)
+    os.utime(lib / "A" / "c.bmp", (1_600_000_000.2, 1_600_000_000.2))
+    scanner.scan(s, conn=conn)
+    ids = {n: r["id"] for n, r in _by_name(conn).items()}
+    with pytest.raises(ValueError):
+        marks.mark(conn, [ids["a.bmp"]], hidden=True)
+    marks.mark(conn, [ids["c.bmp"]], hidden=True)
+    assert [r["name"] for r in conn.execute(f"SELECT name FROM files WHERE {marks.HIDDEN}")] == ["c.bmp"]
+
+
+def test_shift_ignores_photos_without_a_real_date(env):
+    s, conn, lib, org, tmp = env
+    make_jpg(str(lib / "A" / "a.jpg"), exif_date="2019:07:10 08:00:00")
+    make_jpg(str(lib / "A" / "b.jpg"), color=(1, 2, 3), size=(410, 300), exif_date="2019:07:12 08:00:00")
+    make_jpg(str(lib / "A" / "x.jpg"), color=(9, 2, 3), size=(420, 300))
+    os.utime(lib / "A" / "x.jpg", (1_500_000_000,) * 2)
+    scanner.scan(s, conn=conn)
+    ids = {n: r["id"] for n, r in _by_name(conn).items()}
+    assert marks.set_date(conn, list(ids.values()), "2020-07-10", shift=True) == 2
+    assert [_by_name(conn)[n]["date_taken"][:10] for n in ("a.jpg", "b.jpg")] == ["2020-07-10", "2020-07-12"]
+    assert _by_name(conn)["x.jpg"]["date_src"] == "mtime"
+    with pytest.raises(ValueError):
+        marks.set_date(conn, [ids["x.jpg"]], "2020-07-10", shift=True)
+
+
+def test_reliable_file_time_is_remembered_after_sorting(env):
+    s, conn, lib, org, tmp = env
+    _dated_folder(lib, "kept")
+    scanner.scan(s, conn=conn)
+    os.makedirs(lib / "Mixed")
+    os.rename(lib / "kept" / "Snapchat-1301239521.jpg", lib / "Mixed" / "Snapchat-1301239521.jpg")
+    scanner.scan(s, conn=conn)
+    assert _by_name(conn)["Snapchat-1301239521.jpg"]["date_src"] == "file"
+
+
+def test_original_date_keeps_id_and_hash_and_skips_missing_files(env):
+    s, conn, lib, org, tmp = env
+    make_jpg(str(lib / "A" / "a.jpg"), exif_date="2019:07:10 08:00:00")
+    make_jpg(str(lib / "A" / "b.jpg"), size=(410, 300), exif_date="2019:07:12 08:00:00")
+    scanner.scan(s, conn=conn)
+    conn.execute("UPDATE files SET hash='h'")
+    ids = {n: r["id"] for n, r in _by_name(conn).items()}
+    marks.set_date(conn, list(ids.values()), "2001-01-01")
+    os.remove(lib / "A" / "b.jpg")
+    assert scanner.original_dates(conn, list(ids.values()), s) == {"redated": 1, "skipped": 1}
+    r = _by_name(conn)
+    assert (r["a.jpg"]["id"], r["a.jpg"]["hash"], r["a.jpg"]["date_taken"]) == (ids["a.jpg"], "h", "2019-07-10 08:00:00")
+    assert r["b.jpg"]["date_taken"][:10] == "2001-01-01" and r["b.jpg"]["date_src"] == "manual"
