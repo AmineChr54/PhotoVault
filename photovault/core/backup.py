@@ -118,7 +118,21 @@ def layout_problem(settings) -> str:
         if dst in seen and seen[dst] != _norm(src):
             return f"Two backup folders are both called {os.path.basename(dst.rstrip(os.sep))}. Rename one of them first"
         seen[dst] = _norm(src)
+    mirrors = [*seen, *(os.path.join(settings.backup_target, d) for d in (ARCHIVE, DB_DIR))]
+    for store in _phone_stores(settings):
+        if any(originals.inside(store, [m]) or originals.inside(m, [store]) for m in mirrors):  # also through links
+            return f"The originals from the phone are in {store}, where this backup puts its own files. " \
+                   "Choose another backup folder"
     return ""
+
+
+def _phone_stores(settings) -> list:
+    """The folders with originals from the phone that are on the backup disk. They may be the only ones there are."""
+    root = os.path.splitdrive(os.path.realpath(settings.backup_target))[0] + os.sep  # it may be a link to another drive
+    if not settings.phone_targets or not settings.backup_target.strip() or not os.path.exists(root):
+        return []
+    volume = originals.volume_of(root)
+    return [os.path.join(root, t["folder"], originals.STORE) for t in settings.phone_targets if t["volume"] == volume]
 
 
 def missing_sources(settings) -> list:

@@ -19,6 +19,7 @@ import time
 from . import db, hashing, marks, places
 
 MTIME_SLACK = 2.0  # FAT/exFAT store times with 2 s resolution
+STORE = "Phone"  # folder for the originals from the phone, inside each folder of settings.phone_targets
 KINDS = {".jpg", ".jpeg", ".mp4", ".mov", ".m4v"}  # what core/lighter.py can make smaller
 NOTES = ("marks", "geo", "quality", "kept_series", "kept_suggestions")  # tables with a marks.KEY in the column `key`
 _TEXT = "PhotoVault lighter copy. Original: xxh3-128 {}, {:015d} bytes. This file: {:015d} bytes."
@@ -35,8 +36,18 @@ def volume_of(path) -> str:
 def disk_of(path) -> str | None:
     """The number of the physical disk a file is really on. None if it can't be told: network, virtual and spanned drives,
     disks that are not connected. Needs no admin rights."""
+    return _disk(path)[0]
+
+
+def plugged_in(path) -> bool:
+    """Is this disk attached from outside: FireWire, USB, SD card or MMC? A second disk inside the PC is not."""
+    return _disk(path)[1] in (4, 7, 12, 13)
+
+
+def _disk(path) -> tuple:
+    """(number of the physical disk, how it is attached: STORAGE_BUS_TYPE), or (None, None)."""
     if os.name != "nt" or not os.path.exists(path):
-        return None
+        return None, None
     from ctypes import wintypes as w
     k = ctypes.WinDLL("kernel32", use_last_error=True)
     k.CreateFileW.restype = w.HANDLE
@@ -46,20 +57,20 @@ def disk_of(path) -> str | None:
     root, volume = ctypes.create_unicode_buffer(1024), ctypes.create_unicode_buffer(64)
     if not k.GetVolumePathNameW(os.path.realpath(path), root, 1024) or k.GetDriveTypeW(root) not in (2, 3) or \
             not k.GetVolumeNameForVolumeMountPointW(root, volume, 64):
-        return None
+        return None, None
     h = k.CreateFileW(volume.value.rstrip("\\"), 0, 3, None, 3, 0, None)
     if h == w.HANDLE(-1).value:
-        return None
+        return None, None
     try:
         out, n = ctypes.create_string_buffer(1024), w.DWORD()
         # IOCTL_STORAGE_QUERY_PROPERTY: how the disk is attached. Unknown, iSCSI, virtual, file-backed and pooled don't count
         if not k.DeviceIoControl(h, 0x2D1400, struct.pack("<III", 0, 0, 0), 12, out, 1024, n, None) or \
-                struct.unpack_from("<I", out.raw, 28)[0] in (0, 9, 14, 15, 16):
-            return None
+                (bus := struct.unpack_from("<I", out.raw, 28)[0]) in (0, 9, 14, 15, 16):
+            return None, None
         # IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS
         if not k.DeviceIoControl(h, 0x560000, None, 0, out, 1024, n, None) or struct.unpack_from("<I", out.raw)[0] != 1:
-            return None
-        return str(struct.unpack_from("<I", out.raw, 8)[0])
+            return None, None
+        return str(struct.unpack_from("<I", out.raw, 8)[0]), bus
     finally:
         k.CloseHandle(h)
 

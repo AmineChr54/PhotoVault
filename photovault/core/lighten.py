@@ -409,20 +409,25 @@ def _verified(conn, path, drives, cancel) -> str:
     raise _Skip("the copy on the drive is not the same any more" if differs else "the drive with the original can't be read")
 
 
+def remember_place(conn, key, path) -> None:
+    """Note where the original `path` was taken under `key`, because the lighter file may not say it any more."""
+    conn.execute(places.SCHEMA)
+    if not conn.execute("SELECT 1 FROM geo WHERE key=?", (key,)).fetchone():
+        try:
+            found = places._named(key, places._read(path))
+        except Exception:
+            found = None
+        if found:
+            conn.execute("INSERT INTO geo(key, lat, lon, city, region, country) VALUES (?,?,?,?,?,?)", found)
+
+
 def _announce(conn, settings, row, op, st, stage, light_hash, drive):
     """Write down the whole swap before anything moves. The first journaled move commits it."""
     conn.commit()
     path, was = row["path"], row["key"]
     key = _own_key(conn, stage, st, was, light_hash, path)
     new = os.stat(stage)
-    conn.execute(places.SCHEMA)
-    if not conn.execute("SELECT 1 FROM geo WHERE key=?", (was,)).fetchone():  # the lighter file may not have it any more
-        try:
-            found = places._named(was, places._read(path))
-        except Exception:
-            found = None
-        if found:
-            conn.execute("INSERT INTO geo(key, lat, lon, city, region, country) VALUES (?,?,?,?,?,?)", found)
+    remember_place(conn, was, path)
     root, rel, _ = db.split_path(path, settings.existing_roots())
     qpath = journal.unique_dest(os.path.join(settings.quarantine_dir, os.path.basename(root.rstrip("\\/")), rel))
     i = conn.execute("""INSERT INTO lightened(op_id, path, key, was, size, mtime, hash, orig_size, orig_mtime, orig_hash, stage,

@@ -60,6 +60,10 @@ DEFAULT_RULES = [
     ["(root files)", "other"],
 ]
 
+# Folders on an Android phone with photos and videos, below its storage (core/phone.py). Hidden ones in them are left out.
+PHONE_FOLDERS = ["DCIM", "Pictures", "Movies", *("Android/media/com.whatsapp/WhatsApp/Media/WhatsApp " + x
+                                                  for x in ("Images", "Video", "Animated Gifs"))]
+
 CATEGORY_HELP = {
     "curated": "Hand-picked folder, kept intact (event under its year, or Collections if it spans years)",
     "raw": "Phone/camera dump, sorted into Life\\YYYY\\YYYY-MM by date",
@@ -119,6 +123,9 @@ class Settings:
     check_updates: bool = True
     last_update_check: float = 0.0
     folder_rules: list = field(default_factory=lambda: [list(r) for r in DEFAULT_RULES])
+    phone_folders: list = field(default_factory=lambda: list(PHONE_FOLDERS))
+    phone_targets: list = field(default_factory=list)  # {"volume", "folder", "name"}, made by core/phone.add_target
+    adb_path: str = ""  # empty: look for it
 
     @property
     def inbox(self) -> str:

@@ -590,3 +590,66 @@ def test_lighter_copies_from_the_page_and_back(site, tmp_path, monkeypatch):
     assert (r["copied"], r["already"]) == (0, 1)
     ask("/api/undo", "POST", {"id": done["result"]["op"]})
     assert not finish(app)["error"] and big.read_bytes() == original and sum(ask("/api/timeline")[1]["hidden"]) == 1
+
+
+# ---------- phone ----------
+@pytest.fixture
+def pixel(site, tmp_path, monkeypatch):
+    """The site with a pretend phone, and the folders E and F as external drives."""
+    from tests import test_phone
+    (tmp_path / "phone side").mkdir()
+    e = test_phone.Env(tmp_path / "phone side")
+    for owner, name, value in e.fakes():
+        if name != "APP_DIR":
+            monkeypatch.setattr(owner, name, value)
+    e.start()
+    for d in "EF":
+        (e.tmp / d / "Mine").mkdir(parents=True)
+    for i in range(3):
+        e.shoot(f"{i}.jpg", mtime=int(time.time()) - i * 40 * 86400 - 60)
+    e.shoot("Screenshot_1.png", b"no real picture", folder="Pictures/Screenshots/")
+    return e
+
+
+def _phone_job(site, name, **body):
+    ask, app = site[:2]
+    r, j = ask("/api/" + name, "POST", body)
+    assert r.status == 200, j
+    j = _wait(app, ask)
+    assert not j["error"], j
+    return j["result"]
+
+
+def test_phone_from_connecting_to_clearing(site, pixel):
+    ask, app = site[:2]
+    folders = [str(pixel.tmp / d / "Mine") for d in "EF"]
+    app.pick_folder = lambda: folders.pop(0)
+    for _ in "EF":
+        assert ask("/api/add_drive", "POST", {})[0].status == 200
+    page = ask("/api/phone")[1]
+    assert page["state"] == "ready" and page["new"] is None and [t["state"] for t in page["targets"]] == ["ready"] * 2
+    before = pixel.names()
+    assert _phone_job(site, "phone_look") == {"phone_new": 4}
+    new = ask("/api/phone")[1]["new"]
+    assert new["fits"] and [(g["kind"], g["files"]) for g in new["groups"]] == [("screenshots", 1)]
+    assert _phone_job(site, "phone_copy", leave=["screenshots"])["phone_copied"] == 3
+    assert pixel.names() == before, "copying must not change the phone"
+    clear = ask("/api/phone")[1]["clear"]
+    assert clear["files"] == 3 and [(c["days"], c["two"], c["files"]) for c in clear["choices"]] == [(0, True, 3), (30, True, 2)]
+    r, _ = ask("/api/phone_clear", "POST", {"list": clear["list"], "days": 30, "two": True, "files": 3})  # another number than the user was shown
+    assert r.status >= 400 and pixel.names() == before
+    r, _ = ask("/api/phone_clear", "POST", {"list": "older", "days": 30, "two": True, "files": 2})  # what another list showed
+    assert r.status >= 400 and pixel.names() == before
+    assert _phone_job(site, "phone_clear", list=clear["list"], days=30, two=True, files=2)["phone_cleared"] == 2
+    names = pixel.names()
+    assert "DCIM/Camera/0.jpg" in names and sum(".trashed-" in n for n in names) == 2
+    assert ask("/api/phone_clear", "POST", {"list": clear["list"], "days": 0, "two": True, "files": 1})[0].status >= 400, "a list counts only once"
+
+
+def test_phone_page_without_a_phone(site, pixel):
+    ask = site[0]
+    pixel.set(devices=[])
+    page = ask("/api/phone")[1]
+    assert page["state"] == "no_phone" and page["new"] is None and page["clear"] is None
+    assert ask("/api/phone_copy", "POST", {})[0].status >= 400
+    assert ask("/api/phone_clear", "POST", {"days": 0, "two": False, "files": 0})[0].status >= 400
