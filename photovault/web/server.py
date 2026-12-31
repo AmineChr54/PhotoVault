@@ -2,6 +2,7 @@
 
 Safety: binds to 127.0.0.1 only, needs a random per-launch token, checks the Host header (so another web page
 cannot reach it), and only ever serves files that are in the library index, addressed by id and never by path."""
+import base64
 import json
 import mimetypes
 import os
@@ -13,15 +14,17 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from ..core import backup, config, db, joblock, journal, periods, scanner
+from .. import __version__
+from ..core import backup, config, db, feedback, joblock, journal, periods, scanner
 from ..ai import paths as ai_paths
 from ..ai import people, store
 from . import thumbs
 
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8"}
-CSP = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"
+CSP = "default-src 'self'; img-src 'self' data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"
 MAX_BODY = 1 << 20
+MAX_FEEDBACK = 80 << 20  # screenshots and a voice message, as base64
 
 
 class Jobs:
@@ -263,14 +266,27 @@ class App:
             for _ in pool.map(one, rows):
                 pass
 
+    def notes(self, _q):
+        return {"notes": [{**n, "files": len(n["files"]), "voice": any(f.startswith("voice") for f in n["files"])}
+                          for n in feedback.listing()]}
+
+    def send_note(self, b):
+        pictures = [base64.b64decode(p, validate=True) for p in b.get("pictures") or []]
+        voice = base64.b64decode(b["voice"], validate=True) if b.get("voice") else None
+        return {"id": feedback.save(b.get("text"), b.get("page") or "", __version__, pictures, voice)}
+
+    def remove_note(self, b):
+        feedback.remove(b.get("id"))
+        return {}
+
     def cancel(self, _b):
         self.jobs.cancel.set()
         return {}
 
 
-GET = {"timeline", "periods", "item", "care", "job", "people", "person"}
+GET = {"timeline", "periods", "item", "care", "job", "people", "person", "notes"}
 POST = {"save_period", "remove_period", "cover", "reveal", "scan", "backup", "undo", "cancel", "classic",
-        "name_group", "hide_group", "hide_person", "rename_person"}
+        "name_group", "hide_group", "hide_person", "rename_person", "send_note", "remove_note"}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -344,7 +360,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         size = int(self.headers.get("Content-Length") or 0)
-        if size > MAX_BODY:
+        if size > (MAX_FEEDBACK if self.path == "/api/send_note" and self._allowed() else MAX_BODY):
             self.close_connection = True
             return self._send(413)
         raw = self.rfile.read(size)

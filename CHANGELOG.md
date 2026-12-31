@@ -4,6 +4,7 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 
 ## Unreleased
 ### Added
+- Feedback button on every page (#36): write, paste screenshots or record a voice message. Notes stay on this PC until they are done.
 - People page in the new interface (#34): the largest unnamed face groups on one page, to name or hide. Hiding removes the name and the face group, never the photos.
 - New interface (#31): a fast web-style window with four pages. Periods (your life as one timeline, chapters with their trips beside them), Photos (one timeline of everything, with year scrubber, full-screen viewer and camera filter), People, and Care (backup, new photos, undo). The classic window opens from Care or with `--classic` and still has import, duplicates, sorting and settings.
 - Update check and one-click update (#8): the app checks GitHub Releases at most once a day (Settings > Updates turns it off) and shows an "Update to vX available" button; Update now downloads the release zip, verifies its SHA-256, restarts the app and swaps the install folder (old copy kept until the new one starts, rolled back on failure). Photos, settings and the index are never touched. Release builds now publish a `.sha256` next to the zip; `build.ps1 -InstallDir` and the `/update-local` skill install a local build.

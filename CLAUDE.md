@@ -30,6 +30,7 @@ Any change to `photovault/core/` needs a test and a `safety-reviewer` pass. Neve
 - Never push to `main`. Branch `claude/<issue#>-<slug>` -> PR (`Closes #n`) -> CI green -> auto-squash-merge.
 - Everything the AI cannot verify (real libraries, external disks, visual feel, model downloads, clean-machine exe) goes in `docs/HUMAN_TEST_CHECKLIST.md` and gets a `needs-human-test` issue.
 - Releases: `/release` bumps the version, updates `CHANGELOG.md`, tags `vX.Y.Z`; GitHub Actions builds and publishes the exe zip.
+- User feedback: the app's Feedback button stores notes only on this PC. When the user says they left feedback, run `python tools/feedback.py` (it also transcribes voice messages, offline), do each task, then `python tools/feedback.py done <id>`. The repo is public: never commit a note, screenshot or voice file, and keep personal details out of issues.
 - Skills: `/test-app`, `/file-issue`, `/burn-down-issues`, `/release`, `/release-checklist`. Agents: `safety-reviewer`, `ui-verifier`, `issue-triager`, `release-manager`.
 
 ## Conventions
