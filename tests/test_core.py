@@ -814,3 +814,16 @@ def test_original_date_keeps_id_and_hash_and_skips_missing_files(env):
     r = _by_name(conn)
     assert (r["a.jpg"]["id"], r["a.jpg"]["hash"], r["a.jpg"]["date_taken"]) == (ids["a.jpg"], "h", "2019-07-10 08:00:00")
     assert r["b.jpg"]["date_taken"][:10] == "2001-01-01" and r["b.jpg"]["date_src"] == "manual"
+
+
+def test_mark_key_survives_an_exfat_disk():
+    import random
+    conn = db.sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE files(size, mtime REAL)")
+    rnd = random.Random(1)
+    for _ in range(5000):
+        # NTFS keeps 100 ns, exFAT 10 ms. The last microsecond before a step is below what a float can tell apart.
+        ns = rnd.randrange(120_000_000_000, 180_000_000_000) * 10**7 + rnd.randrange(0, 10**7 - 1000, 100)
+        conn.execute("DELETE FROM files")
+        conn.executemany("INSERT INTO files VALUES (1, ?)", [(ns * 1e-9,), (ns // 10**7 * 10**7 * 1e-9,)])
+        assert conn.execute(f"SELECT COUNT(DISTINCT {marks.KEY}) FROM files").fetchone()[0] == 1, ns
