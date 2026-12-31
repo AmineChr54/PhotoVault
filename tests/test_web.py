@@ -636,12 +636,14 @@ def test_phone_from_connecting_to_clearing(site, pixel):
     assert pixel.names() == before, "copying must not change the phone"
     clear = ask("/api/phone")[1]["clear"]
     assert clear["files"] == 3 and [(c["days"], c["two"], c["files"]) for c in clear["choices"]] == [(0, True, 3), (30, True, 2)]
-    r, _ = ask("/api/phone_clear", "POST", {"days": 30, "two": True, "files": 3})  # another number than the user was shown
+    r, _ = ask("/api/phone_clear", "POST", {"list": clear["list"], "days": 30, "two": True, "files": 3})  # another number than the user was shown
     assert r.status >= 400 and pixel.names() == before
-    assert _phone_job(site, "phone_clear", days=30, two=True, files=2)["phone_cleared"] == 2
+    r, _ = ask("/api/phone_clear", "POST", {"list": "older", "days": 30, "two": True, "files": 2})  # what another list showed
+    assert r.status >= 400 and pixel.names() == before
+    assert _phone_job(site, "phone_clear", list=clear["list"], days=30, two=True, files=2)["phone_cleared"] == 2
     names = pixel.names()
     assert "DCIM/Camera/0.jpg" in names and sum(".trashed-" in n for n in names) == 2
-    assert ask("/api/phone_clear", "POST", {"days": 0, "two": True, "files": 1})[0].status >= 400, "a list counts only once"
+    assert ask("/api/phone_clear", "POST", {"list": clear["list"], "days": 0, "two": True, "files": 1})[0].status >= 400, "a list counts only once"
 
 
 def test_phone_page_without_a_phone(site, pixel):

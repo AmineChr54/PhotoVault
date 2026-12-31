@@ -765,6 +765,43 @@ def test_the_page_says_when_only_the_phone_has_the_original(env):
     assert (env.look()["only_light"], env.look()["files"]) == (0, 1)
 
 
+@pytest.mark.parametrize("drive", [True, False])
+def test_a_first_look_does_not_settle_for_a_lighter_copy(env, drive):
+    """This PC has a lighter copy, its original is lost, and this phone was never compared before."""
+    raw = env.shoot()
+    old = env.tmp / "E" / "x.jpg"
+    old.write_bytes(raw)
+    (env.lib / "x.jpg").write_bytes(raw)
+    scanner.scan(env.s, conn=env.conn)
+    lighten.index_originals(env.conn, str(env.tmp / "E"))
+    assert lighten.run(env.conn, env.s)["lighter"] == 1
+    os.remove(old)
+    if drive:
+        env.target("E")
+    env.look()
+    r = env.imp()
+    assert (r["known"], r["copied"]) == (0, drive)
+    if drive:
+        assert read(env.on("E")) == raw and env.clearable()["files"] == 1
+        return
+    assert "only a lighter copy" in r["skipped"][0][1]
+    pulls = env.calls("pull")
+    assert (env.look()["only_light"], env.look()["files"]) == (1, 0) and env.clearable()["files"] == 0
+    env.imp(ids=[1])
+    assert env.calls("pull") == pulls, "once is enough"
+    env.target("E")
+    assert env.imp()["copied"] == 1 and read(env.on("E")) == raw
+
+
+def test_an_unreadable_folder_is_reported_with_the_clearable_files(env):
+    env.target("E")
+    env.shoot()
+    env.imp()
+    assert env.clearable()["complete"]
+    env.set(faults=[("list", 0, "unreadable")])
+    assert not env.clearable()["complete"]
+
+
 def test_a_library_file_that_was_overwritten_does_not_count(env):
     raw = env.shoot()
     (env.lib / "x.jpg").write_bytes(raw)
@@ -835,6 +872,10 @@ def test_the_backup_stays_away_from_the_originals(env):
         m.setattr(originals, "volume_of", lambda p: "volume E")
         with pytest.raises(RuntimeError, match="originals from the phone"):
             backup.run(env.conn, env.s)
+        link = env.tmp / "E" / "Link"
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(env.tmp / "E" / "Mine")], check=True, capture_output=True)
+        env.s.backup_target = str(link)
+        assert "originals from the phone" in backup.layout_problem(env.s)
         env.s.backup_target = str(env.tmp / "E" / "Backup")
         assert backup.layout_problem(env.s) == ""
     assert env.on("E").exists()

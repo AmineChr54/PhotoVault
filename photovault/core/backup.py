@@ -118,10 +118,10 @@ def layout_problem(settings) -> str:
         if dst in seen and seen[dst] != _norm(src):
             return f"Two backup folders are both called {os.path.basename(dst.rstrip(os.sep))}. Rename one of them first"
         seen[dst] = _norm(src)
-    mirrors = [*seen, *(_norm(os.path.join(settings.backup_target, d)) for d in (ARCHIVE, DB_DIR))]
-    for store in map(_norm, _phone_stores(settings)):
-        if any(store.startswith(m) or m.startswith(store) for m in mirrors):
-            return f"The originals from the phone are in {store.rstrip(os.sep)}, where this backup puts its own files. " \
+    mirrors = [*seen, *(os.path.join(settings.backup_target, d) for d in (ARCHIVE, DB_DIR))]
+    for store in _phone_stores(settings):
+        if any(originals.inside(store, [m]) or originals.inside(m, [store]) for m in mirrors):  # also through links
+            return f"The originals from the phone are in {store}, where this backup puts its own files. " \
                    "Choose another backup folder"
     return ""
 

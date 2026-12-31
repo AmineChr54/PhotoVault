@@ -47,6 +47,7 @@ STATES = {
     "silent": "The phone stopped answering",
 }
 GONE, FULL = "disconnected", "full"
+NO_DRIVE = "no drive took the original, and this PC has only a lighter copy"
 
 # ---------- commands for the phone ----------
 # Constants: whatever differs comes through stdin. The last word proves that nothing was cut off.
@@ -519,11 +520,17 @@ def _in_library(conn, size, h) -> str | None:
 
 
 def _where(conn, settings, volumes, size, h) -> str | None:
-    """A path in the library or on a drive that has this content. A drive that is not connected is believed, one that is
+    """A path in the library or on a drive that has this content. A lighter copy only counts if a drive has the original. A drive that is not connected is believed, one that is
     connected must have the file."""
     path = _in_library(conn, size, h)
-    if path:
+    if path and os.path.getsize(path) == size:
         return path
+    original = _original(conn, settings, volumes, size, h)
+    return path or original if original else None
+
+
+def _original(conn, settings, volumes, size, h) -> str | None:
+    """Where a drive has this content, see _where()."""
     for r in conn.execute("SELECT volume, path FROM originals WHERE size=? AND hash=?", (size, h)).fetchall():
         if r["volume"] not in volumes:
             return r["path"]
@@ -531,6 +538,12 @@ def _where(conn, settings, volumes, size, h) -> str | None:
         if st and st.st_size == size and not originals.inside(r["path"], _own(settings)):
             return r["path"]
     return None
+
+
+def _only_light(conn, settings, volumes, size, sha) -> bool:
+    """Does this PC have a lighter copy of this content, while no drive is known to have the original?"""
+    return any(_in_library(conn, size, r["hash"]) and not _where(conn, settings, volumes, size, r["hash"]) for r in
+               conn.execute("SELECT hash FROM checksums WHERE sha256=? AND size=?", (sha, size)).fetchall())
 
 
 def _learn(conn, path, size, cancel, tick=_noop) -> tuple:
@@ -693,6 +706,11 @@ def look(conn, settings, phone, progress=_noop, cancel=None) -> dict:
     fresh = [r for r in conn.execute(sql, (phone.id, now)).fetchall() if r["state"] == "new"]
     unsure = _compare(conn, settings, phone, volumes, fresh, progress, cancel)
     rows = conn.execute(sql, (phone.id, now)).fetchall()
+    if not ready:  # nowhere to put their originals now
+        light = {r["id"] for r in rows if r["sha256"] and _only_light(conn, settings, volumes, r["size"], r["sha256"])}
+        rows = [r for r in rows if r["id"] not in light]
+        unsure -= light
+        only_light += len(light)
     lengths = phone.lengths(cancel) if any(config.kind_of(os.path.splitext(r["path"])[1]) == "video" for r in rows) else {}
     there = [os.path.splitext(r[0]) for r in conn.execute("SELECT path FROM phone_files WHERE phone=? AND last_seen=?", (phone.id, now))]
     stills = {stem.lower() for stem, ext in there if config.kind_of(ext) == "image"}
@@ -715,8 +733,8 @@ def look(conn, settings, phone, progress=_noop, cancel=None) -> dict:
 
 def leave_out(conn, ids, leave=True) -> int:
     """The user does not want these from the phone: no longer listed as new. leave=False takes that back."""
-    a, b = ("left", "new") if leave else ("new", "left")
-    n = sum(conn.execute("UPDATE phone_files SET state=? WHERE id=? AND state=?", (a, int(i), b)).rowcount for i in ids)
+    a, b = ("left", "'new', 'copying'") if leave else ("new", "'left'")
+    n = sum(conn.execute(f"UPDATE phone_files SET state=? WHERE id=? AND state IN ({b})", (a, int(i))).rowcount for i in ids)
     conn.commit()
     return n
 
@@ -826,7 +844,7 @@ def _to_library(conn, settings, row, tmp, drive, cancel) -> tuple:
     if not dst or not _is_it(dst, row):
         dst = _in_library(conn, row["size"], row["hash"])
     if dst and not drive and os.path.getsize(dst) != row["size"]:
-        raise _Skip("no drive took the original, and this PC has only a lighter copy")  # so it must not count as done
+        raise _Skip(NO_DRIVE)  # so it must not count as done
     if dst:
         why = "it was here in full already"
     else:  # otherwise the last run was cut off right after this step
@@ -889,6 +907,8 @@ def _import(conn, settings, phone, volumes, row, now, goals, stage, cancel, mete
     if not going_on and _is_known(conn, settings, volumes, row, now.sha256):
         out["known"] += 1
         return
+    if not goals and _only_light(conn, settings, volumes, size, now.sha256):
+        raise _Skip(NO_DRIVE)
     problem = _pc_short(settings, [row], goals)
     if problem:
         raise _Stop(problem)
@@ -1075,7 +1095,8 @@ def clearable(conn, settings, phone, progress=_noop, cancel=None) -> dict:
                   external disks the original is; away: on how many drives more that are not connected (they don't count)
         files, bytes   of these
         two       of these, how many are on two disks or more
-        kept      {reason: files} on the phone that can't be cleared"""
+        kept      {reason: files} on the phone that can't be cleared
+        complete, odd   as in look(). Nothing here speaks for files outside settings.phone_folders"""
     progress(0, 0, "Looking at the phone")
     volumes, home = _volumes(conn), _home_disks(settings)
     conn.execute("UPDATE phone_files SET offered=NULL WHERE phone=?", (phone.id,))
@@ -1104,7 +1125,8 @@ def clearable(conn, settings, phone, progress=_noop, cancel=None) -> dict:
     conn.executemany("UPDATE phone_files SET offered=? WHERE id=?", [(now, x["id"]) for x in items])
     conn.commit()
     return {"phone": phone.id, "items": items, "files": len(items), "bytes": sum(x["size"] for x in items),
-            "two": sum(x["disks"] > 1 for x in items), "kept": dict(kept)}
+            "two": sum(x["disks"] > 1 for x in items), "kept": dict(kept),
+            "complete": phone.complete, "odd": phone.odd}
 
 
 def clear(conn, settings, phone, chosen, disks=1, trash=True, progress=_noop, cancel=None) -> dict:
