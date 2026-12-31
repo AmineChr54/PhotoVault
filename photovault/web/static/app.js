@@ -26,11 +26,11 @@ async function api(name, body) {
   return data;
 }
 const ICONS = {
-  life: "M4 17c4-9 6 3 9-5s4-5 7-7M4 21h16", photos: "M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4", people: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21c1-5 4-7 8-7s7 2 8 7",
+  check: "M5 12.500l4.500 4.500L19 7.500", life: "M4 17c4-9 6 3 9-5s4-5 7-7M4 21h16", photos: "M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4", people: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21c1-5 4-7 8-7s7 2 8 7",
   care: "M12 3l8 3v6c0 5-3.500 8-8 9.500C7.500 20 4 17 4 12V6zM8.500 12l2.500 2.500 4.500-5", back: "M19 12H5M11 6l-6 6 6 6", next: "M9 5l7 7-7 7", prev: "M15 5l-7 7 7 7", close: "M6 6l12 12M18 6L6 18",
   heart: "M12 20.500S3.500 15.500 3.500 9.300A4.700 4.700 0 0 1 12 6.600a4.700 4.700 0 0 1 8.500 2.700c0 6.200-8.500 11.200-8.500 11.200z", hide: "M3 3l18 18M10 5.300A9 9 0 0 1 21 12a13 13 0 0 1-2.500 3.500M6.500 6.700A13 13 0 0 0 3 12a10 10 0 0 0 13 5.700M9.900 9.900a3 3 0 0 0 4.200 4.200",
   show: "M3 12c2-4.500 5.500-6.500 9-6.500s7 2 9 6.500c-2 4.500-5.500 6.500-9 6.500S5 16.500 3 12zM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z", date: "M5 6h14v14H5zM5 10h14M9 3.500V7M15 3.500V7", info: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v5M12 7.600v.1",
-  aside: "M4 7h16v3H4zM5.500 10v9h13v-9M10 14h4", more: "M5.500 12h.1M12 12h.1M18.500 12h.1", talk: "M4 5h16v11h-9l-5 4v-4H4z", copy: "M4 7h6l2 2h8v10H4zM12 11.500v5M9.500 14h5", edit: "M4 20l1-4L16 5l3 3L8 19zM14 7l3 3", plus: "M12 5v14M5 12h14", search: "M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM16.200 16.200L21 21", pin: "M12 21.500s-7-6.500-7-12a7 7 0 0 1 14 0c0 5.500-7 12-7 12zM12 12a2.600 2.600 0 1 0 0-5.200 2.600 2.600 0 0 0 0 5.200z",
+  aside: "M4 7h16v3H4zM5.500 10v9h13v-9M10 14h4", more: "M5.500 12h.1M12 12h.1M18.500 12h.1", talk: "M4 5h16v11h-9l-5 4v-4H4z", copy: "M4 7h6l2 2h8v10H4zM12 11.500v5M9.500 14h5", edit: "M4 20l1-4L16 5l3 3L8 19zM14 7l3 3", plus: "M12 5v14M5 12h14", phone: "M8 2.500h8a1.500 1.500 0 0 1 1.500 1.500v16a1.500 1.500 0 0 1-1.500 1.500H8A1.500 1.500 0 0 1 6.500 20V4A1.500 1.500 0 0 1 8 2.500zM10.500 18.500h3", search: "M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM16.200 16.200L21 21", pin: "M12 21.500s-7-6.500-7-12a7 7 0 0 1 14 0c0 5.500-7 12-7 12zM12 12a2.600 2.600 0 1 0 0-5.200 2.600 2.600 0 0 0 0 5.200z",
   mic: "M12 14.500a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v5.500a3 3 0 0 0 3 3zM5.500 11.500a6.500 6.500 0 0 0 13 0M12 18v3", turn: "M4 9h11a5 5 0 0 1 0 10h-4M8 5L4 9l4 4", flip: "M12 3v18M9 7l-6 10h6zM15 7l6 10h-6z", grow: "M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7", minus: "M5 12h14" };
 function icon(name) {
   const t = document.createElement("template");
@@ -479,6 +479,7 @@ const draw = {
     const problem = !b.ready ? b.message : b.missing.length ? `Folder not found: ${b.missing.join(", ")}` : b.uncovered.length ? `Not in the backup yet: ${b.uncovered.join(", ")}` : "";
     const last = b.last ? `Last backup ${new Date(b.last * 1000).toLocaleDateString("en", { day: "numeric", month: "long", year: "numeric" })}` : "Never backed up";
     main.replaceChildren(h("div", { class: "page narrow" }, h("div", { class: "rows" },
+      row("Phone", "Get new photos onto this PC and your drives, then make room on the phone", h("button", { class: "main-btn", onclick: () => go("phone") }, "Open")),
       row("Backup", `${last}${b.target ? `, to ${b.target}` : ""}${problem ? `. ${problem}` : ""}`, run("backup", "Back up now", "main-btn", !b.ready), problem),
       row("Tidy up", "Near-identical photos, screenshots, blurry pictures and more. You decide what goes.", h("button", { class: "btn", onclick: () => go("tidy") }, "See suggestions")),
       row("Lighter copies", "Save space on this PC. The full versions stay on your drives.", h("button", { class: "btn", onclick: () => go("light") }, "Open")),
@@ -587,6 +588,12 @@ function outcome(j) {
   if ("restored" in r) return `${count(r.restored, "file", "files")} moved back` + (r.left ? `. ${num(r.left)} could not be moved, for example because they are open. You can press Undo again.` : r.skipped ? `. ${num(r.skipped)} no longer exist.` : "");
   if ("redated" in r) return `${count(r.redated, "original date", "original dates")} back` + (r.skipped ? `. ${num(r.skipped)} could not be reached and kept theirs.` : "");
   if ("edited" in r) return `Saved as ${r.edited}. The original is unchanged.`;
+  const rest = () => (r.left ? `. ${count(r.left, "file", "files")} not: ${r.why}` : "") + (r.status?.startsWith("stopped") ? `. ${r.status}` : "");
+  if ("phone_new" in r) return r.phone_new ? `${count(r.phone_new, "new photo or video", "new photos and videos")} on the phone` : "Nothing new on the phone";
+  if ("phone_copied" in r) return `${count(r.phone_copied, "file", "files")} copied` + (r.only_here ? `. ${num(r.only_here)} are only on this PC until a drive is connected` : "") + rest();
+  if ("phone_clearable" in r) return `${count(r.phone_clearable, "file is", "files are")} safely stored`;
+  if ("phone_cleared" in r) return `${count(r.phone_cleared, "file", "files")} moved to the phone's trash` + rest();
+  if ("caught_up" in r) return `${count(r.caught_up, "original", "originals")} copied to the drives`;
   if ("lighter" in r) return `${count(r.lighter, "lighter copy", "lighter copies")} made, ${gb(r.before - r.after)} smaller` + (r.left ? `. ${count(r.left, "file was", "files were")} left as they are` : "") + (r.status.startsWith("stopped") ? `. ${r.status}` : "");
   if ("originals" in r) return `${count(r.originals, "file has", "files have")} a known original on a drive` + (r.unreadable ? `. ${count(r.unreadable, "file", "files")} on the drive could not be read` : "");
   if ("series" in r) return r.series || r.kinds ? "Suggestions are ready" : "Nothing to tidy up";
@@ -636,7 +643,7 @@ async function route() {
   if (view?.page === "periods" && !view.period) lifeScroll = main.scrollTop;
   closeViewer(); if (picked.size) clearPicks(); view?.tl?.destroy(); view?.map?.destroy(); view = { page: name, restore: lifeScroll };
   tools.replaceChildren();
-  main.scrollTop = 0; $("#size").hidden = true; tabs(PAGES[name] ? name : { spot: "map", tidy: "care", light: "care" }[name] || "periods");
+  main.scrollTop = 0; $("#size").hidden = true; tabs(PAGES[name] ? name : { spot: "map", tidy: "care", light: "care", phone: "care" }[name] || "periods");
   try { await draw[name](id); } catch (e) { main.replaceChildren(h("div", { class: "page" }, h("p", {}, e.message))); }
 }
 addEventListener("hashchange", route);  // more.js draws the first page

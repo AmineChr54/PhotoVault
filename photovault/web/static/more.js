@@ -107,6 +107,38 @@ function series(list, at) {
   tools.replaceChildren(h("button", { class: "btn", onclick: () => go("tidy") }, "All suggestions")); main.replaceChildren(shots, decide); where("Photo Vault"); more();
 }
 
+/* ---------- phone ---------- */
+const HOW = { no_adb: "The phone tool (adb) is missing on this PC.", no_phone: "Connect it with the USB cable. The first time, turn on USB debugging: Settings, About phone, tap Build number seven times, then System, Developer options, USB debugging.",
+  unauthorized: "Unlock the phone and tap Allow. Tick Always allow, so it doesn't ask again.", several: "Unplug the other phone.", offline: "Unplug the cable and connect it again.", locked: "Unlock the phone once.", silent: "Unplug the cable and connect it again." };
+draw.phone = async () => {
+  const here = view, d = await api("phone"); if (view !== here) return;
+  const job = (name, body = {}) => act(async () => { const r = await api(name, body); if (!r.cancelled) poll(); }), n = d.new, ready = d.targets.filter(t => t.state === "ready");
+  const called = t => (t.name || t.folder || "Drive") + (t.path ? ` (${t.path.slice(0, 2)})` : "");
+  const drive = t => h("div", {}, h("div", {}, h("b", {}, called(t)), h("p", { class: t.state === "refused" || t.state === "twice" ? "warn" : "" }, t.state === "ready" ? `Connected, ${gb(t.free)} free` : t.state === "away" ? "Not connected" : t.problem)), t.state === "ready" ? icon("check") : null);
+  const leave = new Set(), chip = g => { const b = h("button", { class: "btn", "aria-pressed": "false", onclick: () => { leave.has(g.kind) ? leave.delete(g.kind) : leave.add(g.kind); b.setAttribute("aria-pressed", leave.has(g.kind)); b.classList.toggle("leave", leave.has(g.kind)); } }, `${g.title}: ${num(g.files)}, ${gb(g.bytes)}`); return b; };
+  let top;
+  if (d.state !== "ready") top = [h("h1", {}, d.state === "no_phone" ? "Connect your phone" : d.text || "The phone is not ready"), h("p", { class: "dim" }, HOW[d.state] || "")];
+  else if (n) top = [h("h1", {}, n.files ? `${count(n.files, "new photo or video", "new photos and videos")}` : "Nothing new"), h("p", { class: "dim" }, n.files ? `${gb(n.bytes)}${n.videos ? `, ${count(n.videos, "video", "videos")} among them` : ""}. ` + (ready.length ? `The originals go to ${ready.map(called).join(" and ")}, this PC gets lighter copies.` : "No drive is connected, so this PC keeps the originals until one is.") : `${count(n.known, "file is", "files are")} on this PC or a drive already.`),
+    n.unsure ? h("p", { class: "warn" }, `${count(n.unsure, "file", "files")} may be on a drive already that is not connected. Connect it first to avoid copying them again.`) : "", n.complete ? "" : h("p", { class: "warn" }, "Some folders on the phone could not be read."),
+    n.groups.length ? h("h2", {}, "Leave something out?") : "", n.groups.length ? h("div", { class: "chips" }, ...n.groups.map(chip)) : "",
+    n.files ? h("button", { class: "main-btn big", onclick: () => job("phone_copy", { leave: [...leave], partly: !n.fits })() }, n.fits ? "Continue" : "Copy what fits") : h("button", { class: "btn", onclick: job("phone_look", { phone: d.phone }) }, "Look again")];
+  else top = [h("h1", {}, d.model), h("p", { class: "dim" }, "Connected. New photos are copied, compared with the phone and only then counted as safe. Nothing on the phone changes."), h("button", { class: "main-btn big", onclick: job("phone_look", { phone: d.phone }) }, "Get new photos")];
+  const clear = d.clear, best = clear && (clear.choices.find(c => c.two) || clear.choices[0]);
+  const room = () => {
+    const pick = h("select", { "aria-label": "Which ones" }, ...clear.choices.map((c, i) => h("option", { value: i }, `${c.days ? `Older than ${c.days === 30 ? "a month" : "six months"}` : "All"}, ${c.two ? "stored on two drives" : "stored on at least one drive"}: ${num(c.files)}, ${gb(c.bytes)}`)));
+    pick.value = clear.choices.indexOf(best); const note = h("p", { class: "warn" }), show = () => note.textContent = clear.choices[pick.value].two ? "" : "Some of these are on one drive only. If that drive breaks, they are gone."; pick.onchange = show; show();
+    dialog.replaceChildren(h("h1", {}, "Make room on the phone?"), pick, note, h("p", {}, "Each original on the drive is read again and compared with the phone right before. They go to the phone's trash. You can bring them back from there for 30 days. The space is free once you empty it."),
+      h("div", { class: "end" }, h("button", { class: "btn", onclick: () => dialog.close() }, "Keep them"), h("button", { class: "main-btn", onclick: act(async () => { const c = clear.choices[pick.value]; dialog.close(); await api("phone_clear", { days: c.days, two: c.two, files: c.files }); poll(); }) }, "Move to trash")));
+    dialog.showModal();
+  };
+  main.replaceChildren(h("div", { class: "page narrow phone" }, ...top, h("h2", {}, "Drives for the originals"), h("div", { class: "rows" }, ...d.targets.map(drive),
+      h("div", {}, h("div", {}, h("b", {}, d.targets.length ? "Another drive" : "Choose a folder on an external drive"), h("p", {}, "Two drives are safer than one")), h("button", { class: "btn", onclick: act(async () => { const r = await api("add_drive", {}); if (!r.cancelled) route(); }) }, "Add drive")),
+      d.waiting.files ? h("div", {}, h("div", {}, h("b", {}, "Waiting for a drive"), h("p", {}, `${count(d.waiting.files, "original is", "originals are")} missing on a drive, ${gb(d.waiting.bytes)}`)), h("button", { class: "btn", disabled: !ready.length, onclick: job("catch_up") }, "Copy now")) : null),
+    ...(d.state === "ready" ? [h("h2", {}, "Make room on the phone"), h("div", { class: "rows" }, h("div", {}, h("div", {}, h("b", {}, clear ? clear.choices.length ? `${count(clear.files, "file is", "files are")} safely stored` : "Nothing can be cleared yet" : "See what is safely stored"),
+      h("p", {}, clear ? Object.entries(clear.kept).map(([why, x]) => `${num(x)} stay: ${why}`).join(". ") || "Everything on the phone has its original on a drive" : "Only photos whose original is on a connected drive are offered")), clear?.choices.length ? h("button", { class: "btn", onclick: room }, "Choose") : h("button", { class: "btn", onclick: job("phone_clearable", { phone: d.phone }) }, clear ? "Look again" : "Look")))] : [])));
+  if (d.state !== "ready") setTimeout(async () => { if (view !== here || dialog.open) return; const x = await api("phone").catch(() => null); if (x && view === here && !dialog.open) x.state === d.state ? draw.phone() : route(); }, 2500);
+};
+
 /* ---------- lighter copies on this PC ---------- */
 const gb = n => n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : `${Math.round(n / 1e6)} MB`;
 draw.light = async () => {

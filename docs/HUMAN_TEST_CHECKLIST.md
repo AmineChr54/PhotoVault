@@ -11,6 +11,8 @@ Things the AI cannot verify. Tick only after trying it yourself on a real machin
 - [ ] "Send to Recycle Bin" really lands in the Windows Recycle Bin
 - [ ] Health check flags a genuinely corrupt photo
 - [ ] Import from a camera card / phone folder
+- [ ] Phone page with a real Android phone (#35): count matches the phone, copying works with one drive, two drives and none, pulling the cable half way and starting again loses and doubles nothing
+- [ ] Phone, make room (#35): try it with one throwaway photo first. It has to show up in the phone's trash (Files or Photos app) and can be restored there
 - [ ] AI: first-time model download, search quality, people/face clustering on real faces, GPU (DirectML) vs CPU
 - [ ] Look and feel: high-DPI / 150% scaling, dark mode, window resize, every page visually
 - [ ] Release exe: unzip `PhotoVault-vX.Y.Z-win64.zip` on a clean Windows machine, launches without Python installed

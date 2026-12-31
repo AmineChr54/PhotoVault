@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 from PIL import Image
 
 from .. import __version__
-from ..core import (backup, bestshot, config, db, edits, export, feedback, joblock, junk, lighten, marks, periods, places,
+from ..core import (backup, bestshot, config, db, edits, export, feedback, joblock, junk, lighten, marks, periods, phone, places,
                     quarantine, scanner)
 from ..ai import paths as ai_paths
 from ..ai import people, store
@@ -103,6 +103,7 @@ class App:
     def __init__(self):
         self.seen = ("", {})  # what the page was last given: its version, and id -> (path, size, modified time)
         self.found = None  # the last tidy-up suggestions
+        self.on_phone = self.off_phone = None  # what is new on the phone, and what could be cleared from it
         self.originals = None  # what the last look at a drive with originals said
         self.encoder = Encoder()
         self.finder = Search(self.encoder, places)
@@ -418,6 +419,88 @@ class App:
     def backup(self, _b):
         return self._start("Backing up", lambda c, p, x: backup.run(c, self.settings, p, x))
 
+    # ----- phone
+    def phone(self, _q):
+        s, seen, off = self.settings, self.on_phone, self.off_phone
+        out = {**phone.status(s), "targets": phone.targets(s), "waiting": phone.waiting(self.conn), "new": None, "clear": None}
+        if seen and seen["phone"] == out["phone"]:
+            groups = [{"kind": k, "title": junk.KINDS[k][0], "files": len(g), "bytes": sum(i["size"] for i in g)}
+                      for k in junk.KINDS if (g := [i for i in seen["items"] if i["suggest"] == k])]
+            out["new"] = {**{k: seen[k] for k in ("files", "bytes", "unsure", "known", "left", "complete", "pc")}, "groups": groups,
+                          "videos": sum(i["kind"] == "video" for i in seen["items"]),
+                          "fits": seen["pc"]["fits"] and all(t["fits"] is not False for t in seen["targets"])}
+        if off and off["phone"] == out["phone"]:
+            out["clear"] = {"files": off["files"], "kept": off["kept"], "choices": [{"days": d, "two": two, "files": len(g), "bytes": sum(i["size"] for i in g)}
+                            for two in (True, False) for d in (0, 30, 180) if (g := self._to_clear(d, two))
+                            and (two or len(g) > len(self._to_clear(d, True)))]}
+        return out
+
+    def _to_clear(self, days, two):
+        old = time.time() - days * 86400
+        return [i for i in self.off_phone["items"] if (days == 0 or i["mtime"] < old) and (not two or i["disks"] > 1)]
+
+    def add_drive(self, _b):
+        folder = self.pick_folder()
+        if not folder:
+            return {"cancelled": True}
+        s = self.settings
+        phone.add_target(s, folder)
+        s.save()
+        return {}
+
+    def phone_look(self, b):
+        def fn(c, p, x):
+            s = self.settings
+            self.off_phone = None
+            self.on_phone = phone.look(c, s, phone.connect(s, b.get("phone")), p, x)
+            return {"phone_new": self.on_phone["files"]}
+        return self._start("Looking at the phone", fn)
+
+    def phone_copy(self, b):
+        """Everything from the last look except the kinds to leave out. Then finds out what could be cleared from the phone."""
+        seen, leave = self.on_phone, set(b.get("leave") or ())
+        if not seen:
+            raise ValueError("Look at the phone first")
+
+        def fn(c, p, x):
+            s = self.settings
+            device = phone.connect(s, seen["phone"])
+            out = [i["id"] for i in seen["items"] if i["suggest"] in leave]
+            if out:
+                phone.leave_out(c, out)
+            self.on_phone = None
+            r = phone.run(c, s, device, [i["id"] for i in seen["items"] if i["suggest"] not in leave], bool(b.get("partly")), p, x)
+            if r["status"] == "ok":
+                self.off_phone = phone.clearable(c, s, device, p, x)
+            return {"phone_copied": r["copied"], "bytes": r["bytes"], "after": r["after"], "only_here": r["only_here"],
+                    "left": len(r["skipped"]), "why": r["skipped"][0][1] if r["skipped"] else "", "status": r["status"]}
+        return self._start("Copying from the phone", fn)
+
+    def phone_clearable(self, b):
+        def fn(c, p, x):
+            s = self.settings
+            self.off_phone = phone.clearable(c, s, phone.connect(s, b.get("phone")), p, x)
+            return {"phone_clearable": self.off_phone["files"]}
+        return self._start("Looking for safely stored photos", fn)
+
+    def phone_clear(self, b):
+        """Only after the user confirmed exactly this choice: the number shown has to be the number removed."""
+        off, two = self.off_phone, b.get("two") is True
+        chosen = self._to_clear(int(b["days"]), two) if off else []
+        if not chosen or len(chosen) != b.get("files"):
+            raise LookupError("The list has changed. Look again")
+
+        def fn(c, p, x):
+            s = self.settings
+            self.off_phone = None
+            r = phone.clear(c, s, phone.connect(s, off["phone"]), [i["id"] for i in chosen], 2 if two else 1, True, p, x)
+            return {"phone_cleared": r["cleared"], "bytes": r["bytes"], "left": len(r["kept"]),
+                    "why": r["kept"][0][1] if r["kept"] else "", "status": r["status"]}
+        return self._start("Clearing the phone", fn)
+
+    def catch_up(self, _b):
+        return self._start("Copying originals to the drives", lambda c, p, x: {"caught_up": phone.catch_up(c, self.settings, p, x)["files"]})
+
     # ----- lighter copies: only for files whose original is on another drive
     def light(self, _q):
         drives = self.conn.execute("SELECT COUNT(*) n, COALESCE(SUM(size), 0) bytes FROM originals").fetchone()
@@ -513,11 +596,12 @@ class App:
         return {}
 
 
-GET = {"timeline", "periods", "item", "care", "job", "people", "person", "notes", "search", "hints", "map", "suggestions", "light"}
+GET = {"timeline", "periods", "item", "care", "job", "people", "person", "notes", "search", "hints", "map", "suggestions", "light", "phone"}
 POST = {"save_period", "remove_period", "cover", "reveal", "scan", "backup", "undo", "cancel", "classic",
         "name_group", "hide_group", "hide_person", "rename_person", "send_note", "remove_note",
         "mark", "set_date", "set_aside", "copy_to", "caption", "find_suggestions", "keep", "auto_edit",
-        "save_edit", "say", "find_originals", "lighten"}
+        "save_edit", "say", "find_originals", "lighten",
+        "add_drive", "phone_look", "phone_copy", "phone_clearable", "phone_clear", "catch_up"}
 
 
 class Handler(BaseHTTPRequestHandler):
