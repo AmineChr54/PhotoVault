@@ -793,6 +793,17 @@ def test_a_first_look_does_not_settle_for_a_lighter_copy(env, drive):
     assert env.imp()["copied"] == 1 and read(env.on("E")) == raw
 
 
+def test_cut_off_before_the_end_and_the_drive_is_away_now(env):
+    env.target("E")
+    env.shoot()
+    env.imp()
+    env.conn.execute("UPDATE phone_files SET state='copying'")
+    (env.tmp / "E").rename(env.tmp / "away")
+    pulls = env.calls("pull")
+    r = env.imp()
+    assert (r["known"], r["skipped"], env.states(), env.calls("pull")) == (1, [], ["known"], pulls)
+
+
 def test_an_unreadable_folder_is_reported_with_the_clearable_files(env):
     env.target("E")
     env.shoot()
@@ -831,7 +842,8 @@ def test_marks_do_not_reach_another_photo(env, name):
     env.target("E")
     raw = env.shoot(name)
     p = env.lib / name
-    p.write_bytes(raw[:-5] + b"XXXXX")
+    at = raw.index(b"2026:05:10")  # another date inside, both stay good pictures
+    p.write_bytes(raw[:at] + b"2026:05:11" + raw[at + 10:])
     os.utime(p, (T, T))
     scanner.scan(env.s, conn=env.conn)
     key = env.conn.execute(f"SELECT {marks.KEY} FROM files").fetchone()[0]

@@ -128,7 +128,7 @@ def layout_problem(settings) -> str:
 
 def _phone_stores(settings) -> list:
     """The folders with originals from the phone that are on the backup disk. They may be the only ones there are."""
-    root = os.path.splitdrive(os.path.abspath(settings.backup_target))[0] + os.sep
+    root = os.path.splitdrive(os.path.realpath(settings.backup_target))[0] + os.sep  # it may be a link to another drive
     if not settings.phone_targets or not settings.backup_target.strip() or not os.path.exists(root):
         return []
     volume = originals.volume_of(root)

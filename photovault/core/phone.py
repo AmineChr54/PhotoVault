@@ -907,6 +907,10 @@ def _import(conn, settings, phone, volumes, row, now, goals, stage, cancel, mete
     if not going_on and _is_known(conn, settings, volumes, row, now.sha256):
         out["known"] += 1
         return
+    light = not goals and going_on and _in_library(conn, size, row["hash"])
+    if light and os.path.getsize(light) != size and _is_known(conn, settings, volumes, row, now.sha256):
+        out["known"] += 1  # cut off just before the end, and the drive with the original is away now
+        return
     if not goals and _only_light(conn, settings, volumes, size, now.sha256):
         raise _Skip(NO_DRIVE)
     problem = _pc_short(settings, [row], goals)
