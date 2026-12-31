@@ -1,7 +1,8 @@
-"""Smaller copies of new photos and videos (used by the phone import, never on the existing library).
+"""Smaller copies of photos and videos, for the phone import and for core/lighten.py.
 
 The rule: a lighter version is only used if it passes every check. In any doubt the original is copied instead.
 The source file is only ever read."""
+import errno
 import json
 import os
 import shutil
@@ -38,10 +39,10 @@ def _run(args, cancel=None):
                 raise InterruptedError from None
 
 
-def _photo(src, tmp):
+def _photo(src, tmp, still_only=False):
     with open(src, "rb") as f:
         data = f.read()
-    if b"MotionPhoto" in data or b"MicroVideo" in data:
+    if not still_only and (b"MotionPhoto" in data or b"MicroVideo" in data):
         raise _Keep("motion photo")
     with Image.open(src) as im:
         if im.format not in ("JPEG", "MPO"):
@@ -94,6 +95,8 @@ def _video(src, tmp, cancel):
                          "-qp_i", qp, "-qp_p", qp, "-c:a", "copy", "-movflags", "+faststart",
                          "-f", "mp4", tmp], cancel)
     if code:
+        if "No space left" in err:
+            raise OSError(errno.ENOSPC, "The disk is full")
         raise _Keep("the graphics chip could not encode it")
     b = _probe(tmp)
     if b["size"] != a["size"] or b["audio"] != a["audio"] or b["created"] != a["created"] \
@@ -105,33 +108,39 @@ def _video(src, tmp, cancel):
         raise _Keep("check failed")
 
 
-def copy(src: str, dst: str, cancel=None) -> dict:
-    """Write a lighter version of src to dst, or an exact verified copy. Never overwrites.
+def shrink(src: str, tmp: str, cancel=None, still_only=False) -> str:
+    """Write a lighter version of src to tmp and return "". Otherwise the reason why the original is better kept; what is
+    in tmp then is worthless. still_only: of a motion photo keep just the picture, without its video."""
+    ext = os.path.splitext(src)[1].lower()
+    try:
+        if ext in (".jpg", ".jpeg"):
+            _photo(src, tmp, still_only)
+        elif ext in VIDEO_EXT:
+            _video(src, tmp, cancel)
+        else:
+            return "kind of file"
+        return "would save too little" if os.path.getsize(tmp) > os.path.getsize(src) * WORTH_IT else ""
+    except _Keep as e:
+        return str(e)
+    except InterruptedError:
+        raise
+    except Exception as e:  # damaged or odd file: an exact copy is always right
+        if isinstance(e, OSError) and e.errno:  # the disk, not the file (Pillow's own errors have no number)
+            raise
+        return f"could not be made smaller ({e.__class__.__name__})"
+
+
+def copy(src: str, dst: str, cancel=None, still_only=False) -> dict:
+    """Write a lighter version of src to dst, or an exact verified copy. Never overwrites. still_only: see shrink().
     Returns {"lighter", "before", "after", "why"}; `why` says why an original was kept."""
     if os.path.exists(dst):
         raise FileExistsError(dst)
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     before, st = os.path.getsize(src), os.stat(src)
     tmp = f"{dst}.{os.getpid()}.pvtmp"
-    ext, why = os.path.splitext(src)[1].lower(), "kind of file"
     try:
-        lighter = False
-        try:
-            if ext in (".jpg", ".jpeg"):
-                _photo(src, tmp)
-                lighter = True
-            elif ext in VIDEO_EXT:
-                _video(src, tmp, cancel)
-                lighter = True
-            if lighter and os.path.getsize(tmp) > before * WORTH_IT:
-                lighter, why = False, "would save too little"
-        except _Keep as e:
-            lighter, why = False, str(e)
-        except InterruptedError:
-            raise
-        except Exception as e:  # damaged or odd file: an exact copy is always right
-            lighter, why = False, f"could not be made smaller ({e.__class__.__name__})"
-        if not lighter:
+        why = shrink(src, tmp, cancel, still_only)
+        if why:
             h = hashing.copy_with_hash(src, tmp, cancel)
             if hashing.full_hash(tmp, cancel) != h:
                 raise OSError(f"verification failed: {src}")
@@ -140,4 +149,4 @@ def copy(src: str, dst: str, cancel=None) -> dict:
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
-    return {"lighter": lighter, "before": before, "after": os.path.getsize(dst), "why": "" if lighter else why}
+    return {"lighter": not why, "before": before, "after": os.path.getsize(dst), "why": why}

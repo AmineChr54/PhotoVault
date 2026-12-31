@@ -107,6 +107,26 @@ function series(list, at) {
   tools.replaceChildren(h("button", { class: "btn", onclick: () => go("tidy") }, "All suggestions")); main.replaceChildren(shots, decide); where("Photo Vault"); more();
 }
 
+/* ---------- lighter copies on this PC ---------- */
+const gb = n => n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : `${Math.round(n / 1e6)} MB`;
+draw.light = async () => {
+  const here = view, d = await api("light"); if (view !== here) return; const p = d.plan;
+  const go2 = (name, label, cls = "btn", body = {}) => h("button", { class: cls, onclick: act(async () => { const r = await api(name, body); if (!r.cancelled) poll(); }) }, label);
+  const row = (title, text, btn) => h("div", {}, h("div", {}, h("b", {}, title), h("p", {}, text)), btn), files = g => `${count(g.files, "file", "files")}, ${gb(g.bytes)}`;
+  const start = () => {
+    dialog.replaceChildren(h("h1", {}, `Make ${count(p.ready.files, "lighter copy", "lighter copies")}?`), h("p", {}, "Each original on the drive is read and compared first. Only if it is the same, the file on this PC is replaced by a smaller one. The replaced files wait in quarantine, so Undo in Care brings them back. This takes hours for a large library. You can stop and go on later. Keep the drive connected."),
+      h("div", { class: "end" }, h("button", { class: "btn", onclick: () => dialog.close() }, "Cancel"), h("button", { class: "main-btn", onclick: act(async () => { dialog.close(); await api("lighten", {}); poll(); }) }, "Start")));
+    dialog.showModal();
+  };
+  main.replaceChildren(h("div", { class: "page narrow" }, h("h1", {}, "Lighter copies"), h("p", { class: "dim" }, "Your drives keep the untouched originals. This PC keeps smaller versions that look the same on the screen. A file is only replaced after its original on the drive has been compared byte for byte."),
+    h("div", { class: "rows" },
+      d.files ? row("On this PC", `${count(d.files, "lighter copy", "lighter copies")}, ${gb(d.saved)} smaller than the originals`, null) : "",
+      d.waiting_files ? row("Waiting in quarantine", `${count(d.waiting_files, "replaced file", "replaced files")}, ${gb(d.waiting)}. The space is free once you send them to the Recycle Bin and empty it.`, h("button", { class: "btn", onclick: act(() => api("classic", {})) }, "Open classic window")) : "",
+      row("Originals", d.known ? `${count(d.known, "file", "files")} on your drives are known, ${gb(d.known_bytes)}` : "Choose the folder with the originals on an external drive. Reading everything once takes a while.", go2("find_originals", d.known ? "Add a folder" : "Choose folder", d.known ? "btn" : "main-btn")),
+      p ? row("Can be lighter", files(p.ready) + (p.ready.away ? `. The drive is not connected for ${num(p.ready.away)} of them.` : ""), h("button", { class: "main-btn", disabled: !p.ready.files, onclick: start }, "Make lighter copies")) : d.known ? row("Can be lighter", "Compare this PC with the known originals", go2("find_originals", "Look", "main-btn", { again: true })) : "",
+      p && p.without.files ? row("No original on a drive", `${files(p.without)}. These stay as they are.`, null) : "", p && p.keep.files ? row("Stay as they are", `${files(p.keep)}. They would not get smaller, or their quality would suffer.`, null) : "")));
+};
+
 /* ---------- a spoken caption, written down on this PC ---------- */
 function speakInto(note) {
   let rec = null;

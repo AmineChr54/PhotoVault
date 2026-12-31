@@ -2,6 +2,7 @@
 
 The backup folder ends up identical to the library, but nothing on the backup disk is ever deleted:
 files that were removed or changed on the laptop are moved into _Deleted_Archive\\<date> first.
+Where the laptop only has a lighter copy (core/lighten.py), the original on the backup disk stays exactly where it is.
 """
 import os
 import re
@@ -42,6 +43,29 @@ def _listing(root, cancel=None, errors=None):
                 continue
             out[os.path.relpath(p, root)] = (st.st_size, st.st_mtime)
     return out
+
+
+class _Lighter:
+    """Tells lighter copies and their originals apart from other files, by size and modified time. Without a connection
+    it knows none."""
+
+    def __init__(self, conn):
+        self.copies, self.originals = {}, {}
+        for r in conn.execute("SELECT * FROM lightened") if conn else ():
+            self.copies.setdefault(r["size"], []).append((r["mtime"], r["orig_size"], r["orig_hash"]))
+            if r["state"] != "undone":
+                self.originals.setdefault(r["orig_size"], []).append((r["orig_mtime"],))
+
+    @staticmethod
+    def _find(known, st):
+        return next((x for x in known.get(st[0], ()) if abs(x[0] - st[1]) <= MTIME_SLACK), None)
+
+    def copy(self, st):
+        """(modified time, size of the original, hash of the original) if this is a lighter copy."""
+        return self._find(self.copies, st)
+
+    def original(self, st) -> bool:
+        return self._find(self.originals, st) is not None
 
 
 def target_ready(settings):
@@ -99,8 +123,11 @@ def uncovered_roots(settings) -> list:
     return out
 
 
-def plan(settings, progress=_noop, cancel=None) -> dict:
-    result = {"sources": [], "new": 0, "changed": 0, "removed": 0, "bytes": 0,
+def plan(settings, progress=_noop, cancel=None, conn=None) -> dict:
+    """What a backup would do. With conn it knows the lighter copies: `lighter` counts originals on the backup disk that are
+    left alone, `lighter_changed` lists files that are neither the original nor its lighter copy any more."""
+    lighter = _Lighter(conn)
+    result = {"sources": [], "new": 0, "changed": 0, "removed": 0, "bytes": 0, "lighter": 0, "lighter_changed": [],
               "missing_sources": [], "problems": [], "uncovered": uncovered_roots(settings)}
     problem = layout_problem(settings)
     if problem:
@@ -129,6 +156,11 @@ def plan(settings, progress=_noop, cancel=None) -> dict:
         if unreadable:  # can't tell deleted from unreadable: archive nothing this time
             removed = []
             result["problems"] += [f"Could not read: {u}" for u in unreadable[:50]]
+        edited = [r for r in changed if lighter.original(t[r]) and not lighter.copy(s[r])]
+        stay = {r for r in changed if lighter.copy(s[r])} | {r for r in removed if lighter.original(t[r])} | set(edited)
+        changed, removed = [r for r in changed if r not in stay], [r for r in removed if r not in stay]
+        result["lighter"] += len(stay)
+        result["lighter_changed"] += [os.path.join(src, r) for r in edited]
         nbytes = sum(s[r][0] for r in new + changed)
         result["sources"].append({"src": src, "dst": dst, "new": new, "changed": changed,
                                   "removed": removed, "bytes": nbytes, "files": len(s)})
@@ -145,7 +177,7 @@ def run(conn, settings, progress=_noop, cancel=None) -> dict:
         raise RuntimeError(msg)
     if not settings.backup_sources:
         raise RuntimeError("No folders to back up - add one under Backup")
-    p = plan(settings, progress, cancel)
+    p = plan(settings, progress, cancel, conn)
     if not p["sources"]:
         raise RuntimeError("Nothing was backed up. " + ". ".join(p["problems"]))
     os.makedirs(settings.backup_target, exist_ok=True)
@@ -160,9 +192,11 @@ def run(conn, settings, progress=_noop, cancel=None) -> dict:
     conn.commit()
     stamp = time.strftime("%Y-%m-%d_%H%M%S")
     archive_root = os.path.join(settings.backup_target, ARCHIVE, stamp)
-    copied = updated = archived = errors = 0
+    copied = updated = archived = 0
     done_bytes = 0
-    error_list = []
+    error_list = [f"{x}: changed after it was made lighter. The original on the backup disk was kept, this version was not "
+                  "backed up" for x in p["lighter_changed"]]
+    errors = len(error_list)
     status = "ok"
 
     def archive(dst_root, src_name, rel):
@@ -251,10 +285,11 @@ def run(conn, settings, progress=_noop, cancel=None) -> dict:
     if status in ("ok", "done with errors"):
         db.set_meta(conn, "last_backup", time.time())
     db.new_op(conn, "backup", f"Backup to {settings.backup_target}: {copied:,} new, {updated:,} updated, "
-                              f"{archived:,} archived, {errors:,} errors ({status})", False)
+                              f"{archived:,} archived, {errors:,} errors ({status})"
+                              + (f", {p['lighter']:,} originals of lighter copies left alone" if p["lighter"] else ""), False)
     conn.commit()
     return {"copied": copied, "updated": updated, "archived": archived, "errors": errors,
-            "error_list": error_list[:200], "bytes": done_bytes, "status": status,
+            "error_list": error_list[:200], "bytes": done_bytes, "status": status, "lighter": p["lighter"],
             "missing_sources": p["missing_sources"], "uncovered": p["uncovered"],
             "seconds": round(time.time() - t0)}
 
@@ -280,13 +315,15 @@ def _copy_database(conn, settings):
         shutil.copy2(config.SETTINGS_FILE, os.path.join(d, "settings.json"))
 
 
-def verify(settings, full=False, progress=_noop, cancel=None) -> dict:
-    """quick: compare names/sizes/dates. full: also compare file contents (slow)."""
+def verify(settings, full=False, progress=_noop, cancel=None, conn=None) -> dict:
+    """quick: compare names/sizes/dates. full: also compare file contents (slow). With conn, `lighter` counts the files that
+    are a lighter copy here; full then compares the backup with the content the original had."""
     ok, msg = target_ready(settings)
     if not ok:
         raise RuntimeError(msg)
     missing, different, extra, problems = [], [], [], []
-    checked = 0
+    checked = lighter = 0
+    known = _Lighter(conn)
     for src in settings.backup_sources:
         if not os.path.isdir(src):
             problems.append(f"Folder not found: {src}")
@@ -299,7 +336,7 @@ def verify(settings, full=False, progress=_noop, cancel=None) -> dict:
         problems += [f"Could not read: {u}" for u in unreadable[:50]]
         if not s:
             problems.append(f"{src} is empty, so there was nothing to check")
-        extra += [os.path.join(dst, r) for r in t if r not in s]
+        extra += [os.path.join(dst, r) for r in t if r not in s and not known.original(t[r])]
         items = list(s.items())
         for i, (rel, (size, mtime)) in enumerate(items, 1):
             if cancel is not None and cancel.is_set():
@@ -307,7 +344,15 @@ def verify(settings, full=False, progress=_noop, cancel=None) -> dict:
             if rel not in t:
                 missing.append(os.path.join(src, rel))
                 continue
-            if t[rel][0] != size:
+            was = known.copy((size, mtime))
+            if was and t[rel][0] != size:
+                lighter += 1
+                try:
+                    if full and t[rel][0] == was[1] and hashing.full_hash(os.path.join(dst, rel), cancel) != was[2]:
+                        different.append(os.path.join(src, rel))
+                except OSError:
+                    different.append(os.path.join(src, rel))
+            elif t[rel][0] != size:
                 different.append(os.path.join(src, rel))
             elif full:
                 try:
@@ -318,7 +363,7 @@ def verify(settings, full=False, progress=_noop, cancel=None) -> dict:
             checked += 1
             if full and i % 50 == 0:
                 progress(i, len(items), f"Checking file contents {i:,}/{len(items):,}")
-    return {"checked": checked, "missing": missing, "different": different, "extra": extra, "full": full,
+    return {"checked": checked, "lighter": lighter, "missing": missing, "different": different, "extra": extra, "full": full,
             "missing_sources": missing_sources(settings), "problems": problems, "uncovered": uncovered_roots(settings)}
 
 

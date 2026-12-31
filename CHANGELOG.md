@@ -4,6 +4,7 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 
 ## Unreleased
 ### Added
+- Lighter copies (#49): replace photos and videos on this PC with smaller versions, only after the original on an external drive has been compared byte for byte. The replaced files wait in quarantine and Undo brings them back. Names, faces, favourites, captions and dates stay. The backup never replaces an original with a lighter copy.
 - Search (#47): type what you remember, such as a person, a place, a time ("last summer", "May 2023") or what is in the picture. Everything runs on this PC. `/` or Ctrl+F opens it. Finding by what a picture shows needs the AI features.
 - Map (#47): photos with a location on a world map that works offline, and the place in the details of each photo. City names from GeoNames, outlines from Natural Earth.
 - Tidy up (#47): suggestions for near-identical photos (with the best one marked), screenshots, documents, blurry or blank pictures, forwarded pictures and very short videos. Nothing is moved until you choose, and what you keep is not suggested again.

@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QInputDialog, QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem, QMenu,
                                QSpinBox, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
-from ..core import config, health, journal, quarantine, scanner
+from ..core import config, health, lighten, quarantine, scanner
 from .common import (FIRST_RUN_TEXT, BAD, button, confirm, fill_table, header, hrow, human, info, make_table,
                      open_file, panel, px, section_title, show_in_explorer, square_pixmap)
 from .pages_a import Page, scroll_wrap
@@ -427,7 +427,7 @@ class LogPage(Page):
         s = self.ctx.settings
 
         def fn(conn, prog, cancel):
-            r = journal.undo(conn, op["id"], s.library_roots, [s.quarantine_dir], prog, cancel)
+            r = lighten.undo(conn, s, op["id"], prog, cancel)
             scanner.index_paths(r["paths"], s, conn)
             conn.commit()
             return r

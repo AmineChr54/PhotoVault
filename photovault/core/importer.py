@@ -3,7 +3,7 @@ import collections
 import os
 import time
 
-from . import config, db, hashing, journal, scanner
+from . import config, db, hashing, journal, lighten, scanner
 
 
 def _noop(*a):
@@ -40,7 +40,7 @@ def import_folder(conn, settings, source: str, label: str, progress=_noop, cance
                     continue
             if r["hash"] == h:
                 return r["path"]
-        return None
+        return lighten.stands_for(conn, h)
 
     dest_root = os.path.join(settings.inbox, f"{_safe(label)} {time.strftime('%Y-%m-%d')}")
     op = db.new_op(conn, "import", f"Import from {source}", False)
