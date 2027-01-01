@@ -714,8 +714,9 @@ def test_suggestions_are_still_there_after_closing_the_app(series):
     assert again.suggestions({})["series"] == []  # one of them is different now
     ask("/api/keep", "POST", {"ids": ids, "lib": ask("/api/timeline")[1]["version"], "series": True})
     assert type(app)().found[0] == []
-    (config.APP_DIR / "suggestions.json").write_text("[1, 2", encoding="utf-8")
-    assert type(app)().found is None
+    for bad in ("[1, 2", "[]", '[[{"ids": []}], [], {}]', '[[], [{"kind": "blurry"}], {}]', '[[{"best": 1}], [], {}]'):
+        (config.APP_DIR / "suggestions.json").write_text(bad, encoding="utf-8")
+        assert type(app)().found is None
 
 
 def test_old_suggestions_never_reach_another_photo(series):

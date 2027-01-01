@@ -253,6 +253,9 @@ def test_brackets_tell_two_people_apart(conn):
     one, two = people.name_group(conn, 1, "Max (uncle)")[0], people.name_group(conn, 2, "Max (cousin)")[0]
     assert one != two and [p["name"] for p in people.persons(conn)] == ["Max", "Max (cousin)"] and people.also_called(conn, one) == ["uncle"]
     assert people.read_name(conn, "Max (friend), Maxi", one) == ["Max", "friend", "Maxi"]
+    assert people.name_group(conn, 3, "Max (uncle)")[0] == one  # the same words: the same Max
+    people.set_also_called(conn, two, ["Sam"])
+    assert people.read_name(conn, "Sam (my nephew)") == ["Sam (my nephew)"]  # Sam is a nickname of somebody else
 
 
 def test_no_real_person_is_only_that_face(conn):

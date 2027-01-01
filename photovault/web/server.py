@@ -208,10 +208,13 @@ class App:
         """The suggestions from before the app was closed. Files that are different now are left out by suggestions()."""
         try:
             series, kinds, was = json.loads((config.APP_DIR / "suggestions.json").read_text(encoding="utf-8"))
+            if not all(isinstance(k["ids"], list) and k["kind"] and k["title"] and "why" in k for k in kinds):
+                return None
             for s in series:
+                s["best"], s["ids"][0]
                 s["reasons"] = {int(i): v for i, v in s["reasons"].items()}
             return series, kinds, {int(i): tuple(v) for i, v in was.items()}
-        except (OSError, ValueError, TypeError, AttributeError, KeyError):
+        except (OSError, ValueError, TypeError, AttributeError, LookupError):
             return None
 
     def _keep_found(self):

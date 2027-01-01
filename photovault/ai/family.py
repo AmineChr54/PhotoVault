@@ -14,10 +14,11 @@ SCHEMA = (
     # people that were made here, not from faces: they go away again with their place, unless photos of them turned up
     "CREATE TABLE IF NOT EXISTS family_new (id INTEGER PRIMARY KEY)",
     "CREATE TRIGGER IF NOT EXISTS family_goes_with_person AFTER DELETE ON person BEGIN "
-    "DELETE FROM family WHERE a=OLD.id OR b=OLD.id; DELETE FROM family_new WHERE id=OLD.id; END",
+    "DELETE FROM family WHERE a=OLD.id OR b=OLD.id; DELETE FROM family_new WHERE id=OLD.id; "
+    "DELETE FROM meta WHERE key='family_me' AND CAST(value AS INTEGER)=OLD.id; END",
 )
 ROLES = ("parent", "partner", "child", "sibling")
-UNKNOWN = re.compile(r"\? \d+")  # the name of somebody whose name is not known; the page shows a question mark
+UNKNOWN = re.compile(people.EMPTY)  # the name of somebody whose name is not known; the page shows a question mark
 
 PARENT = ("dad", "daddy", "father", "papa", "baba", "mom", "mommy", "mum", "mummy", "mother", "mama")
 SIBLING = ("brother", "sister", "twin brother", "twin sister", "little brother", "little sister", "big brother", "big sister")
@@ -172,7 +173,9 @@ def _begin(conn) -> int:
     _set_meta(conn, "family_change", n)
     _set_meta(conn, "family_before", json.dumps({
         "links": [[r["a"], r["b"], r["kind"]] for r in conn.execute("SELECT a, b, kind FROM family ORDER BY rowid")], "me": _meta(conn, "family_me"),
-        "new": [[r["id"], r["name"]] for r in conn.execute("SELECT p.id, p.name FROM family_new n JOIN person p ON p.id=n.id")], "names": {}}))
+        "new": [[r["id"], r["name"]] for r in conn.execute("SELECT p.id, p.name FROM family_new n JOIN person p ON p.id=n.id")], "names": {},
+        "also": [[r["person_id"], r["name"]] for r in conn.execute("SELECT person_id, name FROM alias WHERE person_id IN (SELECT id FROM family_new) ORDER BY rowid")],
+        "people": {i: conn.execute("SELECT name FROM person WHERE id=?", (i,)).fetchone()["name"] for i in _in_tree(conn)}}))
     return n
 
 
@@ -232,7 +235,9 @@ def _move(conn, src, dst) -> None:
 
 def _replace(conn, unknown, pid) -> None:
     _move(conn, unknown, pid)
-    conn.execute("DELETE FROM person WHERE id=?", (unknown,))
+    if me(conn) == unknown:
+        _set_meta(conn, "family_me", pid)
+    people.take_over(conn, unknown, pid)
 
 
 def _tidy(conn) -> None:
@@ -397,7 +402,7 @@ def name(conn, pid: int, text: str) -> dict:
         _replace(conn, pid, other)
         return {"change": n, "id": other}
     before = json.loads(_meta(conn, "family_before"))
-    before["names"][str(pid)] = conn.execute("SELECT name FROM person WHERE id=?", (pid,)).fetchone()["name"]
+    before["names"][str(pid)] = [conn.execute("SELECT name FROM person WHERE id=?", (pid,)).fetchone()["name"], text]
     _set_meta(conn, "family_before", json.dumps(before))
     conn.execute("UPDATE person SET name=? WHERE id=?", (text, pid))
     return {"change": n, "id": pid}
@@ -426,7 +431,13 @@ def undo(conn, change: int) -> None:
     was = json.loads(_meta(conn, "family_before") or "null")
     if not was or str(change) != _meta(conn, "family_change"):
         raise ValueError("Something else was changed since then")
-    for pid, text in was["names"].items():
+    now = dict(conn.execute("SELECT id, name FROM person").fetchall())
+    for pid, text in {**was["people"], **{str(i): t for i, t in was["new"]}}.items():  # renamed, or another person with an old number
+        if now.get(int(pid), text) != was["names"].get(pid, [0, text])[1]:
+            raise ValueError("Something else was changed since then")
+    for pid, (text, _) in was["names"].items():
+        if UNKNOWN.fullmatch(text) and conn.execute("SELECT 1 FROM face WHERE person_id=?", (int(pid),)).fetchone():
+            raise ValueError("There are photos of this person now, so the name stays")
         if not conn.execute("SELECT 1 FROM person WHERE name=? AND id<>?", (text, int(pid))).fetchone():
             conn.execute("UPDATE person SET name=? WHERE id=?", (text, int(pid)))
     old = {i for i, _ in was["new"]}
@@ -434,6 +445,7 @@ def undo(conn, change: int) -> None:
         if not conn.execute("SELECT 1 FROM person WHERE id=? OR name=?", (pid, text)).fetchone():
             conn.execute("INSERT INTO person(id, name) VALUES (?,?)", (pid, text))
             conn.execute("INSERT OR IGNORE INTO family_new(id) VALUES (?)", (pid,))
+            conn.executemany("INSERT OR IGNORE INTO alias(person_id, name) VALUES (?,?)", [(i, n) for i, n in was["also"] if i == pid])
     for r in conn.execute("SELECT id FROM family_new WHERE NOT EXISTS (SELECT 1 FROM face WHERE person_id=family_new.id)").fetchall():
         if r["id"] not in old:
             conn.execute("DELETE FROM person WHERE id=?", (r["id"],))
@@ -445,6 +457,18 @@ def undo(conn, change: int) -> None:
     else:
         _set_meta(conn, "family_me", was["me"])
     conn.execute("DELETE FROM meta WHERE key='family_before'")
+
+
+def leave(conn, pid: int) -> None:
+    """This person is about to be an unnamed group again: an empty place stays in the tree. It does not commit."""
+    ready(conn)
+    if pid in _in_tree(conn):
+        empty = _make(conn)
+        _move(conn, pid, empty)
+        if me(conn) == pid:
+            conn.execute("DELETE FROM meta WHERE key='family_me'")
+        conn.execute("DELETE FROM meta WHERE key='family_before'")
+        _tidy(conn)
 
 
 def moved(conn, src: int, dst: int) -> None:

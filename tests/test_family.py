@@ -205,3 +205,56 @@ def test_names(conn):
             family.add(conn, a, role, " ")
     family.add(conn, a, "parent")
     assert [p["unknown"] for p in family.tree(conn)["people"]].count(True) == 1
+
+
+def test_an_empty_place_with_faces_keeps_them(conn):
+    me, anna = someone(conn, "Ida"), someone(conn, "Anna", 1)
+    family.set_me(conn, me)
+    family.add(conn, me, "sibling", "Karl")
+    q = next(p for p in family.tree(conn)["people"] if p["unknown"])["id"]
+    with pytest.raises(ValueError):
+        people.name_group(conn, 1, "? 1")
+    assert people.persons(conn)[0]["id"] == anna and q not in {p["id"] for p in people.persons(conn)}
+    c = family.name(conn, q, "Rosa")["change"]
+    someone_else = conn.execute("INSERT INTO face(hash,score,emb,person_id) VALUES ('r',.9,?,?)", (store.vec_to_blob(np.ones(4, np.float32), np.float32), q)).lastrowid
+    conn.commit()
+    with pytest.raises(ValueError, match="photos of this person"):
+        family.undo(conn, c)
+    conn.execute("UPDATE person SET name='? 1' WHERE id=?", (q,))  # the way an older undo left it
+    conn.commit()
+    assert q in {p["id"] for p in people.persons(conn)}  # with faces nobody is left out
+    family.set_me(conn, q)
+    family.name(conn, q, "Anna")
+    assert conn.execute("SELECT person_id FROM face WHERE id=?", (someone_else,)).fetchone()[0] == anna
+    assert family.tree(conn)["me"] == anna and people.also_called(conn, anna) == []
+    new = someone(conn, "Zoe")
+    assert family.tree(conn)["me"] == anna != new and not conn.execute("SELECT 1 FROM face WHERE person_id=?", (new,)).fetchone()
+
+
+def test_undo_notices_what_changed_elsewhere(conn):
+    me = someone(conn, "Ida")
+    family.set_me(conn, me)
+    rosa = family.add(conn, me, "parent", "Rosa")["id"]
+    people.set_also_called(conn, rosa, ["Nana"])
+    c = family.take_off(conn, rosa)["change"]  # without photos she goes away, and comes back with her nickname
+    family.undo(conn, c)
+    assert people.also_called(conn, rosa) == ["Nana"] and ("Rosa", "Ida", "parent") in links(conn)
+    c = family.take_off(conn, rosa)["change"]
+    assert someone(conn, "Tom") == rosa  # the number is given out again
+    with pytest.raises(ValueError, match="changed since"):
+        family.undo(conn, c)
+    assert links(conn) == set()
+    c = family.name(conn, me, "Ida Stone")["change"]
+    people.rename_person(conn, me, "Ida Marie")
+    with pytest.raises(ValueError, match="changed since"):
+        family.undo(conn, c)
+    assert people.find_person(conn, "Ida Marie") == me
+
+
+def test_asking_again_keeps_an_empty_place(conn):
+    me, lost = someone(conn, "Ida"), someone(conn, "Forgot 1", 5)
+    family.set_me(conn, me)
+    family.link(conn, lost, me, "parent")
+    people.ask_again(conn, [(lost, "Forgot 1")])
+    t = family.tree(conn)
+    assert t["me"] == me and [p["unknown"] for p in t["people"]].count(True) == 1 and len(t["links"]) == 1

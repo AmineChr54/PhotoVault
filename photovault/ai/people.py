@@ -15,6 +15,7 @@ STOP = {"and", "with", "und", "et", "mit", "avec", "&", ","}
 
 # What the user can say about a group instead of a name. Each group stays apart and is not asked about again.
 LABELS = {"stranger": "Stranger", "nobody": "No person"}  # somebody they don't know; no real person, too blurry or a mix of many
+EMPTY = r"\? \d+"  # the name of an empty place in the family tree
 FORGOT = {"forgot", "forgotten", "i forgot", "forgot name"}
 
 
@@ -53,11 +54,16 @@ def split_names(text: str) -> list:
 
 def read_name(conn, text: str, pid=None) -> list:
     """split_names(), and "Jed (my nephew)" is Jed, also called my nephew. But if there is a Jed already, the brackets tell the
-    two apart and stay. pid: whose new name it is."""
+    two apart and stay, unless it is the same Jed with the same words. pid: whose new name it is."""
     names = split_names(text)
+    if names and re.fullmatch(EMPTY, names[0]):  # an empty place in the family tree is called that
+        return []
     m = names and re.fullmatch(r"(.+?) ?\((.+)\)", names[0])
-    if m and not conn.execute("SELECT 1 FROM person WHERE lower(name)=lower(?) AND id IS NOT ?", (m[1], pid)).fetchone():
-        names[:1] = [m[1], m[2].strip()]
+    if m:
+        name, note = m[1].casefold(), m[2].strip()
+        others = {r["id"] for r in conn.execute("SELECT id, name FROM person UNION ALL SELECT person_id, name FROM alias") if r["name"].casefold() == name} - {pid}
+        if not others or len(others) == 1 and note.casefold() in {n.casefold() for n in also_called(conn, *others)}:
+            names[:1] = [m[1], note]
     return names
 
 
@@ -87,6 +93,10 @@ def also_called(conn, pid: int) -> list:
 
 @_whole
 def set_also_called(conn, pid: int, names) -> None:
+    _set_also(conn, pid, names)
+
+
+def _set_also(conn, pid: int, names) -> None:
     """Other names of a person, such as nicknames. Two people can share one, a search then finds both."""
     main, new = conn.execute("SELECT name FROM person WHERE id=?", (pid,)).fetchone()["name"], {}
     for n in names:
@@ -95,13 +105,13 @@ def set_also_called(conn, pid: int, names) -> None:
             new.setdefault(n.casefold(), n)
     conn.execute("DELETE FROM alias WHERE person_id=?", (pid,))
     conn.executemany("INSERT INTO alias(person_id, name) VALUES (?,?)", [(pid, n) for n in new.values()])
-    conn.commit()
 
 
 def called(conn) -> list:
     """[(what the user may type, person id)] for everyone who is not hidden: names, other names, and the single words of a
     longer name, so a first or last name is enough. Such a word is left out if it is the whole name of somebody."""
-    rows = conn.execute("SELECT id, name FROM person WHERE hidden=0 AND kind='' AND name NOT GLOB '[?] [0-9]*'").fetchall()
+    rows = conn.execute("SELECT id, name FROM person WHERE hidden=0 AND kind='' AND NOT (name GLOB '[?] [0-9]*' AND NOT EXISTS "
+                        "(SELECT 1 FROM face WHERE person_id=person.id))").fetchall()
     out = [(r["name"], r["id"]) for r in rows]
     out += [(r["name"], r["id"]) for r in conn.execute(
         "SELECT p.id, a.name FROM alias a JOIN person p ON p.id=a.person_id WHERE p.hidden=0 AND p.kind='' ORDER BY a.rowid")]
@@ -191,6 +201,11 @@ def merge_persons(conn, src: int, dst: int) -> None:
     """src becomes dst, who from then on also goes by the names of src and has their place in the family tree."""
     from . import family  # it needs this module itself
     family.moved(conn, src, dst)
+    take_over(conn, src, dst)
+
+
+def take_over(conn, src: int, dst: int) -> None:
+    """The part of merge_persons() without the family tree. It does not commit."""
     gone = conn.execute("SELECT name, hidden, kind FROM person WHERE id=?", (src,)).fetchone()
     real = gone and not gone["hidden"] and not gone["kind"] and not re.fullmatch(r"(Forgot|\?) \d+", gone["name"])
     names = also_called(conn, dst) + ([gone["name"]] if real else []) + also_called(conn, src)
@@ -198,7 +213,7 @@ def merge_persons(conn, src: int, dst: int) -> None:
     conn.execute("UPDATE OR IGNORE not_person SET person_id=? WHERE person_id=?", (dst, src))
     conn.execute("DELETE FROM not_person WHERE person_id=? AND face_id IN (SELECT id FROM face WHERE person_id=?)", (dst, dst))
     conn.execute("DELETE FROM person WHERE id=?", (src,))
-    set_also_called(conn, dst, names)
+    _set_also(conn, dst, names)
 
 
 def cluster_faces(conn, cluster: int, limit=300) -> list:
@@ -242,7 +257,7 @@ def persons(conn, hidden=False, kind=""):
     """Everyone with a name, or those with one of the LABELS, or the hidden ones. "? 1" is an empty place in the family tree."""
     return [dict(r) for r in conn.execute(
         "SELECT p.id, p.name, COUNT(f.id) faces, COUNT(DISTINCT f.hash) photos FROM person p "
-        "LEFT JOIN face f ON f.person_id=p.id AND f.rejected=0 WHERE p.hidden=? AND (p.hidden=1 OR p.kind=?) AND p.name NOT GLOB '[?] [0-9]*' GROUP BY p.id ORDER BY photos DESC",
+        "LEFT JOIN face f ON f.person_id=p.id AND f.rejected=0 WHERE p.hidden=? AND (p.hidden=1 OR p.kind=?) GROUP BY p.id HAVING photos>0 OR p.name NOT GLOB '[?] [0-9]*' ORDER BY photos DESC",
         (int(hidden), kind))]
 
 
@@ -268,6 +283,7 @@ def label_group(conn, cluster: int, kind: str) -> int:
 def ask_again(conn, who) -> dict:
     """who: [(id, name the page showed)] of people without a real name. They are unnamed groups again, one for each, and the page
     asks who they are. Somebody hidden who has a name is only shown again. Returns {"asked", "shown"}."""
+    from . import family
     _write(conn)
     out = {"asked": 0, "shown": 0}
     for pid, name in who:
@@ -279,6 +295,7 @@ def ask_again(conn, who) -> dict:
             conn.execute("UPDATE person SET hidden=0 WHERE id=?", (int(pid),))
             out["shown"] += 1
             continue
+        family.leave(conn, int(pid))
         new = _new_groups(conn)
         ids = [r["id"] for r in conn.execute("SELECT id FROM face WHERE person_id=?", (int(pid),))]
         conn.executemany("UPDATE face SET person_id=NULL, manual=0, cluster=? WHERE id=?", [(new, i) for i in ids])
