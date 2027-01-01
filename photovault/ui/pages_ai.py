@@ -342,6 +342,13 @@ class ClusterCard(QFrame):
     def save(self):
         nm = self.name.text().strip()
         if nm:
+            try:
+                pid = people.person_id(self.page.conn, nm)
+            except ValueError as e:  # the nickname of several people
+                self.name.clear()
+                self.name.setPlaceholderText(str(e))
+                return
+            nm = self.page.conn.execute("SELECT name FROM person WHERE id=?", (pid,)).fetchone()["name"]
             people.name_cluster(self.page.conn, self.c["cluster"], nm)
             self.page.card_done(self, f"Saved “{nm}”")
 

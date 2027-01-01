@@ -1,8 +1,14 @@
 """The app window: the local server shown in WebView2 (part of Windows 11)."""
+import ctypes
+import os
+import sys
 import threading
 
 from ..core import config, db, quarantine
 from . import server
+
+
+ICON = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))), "icon.ico")
 
 
 def main():
@@ -26,8 +32,10 @@ def main():
                                    background_color="#111112")
     app.pick_folder = lambda: next(iter(window.create_file_dialog(webview.FileDialog.FOLDER) or ()), None)
     window.events.loaded += lambda: None if stop.is_set() else _once(fresh)
+    if os.name == "nt":  # an app of its own on the taskbar, not one of Python's windows
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("PhotoVault.App")
     try:
-        webview.start()
+        webview.start(icon=ICON)
     finally:
         stop.set()
         app.jobs.close()

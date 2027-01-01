@@ -1,6 +1,8 @@
 """Periods: life chapters and trips. A period is a name plus a date range; photos belong to it by date,
 so nothing is moved or written to the files. Periods may overlap (a trip inside a chapter)."""
+import bisect
 import datetime as dt
+import random
 
 from .marks import HIDDEN
 
@@ -44,13 +46,15 @@ def remove(conn, period_id) -> None:
 
 
 def set_cover(conn, period_id, file_id) -> None:
+    """Keep this photo as the cover. None: a different one each time again."""
     conn.execute("UPDATE periods SET cover=? WHERE id=?", (file_id, period_id))
     conn.commit()
 
 
-def on_this_day(conn, today=None, without=frozenset()) -> list:
-    """Photos taken on this day of the year in earlier years, newest year first: day, years ago, count and a cover.
-    `without` are paths to leave out, for example photos of people the user has hidden."""
+def on_this_day(conn, today=None, without=frozenset(), no_cover=frozenset()) -> list:
+    """Photos taken on this day of the year in earlier years, newest year first: day, years ago, count and a cover, any of its photos.
+    `without` are paths to leave out, for example photos of people the user has hidden. `no_cover` are paths
+    that only are the cover if there is nothing else."""
     today = today or dt.date.today()
     days = {}
     for r in conn.execute(f"SELECT id, path, kind, camera, date_taken FROM files WHERE {DATED} AND substr(date_taken,6,5)=? "
@@ -60,30 +64,27 @@ def on_this_day(conn, today=None, without=frozenset()) -> list:
     out = []
     for day, rows in sorted(days.items(), reverse=True):
         # A photo from a camera says more about the day than a screenshot or a forwarded picture.
-        best = [r for r in rows if r["kind"] == "image" and r["camera"]] or [r for r in rows if r["kind"] == "image"] or rows
-        out.append({"day": day, "years": today.year - int(day[:4]), "count": len(rows), "cover": best[len(best) // 2]["id"]})
+        good = [r for r in rows if r["path"] not in no_cover] or rows
+        best = [r for r in good if r["kind"] == "image" and r["camera"]] or [r for r in good if r["kind"] == "image"] or good
+        out.append({"day": day, "years": today.year - int(day[:4]), "count": len(rows), "cover": random.choice(best)["id"]})
     return out
 
 
-def _range(p):
-    return p["first_day"], (p["last_day"] or "9999-12-31") + " 99"
-
-
-def listing(conn) -> list:
-    """All periods, newest first, with photo count and a cover photo id."""
+def listing(conn, without=frozenset()) -> list:
+    """All periods, newest first, with photo count and a cover: the photo the user chose ("fixed"), else a different one each
+    time. `without` are paths that don't become a cover by chance. They count all the same."""
+    rows = conn.execute(f"SELECT id, path, kind, camera, date_taken FROM files WHERE {DATED} AND date_taken IS NOT NULL "
+                        "ORDER BY date_taken").fetchall()
+    days = [r["date_taken"] for r in rows]
     out = []
     for p in conn.execute("SELECT * FROM periods ORDER BY first_day DESC, id DESC").fetchall():
-        rng = _range(p)
-        n = conn.execute(f"SELECT COUNT(*) FROM files WHERE {DATED} AND date_taken>=? AND date_taken<?", rng).fetchone()[0]
-        cover = p["cover"]
-        if cover and not conn.execute(f"SELECT 1 FROM files WHERE id=? AND NOT {HIDDEN}", (cover,)).fetchone():
-            cover = None
-        if not cover and n:
-            row = conn.execute(f"SELECT id FROM files WHERE {DATED} AND kind='image' AND date_taken>=? AND date_taken<? "
-                               "ORDER BY (camera IS NULL), date_taken LIMIT 1 OFFSET "
-                               f"(SELECT COUNT(*)/2 FROM files WHERE {DATED} AND kind='image' AND camera IS NOT NULL "
-                               "AND date_taken>=? AND date_taken<?)", rng + rng).fetchone()
-            cover = row["id"] if row else None
+        mine = rows[bisect.bisect_left(days, p["first_day"]):bisect.bisect_left(days, (p["last_day"] or "9999-12-31") + " 99")]
+        fixed = bool(p["cover"] and conn.execute(f"SELECT 1 FROM files WHERE id=? AND NOT {HIDDEN}", (p["cover"],)).fetchone())
+        cover = p["cover"] if fixed else None
+        if not fixed:
+            free = [r for r in mine if r["kind"] == "image" and r["path"] not in without]
+            free = [r for r in free if r["camera"]] or free  # rather no screenshots and forwarded pictures
+            cover = random.choice(free)["id"] if free else None
         out.append({"id": p["id"], "name": p["name"], "first_day": p["first_day"], "last_day": p["last_day"],
-                    "kind": p["kind"], "count": n, "cover": cover})
+                    "kind": p["kind"], "count": len(mine), "cover": cover, "fixed": fixed})
     return out

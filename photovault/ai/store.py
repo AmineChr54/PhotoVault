@@ -18,6 +18,9 @@ CREATE INDEX IF NOT EXISTS ix_photo_path ON photo(path);
 CREATE TABLE IF NOT EXISTS seen (path TEXT PRIMARY KEY, size INTEGER, mtime REAL, hash TEXT);
 CREATE TABLE IF NOT EXISTS embedding (hash TEXT PRIMARY KEY, vec BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS person (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);
+CREATE TABLE IF NOT EXISTS alias (person_id INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY (person_id, name));
+-- in the database, so that it also works when an older version joins two people: ids can be given out again
+CREATE TRIGGER IF NOT EXISTS alias_goes_with_person AFTER DELETE ON person BEGIN DELETE FROM alias WHERE person_id=OLD.id; END;
 CREATE TABLE IF NOT EXISTS face (
     id INTEGER PRIMARY KEY,
     hash TEXT NOT NULL,

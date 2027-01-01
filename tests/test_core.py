@@ -869,5 +869,9 @@ def test_on_this_day(env):
     day = periods.dt.date(2024, 7, 10)
     assert [(x["day"], x["years"], x["count"]) for x in periods.on_this_day(conn, day)] == [("2022-07-10", 2, 1), ("2019-07-10", 5, 2)]
     marks.mark(conn, [ids["c.jpg"]], hidden=True)
-    left = periods.on_this_day(conn, day, without={_by_name(conn)["a.jpg"]["path"]})
+    a, b = (_by_name(conn)[n]["path"] for n in ("a.jpg", "b.jpg"))
+    assert {periods.on_this_day(conn, day)[0]["cover"] for _ in range(40)} == {ids["a.jpg"], ids["b.jpg"]}
+    assert {periods.on_this_day(conn, day, no_cover={a})[0]["cover"] for _ in range(40)} == {ids["b.jpg"]}
+    assert periods.on_this_day(conn, day, no_cover={a, b})[0]["count"] == 2
+    left = periods.on_this_day(conn, day, without={a})
     assert [(x["day"], x["count"], x["cover"]) for x in left] == [("2019-07-10", 1, ids["b.jpg"])]

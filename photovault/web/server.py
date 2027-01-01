@@ -168,8 +168,12 @@ class App:
         def cover(x):
             r = self.file_row(x["cover"]) if x["cover"] else None
             return {**x, "v": file_version(r) if r else None}
-        return {"periods": [cover(p) for p in periods.listing(self.conn)],
-                "today": [cover(d) for d in periods.on_this_day(self.conn, without=people.hidden_paths(self.ai))]}
+        hidden = people.hidden_paths(self.ai)
+        papers = {r["path"] for r in self.ai.execute(
+            "SELECT DISTINCT s.path FROM tag t JOIN photo_tag x ON x.tag_id=t.id JOIN seen s ON s.hash=x.hash WHERE x.rejected=0 "
+            f"AND lower(t.name) IN ({','.join('?' * len(junk.DOCUMENT_TAGS))})", tuple(junk.DOCUMENT_TAGS))}
+        return {"periods": [cover(p) for p in periods.listing(self.conn, without=hidden | papers)],
+                "today": [cover(d) for d in periods.on_this_day(self.conn, without=hidden, no_cover=papers)]}
 
     def item(self, q):
         r = self.file_row(q["id"])
@@ -292,7 +296,7 @@ class App:
         def card(p):
             return {**p, "face": next(iter(people.person_faces(c, p["id"], 1)), None)}
         total = self.conn.execute("SELECT COUNT(*) FROM files WHERE kind='image'").fetchone()[0]
-        return {"people": [card(p) for p in people.persons(c)], "hidden": [card(p) for p in people.persons(c, hidden=True)],
+        return {"people": [{**card(p), "also": people.also_called(c, p["id"])} for p in people.persons(c)], "hidden": [card(p) for p in people.persons(c, hidden=True)],
                 "groups": people.clusters(c, limit=20, min_size=4), "photos": total,
                 "scanned": c.execute("SELECT COUNT(*) FROM seen").fetchone()[0],
                 "faces": c.execute("SELECT COUNT(*) FROM face WHERE rejected=0").fetchone()[0]}
@@ -303,14 +307,16 @@ class App:
         if not p:
             raise LookupError("That person is not there any more")
         want = set(people.person_paths(self.ai, p["id"]))
-        return {"id": p["id"], "name": p["name"], "hidden": bool(p["hidden"]),
+        return {"id": p["id"], "name": p["name"], "also": people.also_called(self.ai, p["id"]), "hidden": bool(p["hidden"]),
                 "files": [r["id"] for r in self.conn.execute("SELECT id, path FROM files WHERE kind='image'") if r["path"] in want]}
 
     def name_group(self, b):
         name = str(b.get("name") or "").strip()
         if not name:
             raise ValueError("Type a name first")
-        return {"faces": people.name_cluster(self.ai, int(b["cluster"]), name)}
+        n = people.name_cluster(self.ai, int(b["cluster"]), name)
+        who = self.ai.execute("SELECT name FROM person WHERE id=?", (people.find_person(self.ai, name),)).fetchone()
+        return {"faces": n, "name": who["name"]}
 
     def hide_group(self, b):
         return {"id": people.hide_cluster(self.ai, int(b["cluster"]))}
@@ -320,15 +326,21 @@ class App:
         return {}
 
     def rename_person(self, b):
-        """A new name, or the name of someone who is already there: then both become one person."""
+        """A new name, or the name of someone who is already there: then both become one person. also: their other names."""
         pid, name = int(b["id"]), str(b.get("name") or "").strip()
         if not name:
             raise ValueError("Type a name first")
+        also = b.get("also")
+        if also is not None and not isinstance(also, list):
+            raise ValueError("Other names must be a list")
+        names = people.also_called(self.ai, pid) if also is None else also
         other = self.ai.execute("SELECT id FROM person WHERE lower(name)=lower(?) AND id<>?", (name, pid)).fetchone()
-        if other:
+        if other:  # only the main name: a shared nickname does not make two people one
+            people.set_also_called(self.ai, pid, names)
             people.merge_persons(self.ai, pid, other["id"])
             return {"id": other["id"]}
         people.rename_person(self.ai, pid, name)
+        people.set_also_called(self.ai, pid, names)
         return {"id": pid}
 
     def job(self, _q):
@@ -344,7 +356,7 @@ class App:
         return {}
 
     def cover(self, b):
-        periods.set_cover(self.conn, int(b["period"]), int(b["file"]))
+        periods.set_cover(self.conn, int(b["period"]), None if b.get("file") is None else int(b["file"]))
         return {}
 
     def mark(self, b):

@@ -9,12 +9,54 @@ STOP = {"and", "with", "und", "et", "mit", "avec", "&", ","}
 
 
 # ---------- SQL only ----------
-def person_id(conn, name: str) -> int:
+def find_person(conn, name: str) -> int | None:
+    """Who has this name, or this other name. Raises ValueError if it is the other name of several people. Other names of
+    hidden people don't count, otherwise somebody else's photos would be hidden too."""
     name = name.strip()
     row = conn.execute("SELECT id FROM person WHERE lower(name)=lower(?)", (name,)).fetchone()
     if row:
         return row["id"]
-    return conn.execute("INSERT INTO person(name) VALUES (?)", (name,)).lastrowid
+    also = {r["person_id"] for r in conn.execute(
+        "SELECT a.person_id, a.name FROM alias a JOIN person p ON p.id=a.person_id WHERE p.hidden=0") if r["name"].casefold() == name.casefold()}
+    if len(also) > 1:
+        raise ValueError(f"Several people are called {name}. Type the full name")
+    return next(iter(also), None)
+
+
+def person_id(conn, name: str) -> int:
+    found = find_person(conn, name)
+    return conn.execute("INSERT INTO person(name) VALUES (?)", (name.strip(),)).lastrowid if found is None else found
+
+
+def also_called(conn, pid: int) -> list:
+    return [r["name"] for r in conn.execute("SELECT name FROM alias WHERE person_id=? ORDER BY rowid", (pid,))]
+
+
+def set_also_called(conn, pid: int, names) -> None:
+    """Other names of a person, such as nicknames. Two people can share one, a search then finds both."""
+    main, new = conn.execute("SELECT name FROM person WHERE id=?", (pid,)).fetchone()["name"], {}
+    for n in names:
+        n = " ".join(re.sub(r"[,;]", " ", str(n)).split())  # the page lists them with commas
+        if n and n.casefold() != main.casefold():
+            new.setdefault(n.casefold(), n)
+    conn.execute("DELETE FROM alias WHERE person_id=?", (pid,))
+    conn.executemany("INSERT INTO alias(person_id, name) VALUES (?,?)", [(pid, n) for n in new.values()])
+    conn.commit()
+
+
+def called(conn) -> list:
+    """[(what the user may type, person id)] for everyone who is not hidden: names, other names, and the single words of a
+    longer name, so a first or last name is enough. Such a word is left out if it is the whole name of somebody."""
+    rows = conn.execute("SELECT id, name FROM person WHERE hidden=0").fetchall()
+    out = [(r["name"], r["id"]) for r in rows]
+    out += [(r["name"], r["id"]) for r in conn.execute(
+        "SELECT p.id, a.name FROM alias a JOIN person p ON p.id=a.person_id WHERE p.hidden=0 ORDER BY a.rowid")]
+    whole = {n.casefold() for n, _ in out}
+    for r in rows:
+        words = r["name"].split()
+        out += [(w, r["id"]) for w in dict.fromkeys(words) if len(words) > 1 and len(w) > 2 and w.isalpha()
+                and w.casefold() not in whole | STOP]
+    return out
 
 
 def name_cluster(conn, cluster: int, name: str) -> int:
@@ -47,9 +89,12 @@ def rename_person(conn, pid: int, name: str) -> None:
 
 
 def merge_persons(conn, src: int, dst: int) -> None:
+    """src becomes dst, who from then on also goes by the names of src."""
+    gone = conn.execute("SELECT name, hidden FROM person WHERE id=?", (src,)).fetchone()
+    names = also_called(conn, dst) + ([gone["name"]] if gone and not gone["hidden"] else []) + also_called(conn, src)
     conn.execute("UPDATE face SET person_id=? WHERE person_id=?", (dst, src))
     conn.execute("DELETE FROM person WHERE id=?", (src,))
-    conn.commit()
+    set_also_called(conn, dst, names)
 
 
 def clusters(conn, limit=60, min_size=2):
@@ -115,13 +160,18 @@ def person_faces(conn, pid: int, limit=8):
 
 def parse_query(conn, query: str):
     """Split 'Mom and Nils at the beach' into (['Mom','Nils'], 'at the beach')."""
-    names = [r["name"] for r in conn.execute("SELECT name FROM person WHERE hidden=0")]
+    main = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM person WHERE hidden=0")}
+    names = {}
+    for nm, pid in called(conn):
+        names.setdefault(nm.casefold(), (nm, set()))[1].add(pid)
     found = []
     rest = query
-    for nm in sorted(names, key=len, reverse=True):
+    for nm, who in sorted(names.values(), key=lambda x: len(x[0]), reverse=True):
+        if len(who) > 1:  # this search can't look for one person or another
+            continue
         pat = re.compile(r"(?<!\w)" + re.escape(nm) + r"(?!\w)", re.I)
         if pat.search(rest):
-            found.append(nm)
+            found += [n for n in (main[p] for p in who) if n not in found]
             rest = pat.sub(" ", rest)
     words = [w for w in re.split(r"\s+", rest) if w and w.lower() not in STOP]
     return found, " ".join(words).strip()
