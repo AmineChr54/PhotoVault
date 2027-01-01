@@ -4,6 +4,8 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 
 ## Unreleased
 ### Added
+- Family tree (#63), from People: drag people to their place, add parents, partners, children, brothers and sisters, also without photos. Undo takes the last step back.
+- People (#63): instead of a name you can say "I forgot the name", "I don't know this person" or "Not a real person, or too blurry". "Ask me again" takes it back, also for all hidden people at once.
 - Faces in a photo (#61): the details of a photo show every face in it. Click one to name or hide that person, or to say that it is somebody else. Faces that look the same come along.
 - Map (#59): countries and towns where you took photos have their own colour, with a count of places and countries.
 - People (#59): type nicknames after a comma when you name somebody. "Forgot" keeps a group as its own person until the name comes back to you.
@@ -28,6 +30,8 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 - In-app Help page (#28): the user guide and a What's new section render inside the app (sidebar > Help, or F1 anywhere). New About dialog (sidebar footer or Help page) with version, GitHub link, privacy note and AI model credits (including InsightFace's non-commercial licence). The first-run notice links to Help. The guide and changelog are bundled into the exe.
 
 ### Changed
+- Tidy up (#63): the suggestions are still there after closing the app, and the first search shows how far it is. "What the app did" in Care is folded, and Lighter copies has far less text.
+- Life (#63): every chapter shows several small pictures instead of one huge one, and On this day is one row.
 - Feedback (#59): the buttons are easier to see, and notes waiting for Claude are folded up.
 - Phone (#58): when the phone drops off in the middle, copying waits for it and goes on by itself once it is plugged in again.
 - Hiding, setting aside, changing dates and Undo no longer reload the page (#56): the photo leaves at once, the others close up, and you stay where you were. In full screen the next photo follows. Up to 20 photos are set aside without a question, with Undo in the message.

@@ -23,7 +23,7 @@ from .. import __version__
 from ..core import (backup, bestshot, config, db, edits, export, feedback, joblock, junk, lighten, marks, periods, phone, places,
                     quarantine, scanner)
 from ..ai import paths as ai_paths
-from ..ai import people, store
+from ..ai import family, people, store
 from . import speech, thumbs
 from .search import Encoder, Search
 
@@ -103,7 +103,7 @@ class App:
 
     def __init__(self):
         self.seen = {}  # what the page was given lately, version -> {id: (path, size, modified time)}
-        self.found = None  # the last tidy-up suggestions
+        self.found = self._read_found()  # the last tidy-up suggestions
         self.on_phone = self.off_phone = None  # what is new on the phone, and what could be cleared from it
         self.originals = None  # what the last look at a drive with originals said
         self.encoder = Encoder()
@@ -168,7 +168,8 @@ class App:
         """Life as periods, plus this day in earlier years. Covers carry their file version for the preview address."""
         def cover(x):
             r = self.file_row(x["cover"]) if x["cover"] else None
-            return {**x, "v": file_version(r) if r else None}
+            more = [(i, self.file_row(i)) for i in x.get("pics") or ()]
+            return {**x, "v": file_version(r) if r else None, "pics": [{"id": i, "v": file_version(m)} for i, m in more if m]}
         hidden = people.hidden_paths(self.ai)
         papers = {r["path"] for r in self.ai.execute(
             "SELECT DISTINCT s.path FROM tag t JOIN photo_tag x ON x.tag_id=t.id JOIN seen s ON s.hash=x.hash WHERE x.rejected=0 "
@@ -202,6 +203,28 @@ class App:
         return {"points": places.points(self.conn)}
 
     # ----- tidying up: suggestions only, the user decides
+    @staticmethod
+    def _read_found():
+        """The suggestions from before the app was closed. Files that are different now are left out by suggestions()."""
+        try:
+            series, kinds, was = json.loads((config.APP_DIR / "suggestions.json").read_text(encoding="utf-8"))
+            if not all(isinstance(k["ids"], list) and k["kind"] and k["title"] and "why" in k for k in kinds):
+                return None
+            for s in series:
+                s["best"], s["ids"][0]
+                s["reasons"] = {int(i): v for i, v in s["reasons"].items()}
+            return series, kinds, {int(i): tuple(v) for i, v in was.items()}
+        except (OSError, ValueError, TypeError, AttributeError, LookupError):
+            return None
+
+    def _keep_found(self):
+        f = config.APP_DIR / "suggestions.json"
+        try:
+            f.with_suffix(".tmp").write_text(json.dumps(self.found), encoding="utf-8")
+            os.replace(f.with_suffix(".tmp"), f)
+        except OSError:
+            pass  # only looked for again next time
+
     def find_suggestions(self, _b):
         def fn(c, p, x):
             # taken first: whatever changes while this runs is left out later
@@ -219,6 +242,7 @@ class App:
             series, kinds = bestshot.find(c, p, x, faces), junk.find(c, tags, p, x)
             ids = {i for s in series for i in s["ids"]} | {i for k in kinds for i in k["ids"]}
             self.found = (series, kinds, {i: was[i] for i in ids if i in was})
+            self._keep_found()
             return {"series": len(series), "kinds": len(kinds)}
         return self._start("Looking for photos you may not need", fn)
 
@@ -247,6 +271,7 @@ class App:
             gone = set(ids)
             self.found = ([s for s in series if not (b.get("series") and gone >= set(s["ids"]))],
                           kinds if b.get("series") else [{**k, "ids": [i for i in k["ids"] if i not in gone]} for k in kinds], was)
+            self._keep_found()
         return {}
 
     # ----- edits: always a second file, the original is only read
@@ -298,17 +323,18 @@ class App:
             return {**p, "face": next(iter(people.person_faces(c, p["id"], 1)), None)}
         total = self.conn.execute("SELECT COUNT(*) FROM files WHERE kind='image'").fetchone()[0]
         return {"people": [{**card(p), "also": people.also_called(c, p["id"])} for p in people.persons(c)], "hidden": [card(p) for p in people.persons(c, hidden=True)],
+                **{k: [card(p) for p in people.persons(c, kind=k)] for k in people.LABELS},
                 "groups": people.clusters(c, limit=show, min_size=4), "all_groups": people.count_clusters(c, 4), "photos": total,
                 "scanned": c.execute("SELECT COUNT(*) FROM seen").fetchone()[0],
                 "faces": c.execute("SELECT COUNT(*) FROM face WHERE rejected=0").fetchone()[0]}
 
     def person(self, q):
         """Library ids of the photos a person is in."""
-        p = self.ai.execute("SELECT id, name, hidden FROM person WHERE id=?", (int(q["id"]),)).fetchone()
+        p = self.ai.execute("SELECT id, name, hidden, kind FROM person WHERE id=?", (int(q["id"]),)).fetchone()
         if not p:
             raise LookupError("That person is not there any more")
         want = set(people.person_paths(self.ai, p["id"]))
-        return {"id": p["id"], "name": p["name"], "also": people.also_called(self.ai, p["id"]), "hidden": bool(p["hidden"]),
+        return {"id": p["id"], "name": p["name"], "also": people.also_called(self.ai, p["id"]), "hidden": bool(p["hidden"]), "kind": p["kind"],
                 "files": [r["id"] for r in self.conn.execute("SELECT id, path FROM files WHERE kind='image'") if r["path"] in want]}
 
     def group(self, q):
@@ -337,8 +363,43 @@ class App:
         return {"faces": n, "name": who["name"]}
 
     def this_is(self, b):
-        """Who one face in a photo is. Without a name: hide them."""
-        return people.this_is(self.ai, int(b["face"]), None if b.get("hide") is True else str(b.get("name") or ""))
+        """Who one face in a photo is: a name, a label, or hide them."""
+        return people.this_is(self.ai, int(b["face"]), None if b.get("hide") is True else str(b.get("name") or ""), str(b.get("label") or ""))
+
+    def family(self, _q):
+        return family.tree(self.ai)
+
+    def family_add(self, b):
+        person = b.get("person")
+        return family.add(self.ai, int(b["to"]), str(b.get("role")), str(b.get("name") or ""), None if person is None else int(person))
+
+    def family_unlink(self, b):
+        return family.unlink(self.ai, int(b["a"]), int(b["b"]), str(b.get("kind")))
+
+    def family_me(self, b):
+        return family.set_me(self.ai, int(b["id"]))
+
+    def family_off(self, b):
+        return family.take_off(self.ai, int(b["id"]))
+
+    def family_start(self, b):
+        return family.start(self.ai, int(b["me"]), self._faces(b.get("parents") or []), self._faces(b.get("siblings") or []))
+
+    def family_name(self, b):
+        return family.name(self.ai, int(b["id"]), str(b.get("name") or ""))
+
+    def family_undo(self, b):
+        family.undo(self.ai, int(b["change"]))
+        return {}
+
+    def label_group(self, b):
+        return {"id": people.label_group(self.ai, int(b["cluster"]), str(b.get("label") or ""))}
+
+    def ask_again(self, b):
+        who = b.get("people")
+        if not isinstance(who, list) or not all(isinstance(p, dict) for p in who):
+            raise ValueError("People must be a list")
+        return people.ask_again(self.ai, [(int(p["id"]), str(p.get("name"))) for p in who])
 
     def hide_group(self, b):
         return {"id": people.hide_cluster(self.ai, int(b["cluster"]))}
@@ -349,7 +410,9 @@ class App:
 
     def rename_person(self, b):
         """A new name, or the name of someone who is already there: then both become one person. also: their other names."""
-        pid, (name, *more) = int(b["id"]), people.split_names(b.get("name") or "") or [""]
+        pid, name = int(b["id"]), str(b.get("name") or "").strip()
+        was = self.ai.execute("SELECT name FROM person WHERE id=?", (pid,)).fetchone()
+        name, *more = [name] if was and was["name"] == name else people.read_name(self.ai, name, pid) or [""]
         if not name:
             raise ValueError("Type a name first")
         also = b.get("also")
@@ -640,11 +703,12 @@ class App:
         return {}
 
 
-GET = {"timeline", "periods", "item", "care", "job", "people", "person", "group", "notes", "search", "hints", "map", "suggestions", "light", "phone"}
+GET = {"timeline", "periods", "item", "care", "job", "people", "person", "group", "notes", "search", "hints", "map", "suggestions", "light", "phone", "family"}
 POST = {"save_period", "remove_period", "cover", "reveal", "scan", "backup", "undo", "cancel", "classic",
-        "name_group", "this_is", "take_out", "hide_group", "hide_person", "rename_person", "send_note", "remove_note",
+        "name_group", "this_is", "label_group", "ask_again", "take_out", "hide_group", "hide_person", "rename_person", "send_note", "remove_note",
         "mark", "set_date", "set_aside", "copy_to", "caption", "find_suggestions", "keep", "auto_edit",
         "save_edit", "say", "find_originals", "lighten",
+        "family_add", "family_unlink", "family_me", "family_off", "family_start", "family_name", "family_undo",
         "add_drive", "phone_look", "phone_copy", "phone_clearable", "phone_clear", "catch_up"}
 
 

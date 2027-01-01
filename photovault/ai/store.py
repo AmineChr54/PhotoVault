@@ -74,6 +74,14 @@ def _migrate(conn):
             conn.execute("ALTER TABLE person ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0")
         except sqlite3.OperationalError:
             pass
+    if "kind" not in {r[1] for r in conn.execute("PRAGMA table_info(person)")}:  # '', 'stranger' or 'nobody', see people.LABELS
+        try:
+            conn.execute("ALTER TABLE person ADD COLUMN kind TEXT NOT NULL DEFAULT ''")
+        except sqlite3.OperationalError:
+            pass
+    named = "kind<>'' AND name NOT GLOB 'Stranger [0-9]*' AND name NOT GLOB 'No person [0-9]*'"  # an older version knows no labels
+    if conn.execute(f"SELECT 1 FROM person WHERE {named}").fetchone():
+        conn.execute(f"UPDATE person SET kind='' WHERE {named}")
     conn.execute("CREATE INDEX IF NOT EXISTS ix_photo_taken ON photo(taken_ts)")
     conn.commit()
 

@@ -72,7 +72,7 @@ def on_this_day(conn, today=None, without=frozenset(), no_cover=frozenset()) -> 
 
 def listing(conn, without=frozenset()) -> list:
     """All periods, newest first, with photo count and a cover: the photo the user chose ("fixed"), else a different one each
-    time. `without` are paths that don't become a cover by chance. They count all the same."""
+    time, and up to six more to show beside it ("pics"). `without` are paths that are not shown by chance. They count all the same."""
     rows = conn.execute(f"SELECT id, path, kind, camera, date_taken FROM files WHERE {DATED} AND date_taken IS NOT NULL "
                         "ORDER BY date_taken").fetchall()
     days = [r["date_taken"] for r in rows]
@@ -80,11 +80,10 @@ def listing(conn, without=frozenset()) -> list:
     for p in conn.execute("SELECT * FROM periods ORDER BY first_day DESC, id DESC").fetchall():
         mine = rows[bisect.bisect_left(days, p["first_day"]):bisect.bisect_left(days, (p["last_day"] or "9999-12-31") + " 99")]
         fixed = bool(p["cover"] and conn.execute(f"SELECT 1 FROM files WHERE id=? AND NOT {HIDDEN}", (p["cover"],)).fetchone())
-        cover = p["cover"] if fixed else None
-        if not fixed:
-            free = [r for r in mine if r["kind"] == "image" and r["path"] not in without]
-            free = [r for r in free if r["camera"]] or free  # rather no screenshots and forwarded pictures
-            cover = random.choice(free)["id"] if free else None
+        free = [r for r in mine if r["kind"] == "image" and r["path"] not in without]
+        free = [r["id"] for r in free if r["camera"]] or [r["id"] for r in free]  # rather no screenshots and forwarded pictures
+        cover = p["cover"] if fixed else random.choice(free) if free else None
+        pics = [i for i in random.sample(free, min(7, len(free))) if i != cover][:6]
         out.append({"id": p["id"], "name": p["name"], "first_day": p["first_day"], "last_day": p["last_day"],
-                    "kind": p["kind"], "count": len(mine), "cover": cover, "fixed": fixed})
+                    "kind": p["kind"], "count": len(mine), "cover": cover, "fixed": fixed, "pics": pics})
     return out
