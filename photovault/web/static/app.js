@@ -114,9 +114,35 @@ class Timeline {
         { duration: 300, easing: "cubic-bezier(.2,0,0,1)" });
     }
   }
+  swap(items) {  // other items in place: pictures on screen stay, the spot stays, and the rest closes up
+    const old = this.ids, from = this.first(), was = new Map(), now = new Map(items.map((ix, pos) => [lib.id[ix], pos])), off = this.row(from).y - main.scrollTop;
+    this.spare = new Map();
+    for (const t of this.lane.querySelectorAll(".tile")) {
+      const m = t.querySelector("img"), r = t.getBoundingClientRect(); if (m?.complete) this.spare.set(m.getAttribute("src"), m);
+      if (r.bottom > 0 && r.top < innerHeight) was.set(+t.dataset.id, [r, t]);
+    }
+    const next = p => { let k = p; while (k < old.length && !now.has(old[k])) k++; return k < old.length ? now.get(old[k]) : items.length - 1; };
+    const to = next(from), here = main.scrollTop, part = this.heads.findLast(b => b.start <= from); this.items = items;
+    this.layout(() => {  // the month stays where it is, so only what comes after the gap moves; if rows above are gone, the photo stays
+      const same = this.heads.find(b => b.ym === part?.ym), by = same ? here + same.y - part.y : here, photo = this.row(to).y - off;
+      main.scrollTop = from && Math.abs(photo - by) > this.size + 3 ? photo : by; }); this.spare = null;
+    if (shown?.tl === this) { const id = old[shown.pos], gone = !now.has(id); shown.pos = next(shown.pos); if (gone) showItem(); return; }
+    if (still.matches) return;
+    const ease = { duration: 320, easing: "cubic-bezier(.2,0,0,1)" }, base = this.lane.getBoundingClientRect();
+    for (const t of this.lane.querySelectorAll(".tile")) {
+      const r = t.getBoundingClientRect(), o = was.get(+t.dataset.id)?.[0]; if (r.bottom < 0 || r.top > innerHeight || (o && o.x === r.x && o.y === r.y)) continue;
+      t.animate(o ? [{ transform: `translate(${o.x - r.x}px,${o.y - r.y}px)` }, { transform: "none" }] : [{ opacity: 0 }, { opacity: 1 }], ease);
+    }
+    for (const [id, [r, t]] of was) if (!now.has(id)) {  // what left shrinks away where it was
+      const ghost = t.cloneNode(true); ghost.removeAttribute("data-id"); ghost.inert = true; ghost.classList.remove("on");
+      Object.assign(ghost.style, { position: "absolute", left: r.x - base.x + "px", top: r.y - base.y + "px", height: r.height + "px", zIndex: 1 }); this.lane.append(ghost);
+      ghost.animate([{ opacity: 1 }, { opacity: 0, transform: "scale(.6)" }], { ...ease, duration: 220, fill: "forwards" }).finished.then(() => ghost.remove(), () => ghost.remove());
+    }
+  }
   row(pos) { return this.blocks.find(b => b.n && pos < b.from + b.n) || { y: 0 }; }
   destroy() { main.removeEventListener("scroll", this.onscroll); removeEventListener("resize", this.onresize); cancelAnimationFrame(this.frame); }
-  layout() {
+  layout(place) {  // place: where to scroll before anything is drawn
+    this.ids = this.items.map(i => lib.id[i]);
     const width = main.clientWidth, gap = 2;
     const cols = Math.max(2, Math.round(width / SIZES[zoom]));
     this.size = (width - gap * (cols - 1)) / cols;
@@ -131,7 +157,7 @@ class Timeline {
         prev = ym;
         if (row) y += this.size + gap;
         if (this.flat) { head = {}; row = null; } else {
-        head = { y, h: 58, head: ym ? label(ym) : "No date", start: pos }; this.blocks.push(head);
+        head = { y, h: 58, head: ym ? label(ym) : "No date", ym, start: pos }; this.blocks.push(head);
         heads.push(head); if (ym.slice(0, 4) !== years.at(-1)?.year) years.push({ year: ym.slice(0, 4), y });
         y += 58; row = null; }
       }
@@ -149,7 +175,7 @@ class Timeline {
     this.rail.hidden = this.far < main.clientHeight;
     this.rail.replaceChildren(...years.filter(m => { const at = Math.min(1, m.y / this.far) * tall; if (at - last < 24 || at > tall - 8) return false; last = at; return true; })
       .map(m => h("button", { style: `top:${Math.min(1, m.y / this.far) * 100}%`, onclick: () => main.scrollTo({ top: m.y - 8 }) }, m.year || "None")), this.knob);
-    this.draw();
+    place?.(); this.draw();
   }
   find(y) { let a = 0, b = this.blocks.length; while (a < b) { const m = (a + b) >> 1; this.blocks[m].y + this.blocks[m].h < y ? a = m + 1 : b = m; } return a; }
   first() { for (let i = this.find(main.scrollTop + TOP); i < this.blocks.length; i++) if (this.blocks[i].n) return this.blocks[i].from; return 0; }
@@ -177,7 +203,7 @@ class Timeline {
     const row = h("div", { class: "row", style });
     for (let i = 0; i < b.n; i++) {
       const pos = b.from + i, ix = this.items[pos], day = lib.day[ix];
-      const img = h("img", { alt: "", src: thumb(lib.id[ix], lib.v[ix], this.size * devicePixelRatio > 460 ? "m" : ""), decoding: "async", draggable: "false" });
+      const src = thumb(lib.id[ix], lib.v[ix], this.size * devicePixelRatio > 460 ? "m" : ""), img = this.spare?.get(src) || h("img", { alt: "", src, decoding: "async", draggable: "false" });
       img.onerror = () => img.remove();
       const id = lib.id[ix];
       row.append(h("button", { class: picked.has(id) ? "tile on" : "tile", style: `width:${this.size}px;--i:${Math.min(pos - (this.from0 ??= pos), 40)}`, "data-pos": pos, "data-id": id,
@@ -200,7 +226,7 @@ function where(text) { const w = $("#where"); if (text && w.textContent !== text
 function select(items) {
   const cam = filter.camera === "" ? -1 : lib.cameras.indexOf(filter.camera);
   const kind = { "": () => true, "0": i => !lib.video[i], "1": i => lib.video[i], favorite: i => lib.favorite[i], hidden: () => true }[filter.kind];
-  return items.filter(i => !!lib.hidden[i] === (filter.kind === "hidden") && kind(i) && (cam < 0 || lib.camera[i] === cam));
+  return items.filter(i => !lib.gone?.has(lib.id[i]) && !!lib.hidden[i] === (filter.kind === "hidden") && kind(i) && (cam < 0 || lib.camera[i] === cam));
 }
 const all = () => lib.id.map((_, i) => i);
 
@@ -239,14 +265,39 @@ function drawPicks() {
   bar.replaceChildren(h("b", {}, `${num(ids.length)} selected`),
     b("heart", fav ? "Not a favourite" : "Favourite", () => setMark(sel, "favorite", !fav)), b(hid ? "show" : "hide", hid ? "Show again" : "Hide", () => setMark(sel, "hidden", !hid)),
     b("date", "Change date", () => changeDate(sel)), b("copy", "Copy to folder", async () => { const r = await api("copy_to", sel); if (!r.cancelled) { clearPicks(); poll(); } }),
-    b("aside", "Set aside", () => setAside(sel)), view.keep ? b("heart", "Keep, don't suggest", async () => { await api("keep", sel); await reload(); }) : "", b("close", "Cancel", clearPicks));
+    b("aside", "Set aside", () => setAside(sel)), view.keep ? b("heart", "Keep, don't suggest", async () => { await api("keep", sel); view.forget(ids); clearPicks(); view.redraw(); }) : "", b("close", "Cancel", clearPicks));
 }
-async function setMark(sel, key, on, quiet) {
-  const ids = sel.ids; await api("mark", { ...sel, [key]: on });
-  const want = new Set(ids); lib.id.forEach((id, i) => { if (want.has(id)) lib[key][i] = on ? 1 : 0; });
-  if (key === "hidden" && viewer.hidden && !still.matches) { main.querySelectorAll(".tile").forEach(t => { if (want.has(+t.dataset.id)) t.classList.add("gone"); }); await new Promise(r => setTimeout(r, 220)); }
-  clearPicks(); if (viewer.hidden) view.redraw?.(); else shown.dirty = true;
-  if (key === "hidden" && !quiet) toast(on ? `${count(ids.length, "item", "items")} hidden. Find them with the filter Hidden.` : `${count(ids.length, "item is", "items are")} back`, "Undo", act(() => setMark(sel, key, !on, true)));
+let changes = 0;  // what the page changed by itself: a list that was asked for before that is out of date
+async function setMark(sel, key, on, quiet) {  // shown at once, taken back if it could not be saved
+  const ids = [...sel.ids], mine = lib, at = new Map(lib.id.map((id, i) => [id, i])), was = ids.map(id => lib[key][at.get(id)]);
+  const put = value => { changes++; ids.forEach((id, n) => { if (at.has(id)) mine[key][at.get(id)] = value(n); }); if (lib === mine) view.redraw?.(); };
+  clearPicks(); put(() => on ? 1 : 0);
+  try { await api("mark", { ids, lib: sel.lib, [key]: on }); } catch (e) { put(n => was[n]); throw e; }
+  if (key === "hidden" && !quiet) toast(on ? `${count(ids.length, "item", "items")} hidden. Find them with the filter Hidden.` : `${count(ids.length, "item is", "items are")} back`, "Undo", act(() => setMark({ ids, lib: lib.version }, key, !on, true)));
+}
+const asides = [];  // waiting to be moved into quarantine, one after the other
+async function finished() {  // the job that was just started; its progress shows only if it takes a while
+  const box = $("#job"), since = Date.now();
+  for (;;) {
+    const j = await api("job"); told = j.n;
+    if (!j.running) { box.hidden = true; if (j.error) throw new Error(j.error); return j.result || {}; }
+    if (Date.now() - since > 900) { box.hidden = false; box.replaceChildren(h("span", {}, j.text || j.title), h("button", { class: "btn", onclick: act(() => api("cancel", {})) }, "Stop")); }
+    await new Promise(r => setTimeout(r, 120));
+  }
+}
+async function putAside(sel, suggested) {  // they leave the page at once, the files follow in the background
+  const show = (ids, back) => { changes++; lib.gone ??= new Set(); ids.forEach(i => back ? lib.gone.delete(i) : lib.gone.add(i)); view.redraw?.(); };
+  asides.push({ ids: [...sel.ids], lib: sel.lib, suggested }); clearPicks(); show(sel.ids);
+  if (asides.length > 1) return;
+  const ops = []; let moved = 0, skipped = 0;
+  try {
+    while (asides.length) { await api("set_aside", asides[0]); const r = await finished(); asides.shift(); ops.push(r.op); moved += r.moved; skipped += r.skipped; }
+  } catch (e) { asides.splice(0).forEach(a => show(a.ids, true)); refreshSoon(); throw e; }
+  toast(`${count(moved, "item", "items")} set aside` + (skipped ? `, ${num(skipped)} could not be moved` : ""), moved ? "Undo" : null, act(async () => {
+    for (const id of ops.reverse()) { await api("undo", { id }); await finished(); }
+    toast("Back where they were"); changes++; await sync();
+  }));
+  refreshSoon();
 }
 let reloading = 0;
 async function reload() {  // until the page is drawn again its tiles mean positions in the old list: they become copies that react to nothing
@@ -255,13 +306,21 @@ async function reload() {  // until the page is drawn again its tiles mean posit
   try { await route(); } finally { if (!--reloading) main.inert = false; }
   main.scrollTop = y;
 }
+async function sync() {  // the library changed: take over the new list without leaving the spot
+  const here = view, before = changes; if (!here?.fresh || !lib) return reload();
+  const next = await api("timeline"), use = await here.fresh(); if (view !== here) return;
+  if (before !== changes) return refreshSoon();
+  const at = new Map(next.id.map((id, i) => [id, i])), same = new Map(lib.id.map((id, i) => [id, lib.v[i]])); lib = next; use?.();
+  for (const id of picked) if (!at.has(id) || next.v[at.get(id)] !== same.get(id)) picked.delete(id);
+  here.redraw(); drawPicks(); if (shown) showItem();
+}
 function changeDate(sel) {
   const ids = sel.ids, days = ids.map(id => lib.day[lib.id.indexOf(id)]).filter(Boolean).sort(), many = ids.length > 1 && days.length > 0, undated = ids.length - days.length;
   const day = h("input", { class: "field", type: "date", required: true, value: days[0] }), shift = h("input", { type: "radio", name: "how", checked: many }), same = h("input", { type: "radio", name: "how", checked: !many });
   const save = async body => {
     const r = await api("set_date", { ...sel, ...body }); dialog.close();
     if (!body.date) { closeViewer(); clearPicks(); return poll(); }
-    toast(`Date changed for ${count(r.count, "item", "items")}` + (r.left ? `. ${num(r.left)} without a date left as they were.` : "")); await reload();
+    toast(`Date changed for ${count(r.count, "item", "items")}` + (r.left ? `. ${num(r.left)} without a date left as they were.` : "")); changes++; await sync();
   };
   const form = h("form", {}, h("h1", {}, "Change date"), h("label", {}, h("span", {}, many ? "The earliest one was taken on" : "Taken on"), day),
     many && h("div", { class: "choice" }, h("label", {}, shift, " Move the others by the same number of days (the camera's clock was wrong)" + (undated ? `. ${num(undated)} without a date stay as they are.` : "")), h("label", {}, same, " Give all of them this day")),
@@ -271,10 +330,10 @@ function changeDate(sel) {
   form.onsubmit = act(async e => { e.preventDefault(); await save({ date: day.value, shift: shift.checked }); });
   dialog.replaceChildren(form); dialog.showModal();
 }
-function setAside(sel) {
-  const ids = sel.ids;
+function setAside(sel) {  // a few go at once, with Undo; many, and whole suggestions, only after a question
+  const ids = sel.ids, suggested = view.page === "tidy"; if (ids.length <= 20 && view.fresh) return act(putAside)(sel, suggested);
   dialog.replaceChildren(h("h1", {}, `Set aside ${count(ids.length, "item", "items")}?`), h("p", {}, "They leave your library and wait in quarantine. Nothing is deleted, and Undo in Care brings them back."),
-    h("div", { class: "end" }, h("button", { class: "btn", onclick: () => dialog.close() }, "Cancel"), h("button", { class: "main-btn", onclick: act(async () => { dialog.close(); await api("set_aside", { ...sel, suggested: view.page === "tidy" }); view.busy = false; closeViewer(); clearPicks(); poll(); }) }, "Set aside")));
+    h("div", { class: "end" }, h("button", { class: "btn", onclick: () => dialog.close() }, "Cancel"), h("button", { class: "main-btn", onclick: act(async () => { dialog.close(); if (view.fresh) return putAside(sel, suggested); await api("set_aside", { ...sel, suggested }); view.busy = false; closeViewer(); clearPicks(); poll(); }) }, "Set aside")));
   dialog.showModal();
 }
 function drawZoom() {
@@ -320,7 +379,7 @@ function openViewer(tl, pos, img) {
   shown = { tl, pos, from: document.activeElement };
   morph(img, () => { if (!shown) return; viewer.hidden = false; showItem(); }, frame);
 }
-function closeViewer() { if (!shown) return; const s = shown; shown = null; clearTimeout(idle); viewer.hidden = true; viewer.className = ""; viewer.replaceChildren(); if (s.dirty && lib) view.redraw?.(); s.tl.scrollToItem(s.pos); s.from?.focus?.({ preventScroll: true }); }
+function closeViewer() { if (!shown) return; const s = shown; shown = null; clearTimeout(idle); viewer.hidden = true; viewer.className = ""; viewer.replaceChildren(); s.tl.scrollToItem(s.pos); s.from?.focus?.({ preventScroll: true }); }
 function leaveViewer() {
   if (!shown || shown.leaving) return; shown.leaving = true; const { tl, pos } = shown, id = lib.id[tl.items[pos]];
   morph(shown.big ? null : frame(), closeViewer, () => view.tl?.lane.querySelector(`[data-id="${id}"] img`));
@@ -337,7 +396,7 @@ addEventListener("resize", () => shown && fit());
 const SOURCE = { exif: "saved by the camera", video: "saved in the video", filename: "from the file name", file: "from the file's time", manual: "set by you" };
 const bytes = n => n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1e3))} KB`;
 function showItem() {
-  const ix = shown.tl.items[shown.pos], id = lib.id[ix], v = lib.v[ix], video = lib.video[ix], sel = { ids: [id], lib: lib.version };
+  const ix = shown.tl.items[shown.pos], id = lib.id[ix], v = lib.v[ix], video = lib.video[ix], sel = { ids: [id], get lib() { return lib.version; } };
   const title = h("p", {}, lib.day[ix] ? dayName(lib.day[ix]) : "No date"), panel = h("aside", { "aria-label": "Details" });
   shown.ratio = 1; shown.zoom = null; shown.big = false; viewer.classList.toggle("open", details);
   const small = h("img", { src: thumb(id, v), alt: "", draggable: "false" }), full = video ? h("video", { src: `/file/${id}?v=${v}`, controls: true, autoplay: true }) : h("img", { src: `/file/${id}?v=${v}`, alt: "", class: "full", draggable: "false" });
@@ -397,15 +456,21 @@ function filters(redraw) {
   tools.replaceChildren(choose("Kind", "kind", [["", "Photos and videos"], ["0", "Photos"], ["1", "Videos"], ["favorite", "Favourites"], ["hidden", "Hidden"]]),
     choose("Taken with", "camera", [["", "Every camera"], ...cams.map(([c]) => [c, c])]));
 }
-function showTimeline(items, title, sub, cover, opts = {}) {  // opts.plain: show exactly these, without the filters
+function showTimeline(from, title, sub, cover, opts = {}) {  // from: gives the items; opts.plain: show exactly these, without the filters; opts.fresh: asks the server again which ones
+  let items = from();
+  const pick = () => opts.plain ? items.filter(i => !lib.gone?.has(lib.id[i]) && (opts.hidden || !lib.hidden[i])) : select(items), line = list => sub && `${sub}  ·  ${count(list.length, "item", "items")}`;
   const draw = () => {
     view?.tl?.destroy();
-    const list = opts.plain ? items.filter(i => opts.hidden || !lib.hidden[i]) : select(items);
-    if (list.length) view.tl = new Timeline(list, title, sub && `${sub}  ·  ${count(list.length, "item", "items")}`, cover, opts);
+    const list = pick(); if (!list.length) closeViewer();
+    if (list.length) view.tl = new Timeline(list, title, line(list), cover, opts);
     else { view.tl = null; main.replaceChildren(h("div", { class: "page" }, title && h("h1", {}, title), h("p", { class: "dim" }, items.length ? "Nothing matches this filter." : "No photos here yet."))); }
     drawZoom();
   };
-  view.redraw = () => { const y = main.scrollTop; draw(); main.scrollTop = y; };
+  view.redraw = () => {
+    items = from(); const list = pick(), y = main.scrollTop;
+    if (view.tl && list.length) { view.tl.sub = line(list); view.tl.swap(list); drawZoom(); } else { draw(); main.scrollTop = y; }
+  };
+  view.fresh = async () => opts.fresh?.();
   if (!opts.plain) filters(() => { clearPicks(); draw(); });
   draw(); main.scrollTop = 0;
 }
@@ -413,13 +478,14 @@ const draw = {
   async periods(id) {
     const home = view, d = await api("periods"); if (view !== home) return;
     const today = d.today.slice(0, 12); periodList = d.periods;
+    if (!id && reloading) periodList.forEach(p => { const was = covers[p.id]; if (was && !p.fixed) { p.cover = was.cover; p.v = was.v; } });  // only a job ended, nobody came back
     if (!id) covers = Object.fromEntries(periodList.map(p => [p.id, p]));
     if (id) {
       const p = periodList.find(p => p.id === +id); if (!p) return go("periods");
       view.period = p.id; await load(); if (view !== home) return;
       const end = p.last_day || "9999", was = covers[p.id], at = was && !p.fixed ? lib.id.indexOf(was.cover) : -1;
       if (at >= 0 && lib.v[at] === was.v && !lib.hidden[at]) { p.cover = was.cover; p.v = was.v; }  // opens with the picture that was clicked
-      return showTimeline(all().filter(i => lib.day[i] && lib.day[i] >= p.first_day && lib.day[i] <= end), p.name, span(p), p.cover && { id: p.cover, v: p.v });
+      return showTimeline(() => all().filter(i => lib.day[i] && lib.day[i] >= p.first_day && lib.day[i] <= end), p.name, span(p), p.cover && { id: p.cover, v: p.v });
     }
     const over = (name, sub) => h("div", { class: "over" }, h("b", {}, name), h("span", {}, sub));
     const card = (p, big) => h("div", { class: big ? "card hero" : "card" }, h("button", { onclick: () => go("periods", p.id) },
@@ -440,16 +506,16 @@ const draw = {
   },
   async day(day) {
     const home = view; await load(); if (view !== home) return; const ago = new Date().getFullYear() - +day.slice(0, 4);
-    showTimeline(all().filter(i => lib.day[i] === day), dayName(day), ago > 0 ? count(ago, "year ago", "years ago") : "This year");
+    showTimeline(() => all().filter(i => lib.day[i] === day), dayName(day), ago > 0 ? count(ago, "year ago", "years ago") : "This year");
   },
-  async photos() { const home = view; await load(); if (view === home) showTimeline(all()); },
+  async photos() { const home = view; await load(); if (view === home) showTimeline(all); },
   async people(id) {
     const home = view;
     if (id) {
       const p = await api(`person?id=${id}`); await load(); if (view !== home) return;
-      const want = new Set(p.files);
-      const mine = all().filter(i => want.has(lib.id[i])), days = mine.map(i => lib.day[i]).filter(Boolean), c = mine.find(i => !lib.hidden[i] && lib.day[i]) ?? mine[0];
-      showTimeline(mine, p.name, days.length ? `${monthName(days.at(-1))} – ${monthName(days[0])}` : "In these photos", c !== undefined && { id: lib.id[c], v: lib.v[c] });
+      let want = new Set(p.files); const own = () => all().filter(i => want.has(lib.id[i]));
+      const mine = own(), days = mine.map(i => lib.day[i]).filter(Boolean), c = mine.find(i => !lib.hidden[i] && lib.day[i]) ?? mine[0];
+      showTimeline(own, p.name, days.length ? `${monthName(days.at(-1))} – ${monthName(days[0])}` : "In these photos", c !== undefined && { id: lib.id[c], v: lib.v[c] }, { fresh: async () => { const r = await api(`person?id=${id}`); return () => { want = new Set(r.files); }; } });
       tools.prepend(h("button", { class: "btn", onclick: () => renamePerson(p) }, "Names"), h("button", { class: "btn", onclick: act(() => showFaces(p)) }, "Faces"),
         h("button", { class: "btn", onclick: act(async () => { await api("hide_person", { id: p.id, hidden: !p.hidden }); toast(p.hidden ? `${p.name} is back` : `${p.name} is hidden. The photos stay.`); go("people"); }) }, p.hidden ? "Show again" : "Hide"));
       return;
@@ -625,10 +691,10 @@ function outcome(j) {
 }
 let soon = 0;
 function refreshSoon() {  // show what a job changed, but never while someone is looking at a photo, selecting or typing
-  const quiet = () => viewer.hidden && !view?.busy && !dialog.open && !picked.size && !(document.activeElement?.tagName === "INPUT" && document.activeElement.value && document.activeElement.type !== "range");
+  const quiet = () => viewer.hidden && !view?.busy && !dialog.open && !picked.size && !asides.length && !(document.activeElement?.tagName === "INPUT" && document.activeElement.value && document.activeElement.type !== "range");
   clearInterval(soon);
-  if (quiet()) return reload();
-  soon = setInterval(() => { if (quiet()) { clearInterval(soon); reload(); } }, 700);
+  if (quiet()) return act(sync)();
+  soon = setInterval(() => { if (quiet()) { clearInterval(soon); act(sync)(); } }, 700);
 }
 let polling = false, told = -1;  // told: the last job whose outcome was shown
 async function poll() {

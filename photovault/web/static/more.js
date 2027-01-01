@@ -4,6 +4,7 @@ const positions = () => new Map(lib.id.map((id, i) => [id, i]));
 
 /* ---------- search ---------- */
 let turn = 0;
+const these = ids => { const first = positions(), v = new Map(ids.map(i => [i, lib.v[first.get(i)]])); return () => { const at = positions(); return ids.filter(i => at.has(i) && lib.v[at.get(i)] === v.get(i)).map(i => at.get(i)); }; };  // the same files, also in a newer list
 draw.search = async start => {
   const here = view; await load(); if (view !== here) return;
   const input = h("input", { type: "search", id: "q", placeholder: "Beach with Sam, summer 2023", "aria-label": "Search your photos", autocomplete: "off", spellcheck: "false" });
@@ -21,12 +22,13 @@ draw.search = async start => {
     history.replaceState(null, "", "#search" + (text ? "/" + encodeURIComponent(text) : ""));
     if (!text) { chips.replaceChildren(); return empty(); }
     const r = await api("search?q=" + encodeURIComponent(text)); if (my !== turn || view !== home) return;
-    const at = positions(), items = r.ids.map(i => at.get(i)).filter(i => i !== undefined);
+    const found = ids => { const at = positions(); return ids.map(i => at.get(i)).filter(i => i !== undefined); }, items = found(r.ids);
     const drop = c => h("button", { type: "button", title: "Remove", onclick: () => { input.value = input.value.replace(c.text, " ").replace(/\s+/g, " ").trim(); run(); input.focus(); } }, c.text, icon("close"));
     chips.replaceChildren(...r.understood.map(drop), h("span", {}, count(items.length, "result", "results") + (r.pending ? ", still comparing the pictures" : r.rest && !r.semantic ? ", by words only" : "")));
     if (viewer.hidden && !picked.size) {
       const y = main.scrollTop, same = view.asked === text; view.asked = text;
-      showTimeline(items, null, null, null, { plain: true, flat: !!r.rest, top: 150 }); if (same) main.scrollTop = y;
+      let ids = r.ids; const fresh = async () => { const r = await api("search?q=" + encodeURIComponent(text)); return () => { ids = r.ids; }; };
+      showTimeline(() => found(ids), null, null, null, { plain: true, flat: !!r.rest, top: 150, fresh }); if (same) main.scrollTop = y;
       if (!items.length) main.replaceChildren(h("div", { class: "page hints" }, h("p", { class: "dim" }, r.pending ? "Comparing the pictures. The first search takes a moment." : "Nothing found. Try fewer or other words.")));
     }
     if (r.pending) setTimeout(() => { if (my === turn && view === home) run().catch(() => {}); }, 1000);
@@ -52,9 +54,9 @@ draw.map = async () => {
 };
 draw.spot = async () => {
   const here = view; await load(); if (view !== here) return; if (!there || there.lib !== lib.version) return go("map");
-  const at = positions(), items = there.ids.map(i => at.get(i)).filter(i => i !== undefined), days = items.map(i => lib.day[i]).filter(Boolean).sort();
+  const at = positions(), items = there.ids.map(i => at.get(i)).filter(i => i !== undefined), from = these(there.ids), days = items.map(i => lib.day[i]).filter(Boolean).sort();
   const c = items.find(i => !lib.hidden[i] && !lib.video[i]) ?? items[0];
-  showTimeline(items, there.name, days.length ? `${monthName(days[0])} – ${monthName(days.at(-1))}` : "", c !== undefined && { id: lib.id[c], v: lib.v[c] });
+  showTimeline(from, there.name, days.length ? `${monthName(days[0])} – ${monthName(days.at(-1))}` : "", c !== undefined && { id: lib.id[c], v: lib.v[c] }, { fresh: async () => () => { there.lib = lib.version; } });
   tools.prepend(h("button", { class: "btn", onclick: () => history.back() }, "Back to the map"));
 };
 
@@ -74,8 +76,8 @@ draw.tidy = async kind => {
   if (kind === "series") return series(d.series, at);
   const k = d.kinds.find(k => k.kind === kind);
   if (k) {
-    view.keep = true; const items = k.ids.map(i => at.get(i)).filter(i => i !== undefined);
-    showTimeline(items, k.title, k.why, null, { plain: true }); tools.replaceChildren(h("button", { class: "btn", onclick: () => go("tidy") }, "All suggestions")); return;
+    view.keep = true; const kept = new Set(), from = these(k.ids); view.forget = ids => ids.forEach(i => kept.add(i));
+    showTimeline(() => from().filter(i => !kept.has(lib.id[i])), k.title, k.why, null, { plain: true }); tools.replaceChildren(h("button", { class: "btn", onclick: () => go("tidy") }, "All suggestions")); return;
   }
   tools.replaceChildren(again());
   const card = (id, title, sub, to) => { const i = at.get(id); return h("div", { class: "card" }, h("button", { onclick: () => go("tidy", to) }, i !== undefined && h("img", { src: thumb(id, lib.v[i], "m"), alt: "" }), h("div", { class: "over" }, h("b", {}, title), h("span", {}, sub)))); };
@@ -85,7 +87,7 @@ draw.tidy = async kind => {
       ...d.kinds.map(k => card(k.ids[0], k.title, count(k.ids.length, "item", "items"), k.kind)))));
 };
 function series(list, at) {
-  const page = 30, going = new Set(), version = lib.version, shots = h("div", { class: "page wide" }), decide = h("div", { id: "decide" }), shows = new Map();
+  const page = 30, start = reloading ? series.far || page : page, going = new Set(), version = lib.version, shots = h("div", { class: "page wide" }), decide = h("div", { id: "decide" }), shows = new Map();
   const later = () => { decide.replaceChildren(h("button", { class: "main-btn", disabled: !going.size, onclick: () => setAside({ ids: [...going], lib: version }) }, `Set aside ${count(going.size, "photo", "photos")}`)); decide.hidden = !list.length; };
   const block = s => {
     const ids = s.ids, sec = h("section", { class: "same" });
@@ -102,7 +104,7 @@ function series(list, at) {
   };
   view.redraw = () => { for (const [i, show] of shows) if (lib.favorite[at.get(i)] && going.delete(i)) show(); later(); };  // a favourite stays
   let shownTo = 0;
-  const more = () => { more.btn?.remove(); shots.append(...list.slice(shownTo, shownTo += page).map(block)); if (shownTo < list.length) shots.append(more.btn = h("button", { class: "btn", onclick: () => { more(); } }, `Show more (${num(list.length - shownTo)} left)`)); later(); };
+  const more = () => { more.btn?.remove(); shots.append(...list.slice(shownTo, shownTo += shownTo ? page : start).map(block)); series.far = shownTo; if (shownTo < list.length) shots.append(more.btn = h("button", { class: "btn", onclick: () => { more(); } }, `Show more (${num(list.length - shownTo)} left)`)); later(); };
   shots.append(h("h1", {}, "Near-identical photos"), h("p", { class: "dim" }, "The suggested best one stays. It is chosen by sharpness, light and size only, so look at the faces yourself. Click a photo to change your mind."));
   tools.replaceChildren(h("button", { class: "btn", onclick: () => go("tidy") }, "All suggestions")); main.replaceChildren(shots, decide); where("Photo Vault"); more();
 }
