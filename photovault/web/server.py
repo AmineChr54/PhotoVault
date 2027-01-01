@@ -182,7 +182,7 @@ class App:
             raise LookupError("not found")
         keys = ("id", "name", "path", "size", "kind", "camera", "width", "height", "date_taken", "date_src")
         return {**{k: r[k] for k in keys}, "exists": os.path.exists(r["path"]), "caption": marks.caption(self.conn, r["id"]),
-                "people": people.in_photo(self.ai, r["path"]), "speech": speech.available(),
+                "people": people.in_photo(self.ai, r["path"]), "faces": people.faces_in(self.ai, r["path"]), "speech": speech.available(),
                 "place": self._place(r["id"]), "editable": r["kind"] == "image" and edits.editable(r["path"])}
 
     def _place(self, file_id):
@@ -335,6 +335,10 @@ class App:
         pid, n = people.name_group(self.ai, int(b["cluster"]), name, self._faces(b.get("without") or []))
         who = self.ai.execute("SELECT name FROM person WHERE id=?", (pid,)).fetchone()
         return {"faces": n, "name": who["name"]}
+
+    def this_is(self, b):
+        """Who one face in a photo is. Without a name: hide them."""
+        return people.this_is(self.ai, int(b["face"]), None if b.get("hide") is True else str(b.get("name") or ""))
 
     def hide_group(self, b):
         return {"id": people.hide_cluster(self.ai, int(b["cluster"]))}
@@ -638,7 +642,7 @@ class App:
 
 GET = {"timeline", "periods", "item", "care", "job", "people", "person", "group", "notes", "search", "hints", "map", "suggestions", "light", "phone"}
 POST = {"save_period", "remove_period", "cover", "reveal", "scan", "backup", "undo", "cancel", "classic",
-        "name_group", "take_out", "hide_group", "hide_person", "rename_person", "send_note", "remove_note",
+        "name_group", "this_is", "take_out", "hide_group", "hide_person", "rename_person", "send_note", "remove_note",
         "mark", "set_date", "set_aside", "copy_to", "caption", "find_suggestions", "keep", "auto_edit",
         "save_edit", "say", "find_originals", "lighten",
         "add_drive", "phone_look", "phone_copy", "phone_clearable", "phone_clear", "catch_up"}

@@ -230,15 +230,19 @@ def persons(conn, hidden=False):
         (int(hidden),))]
 
 
+def _hidden_person(conn) -> int:
+    n = conn.execute("SELECT COALESCE(MAX(id),0)+1 FROM person").fetchone()[0]
+    while conn.execute("SELECT 1 FROM person WHERE name=?", (f"Hidden {n}",)).fetchone():
+        n += 1
+    return conn.execute("INSERT INTO person(name, hidden) VALUES (?,1)", (f"Hidden {n}",)).lastrowid
+
+
 @_whole
 def hide_cluster(conn, cluster: int) -> int:
     """Hide the person behind an unnamed group. They are kept as a hidden person (not just dropped), so a later
     scan recognises new faces of them and those stay hidden too. Returns the person id."""
     _unnamed(conn, cluster)
-    n = conn.execute("SELECT COALESCE(MAX(id),0)+1 FROM person").fetchone()[0]
-    while conn.execute("SELECT 1 FROM person WHERE name=?", (f"Hidden {n}",)).fetchone():
-        n += 1
-    pid = conn.execute("INSERT INTO person(name, hidden) VALUES (?,1)", (f"Hidden {n}",)).lastrowid
+    pid = _hidden_person(conn)
     conn.execute("UPDATE face SET person_id=?, manual=1 WHERE cluster=? AND person_id IS NULL AND rejected=0", (pid, cluster))
     conn.commit()
     return pid
@@ -268,6 +272,77 @@ def in_photo(conn, path: str) -> list:
     return [dict(r) for r in conn.execute(
         "SELECT DISTINCT p.id, p.name FROM seen s JOIN face f ON f.hash=s.hash JOIN person p ON p.id=f.person_id "
         "WHERE s.path=? AND f.rejected=0 AND p.hidden=0 ORDER BY p.name", (path,))]
+
+
+def faces_in(conn, path: str) -> list | None:
+    """Every face in one photo, from left to right: {id, person, name, hidden}. None if it was not scanned yet. Hidden people
+    have no name here."""
+    seen = conn.execute("SELECT hash FROM seen WHERE path=?", (path,)).fetchone()
+    return seen and [{"id": r["id"], "person": r["person_id"], "name": None if r["hidden"] else r["name"], "hidden": bool(r["hidden"])}
+                     for r in conn.execute("SELECT f.id, f.person_id, p.name, p.hidden FROM face f LEFT JOIN person p ON p.id=f.person_id "
+                                           "WHERE f.hash=? AND f.rejected=0 ORDER BY f.x1, f.id", (seen["hash"],))]
+
+
+@_whole
+def this_is(conn, face_id: int, name=None) -> dict:
+    """Name the person behind one face, or hide them if there is no name. The rest of an unnamed group comes along, and so do
+    faces nobody named by hand that look more like this one than like the person they were given to.
+    Returns {"person", "name", "faces": how many, "more": how many of them were found by likeness}."""
+    _write(conn)
+    face = conn.execute("SELECT * FROM face WHERE id=? AND rejected=0", (face_id,)).fetchone()
+    if not face:
+        raise ValueError("The faces have changed. Open the photo again")
+    pid, old = _hidden_person(conn) if name is None else _typed(conn, name), face["person_id"]
+    ids = [face_id]
+    if old == pid:
+        conn.execute("UPDATE face SET manual=1 WHERE id=?", (face_id,))
+    else:
+        if old is None and (face["cluster"] if face["cluster"] is not None else -1) >= 0:
+            ids += [r["id"] for r in conn.execute("SELECT id FROM face WHERE cluster=? AND person_id IS NULL AND rejected=0 AND id<>? "
+                                                  "AND id NOT IN (SELECT face_id FROM not_person WHERE person_id=?)", (face["cluster"], face_id, pid))]
+        if old is not None:
+            conn.execute("INSERT OR IGNORE INTO not_person(face_id, person_id) VALUES (?,?)", (face_id, old))
+        conn.execute("DELETE FROM not_person WHERE face_id=? AND person_id=?", (face_id, pid))
+        conn.executemany("UPDATE face SET person_id=?, manual=1 WHERE id=?", [(pid, i) for i in ids])
+    more = _alike(conn, pid, ids)
+    conn.executemany("UPDATE face SET person_id=?, manual=0 WHERE id=?", [(pid, i) for i in more])
+    who = conn.execute("SELECT name FROM person WHERE id=?", (pid,)).fetchone()["name"]
+    return {"person": pid, "name": who, "faces": len(ids) + len(more), "more": len(more)}
+
+
+def _alike(conn, pid, ids) -> list:
+    """Faces that look like these and that nobody named by hand, at most one in a photo."""
+    try:
+        import numpy as np
+    except ImportError:
+        return []
+    def unit(x):
+        return x / (np.linalg.norm(x, axis=1, keepdims=True) + 1e-9)
+    mine = ",".join(map(str, map(int, ids)))
+    _, ref = _load_faces(conn, f"id IN ({mine})")
+    free, x = _load_faces(conn, f"id NOT IN ({mine}) AND (person_id IS NULL OR (manual=0 AND person_id<>{int(pid)})) "
+                                f"AND id NOT IN (SELECT face_id FROM not_person WHERE person_id={int(pid)})")
+    if not free:
+        return []
+    x, near = unit(x), {}
+    sure = (x @ unit(ref).T).max(1)
+    info = {r["id"]: r for r in conn.execute("SELECT id, hash, person_id FROM face")}
+    taken = {r["hash"] for r in conn.execute("SELECT hash FROM face WHERE person_id=? AND rejected=0", (pid,))}
+    for k in np.argsort(-sure):
+        if sure[k] < ASSIGN_THRESHOLD:
+            break
+        r = info[free[k]]
+        if r["hash"] in taken:
+            continue
+        owner = r["person_id"]
+        if owner is not None:  # given to somebody by likeness: only if this one is clearly closer than what was named by hand
+            if owner not in near:
+                near[owner] = unit(_load_faces(conn, f"person_id={owner} AND manual=1")[1])
+            if len(near[owner]) and float((near[owner] @ x[k]).max()) + .05 > sure[k]:
+                continue
+        taken.add(r["hash"])
+        near.setdefault(None, []).append(free[k])
+    return near.get(None, [])
 
 
 def person_faces(conn, pid: int, limit=8):

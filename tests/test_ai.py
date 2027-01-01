@@ -204,6 +204,47 @@ def test_what_is_typed_for_a_group(conn):
     assert conn.execute("SELECT person_id FROM face WHERE cluster=7").fetchone()[0] is None and not conn.in_transaction
 
 
+def test_one_face_in_a_photo(conn):
+    a, b = unit(1, 0, 0), unit(0, 1, 0)
+    near = unit(.9, .3, 0)
+    for n in "pqrstuv":
+        add_photo(conn, n, unit(1, 0))
+        conn.execute("INSERT INTO seen(path,size,mtime,hash) VALUES (?,1,1,?)", (n + ".jpg", n))
+    friend = people.person_id(conn, "Friend")
+    first, twin = add_face(conn, "p", a, cluster=-1), add_face(conn, "p", near)
+    loose, wrong = add_face(conn, "q", near, cluster=-1), add_face(conn, "r", a, person_id=friend)
+    sure, own = add_face(conn, "s", a, person_id=friend), add_face(conn, "t", b, person_id=friend)
+    auto = add_face(conn, "u", b, person_id=friend)
+    no = add_face(conn, "v", a)
+    conn.execute("UPDATE face SET manual=1 WHERE id IN (?,?)", (sure, own))
+    conn.execute("UPDATE face SET manual=1, emb=? WHERE id=?", (store.vec_to_blob(unit(.5, .8, 0), np.float32), sure))
+    conn.commit()
+    assert people.faces_in(conn, "nowhere.jpg") is None
+    assert [(f["id"], f["name"]) for f in people.faces_in(conn, "r.jpg")] == [(wrong, "Friend")]
+    r = people.this_is(conn, first)  # hide
+    assert (r["faces"], r["more"]) == (4, 3)  # q and v, and r, which the app had given to the friend by mistake
+    owner = dict(conn.execute("SELECT id, person_id FROM face").fetchall())
+    assert {owner[i] for i in (first, loose, wrong, no)} == {r["person"]} and owner[twin] is None  # two people in one photo
+    assert {owner[i] for i in (sure, own, auto)} == {friend}  # named by hand, or closer to the friend
+    assert [(f["name"], f["hidden"]) for f in people.faces_in(conn, "p.jpg")] == [(None, True), (None, False)]
+    s = people.this_is(conn, no, "Lena, Lenny")  # somebody else after all, and never back to the hidden one
+    assert s["name"] == "Lena" and people.also_called(conn, s["person"]) == ["Lenny"]
+    assert conn.execute("SELECT person_id FROM not_person WHERE face_id=?", (no,)).fetchone()[0] == r["person"]
+    assert conn.execute("SELECT person_id FROM face WHERE id=?", (first,)).fetchone()[0] == r["person"]
+    for bad in ((9999, None), (first, " ")):
+        with pytest.raises(ValueError):
+            people.this_is(conn, *bad)
+    assert not conn.in_transaction
+
+
+def test_this_is_takes_the_group_along(conn):
+    for n in "pqr":
+        add_photo(conn, n, unit(1, 0))
+    ids = [add_face(conn, n, v, cluster=7) for n, v in zip("pqr", (unit(1, 0, 0), unit(0, 1, 0), unit(0, 0, 1)))]
+    r = people.this_is(conn, ids[0], "Anna")
+    assert (r["faces"], r["more"]) == (3, 0) and conn.execute("SELECT COUNT(*) FROM face WHERE manual=1").fetchone()[0] == 3
+
+
 def test_reject_cluster_spares_named(conn):
     add_photo(conn, "a", unit(1, 0))
     pid = people.person_id(conn, "X")

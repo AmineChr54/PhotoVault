@@ -4,6 +4,7 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 
 ## Unreleased
 ### Added
+- Faces in a photo (#61): the details of a photo show every face in it. Click one to name or hide that person, or to say that it is somebody else. Faces that look the same come along.
 - Map (#59): countries and towns where you took photos have their own colour, with a count of places and countries.
 - People (#59): type nicknames after a comma when you name somebody. "Forgot" keeps a group as its own person until the name comes back to you.
 - People (#54): click a group to see all its faces and take out the ones that are somebody else, also later under Faces. Matching does not put them back; only joining people in an older version forgets that. "Show more" brings up every group, not only the largest.
