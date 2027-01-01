@@ -153,3 +153,11 @@ figure b { position: absolute; left: 12px; top: 12px; padding: 4px 12px; border-
 
 /* phone */
 .main-btn.big { padding: 15px 34px; font-size: 17px; margin: 14px 0 10px; } .btn.leave { text-decoration: line-through; opacity: .6; } .phone .rows svg { width: 22px; height: 22px; color: var(--accent); } dialog select { width: 100%; margin-bottom: 12px; }
+
+/* is this them? */
+.teach { display: flex; align-items: center; gap: 20px; padding: 16px 20px; margin-bottom: 26px; border-radius: 18px; background: var(--raised); } .teach > div { flex: 1; } .teach p { margin: 3px 0 0; color: var(--dim); font-size: 14px; }
+.ask { min-height: 100%; box-sizing: border-box; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px; padding: 84px 24px 110px; text-align: center; } .ask h1 { margin: 0; font-size: 30px; letter-spacing: -.02em; } .ask p { margin: 0; max-width: 560px; }
+.ask .look { display: flex; align-items: center; justify-content: center; gap: 26px; } .ask .look .big { width: clamp(150px, 26vh, 250px); height: clamp(150px, 26vh, 250px); margin: 0; flex: none; } .ask .whole { max-width: min(46vw, 620px); max-height: 44vh; border-radius: 14px; }
+.ask .like, .ask .far { display: flex; align-items: center; justify-content: center; gap: 10px; font-size: 14px; } .ask .round { width: 62px; height: 62px; } .ask .two { display: flex; flex-wrap: wrap; justify-content: center; gap: 46px; } .ask .two .strip { display: flex; gap: 8px; margin-bottom: 10px; } .ask .two .round { width: 92px; height: 92px; }
+.ask .answers { display: flex; gap: 12px; } .ask .answers button { min-width: 128px; padding: 13px 22px; font-size: 16px; } .ask kbd { margin-left: 9px; font: inherit; font-size: 12px; opacity: .6; }
+@media (max-width: 760px) { .ask .look { flex-direction: column; } .ask .whole { max-width: 86vw; max-height: 30vh; } .ask .answers button { min-width: 92px; padding: 13px 14px; } .ask kbd { display: none; } }

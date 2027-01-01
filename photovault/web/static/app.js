@@ -270,6 +270,7 @@ function drawPicks() {
   bar.replaceChildren(h("b", {}, `${num(ids.length)} selected`),
     b("heart", fav ? "Not a favourite" : "Favourite", () => setMark(sel, "favorite", !fav)), b(hid ? "show" : "hide", hid ? "Show again" : "Hide", () => setMark(sel, "hidden", !hid)),
     b("date", "Change date", () => changeDate(sel)), b("copy", "Copy to folder", async () => { const r = await api("copy_to", sel); if (!r.cancelled) { clearPicks(); poll(); } }),
+    view.person ? b("people", `Not ${view.person.name}`, () => somebodyElse(view.person, sel)) : "",
     b("aside", "Set aside", () => setAside(sel)), view.keep ? b("heart", "Keep, don't suggest", async () => { await api("keep", sel); view.forget(ids); clearPicks(); view.redraw(); }) : "", b("close", "Cancel", clearPicks));
 }
 let changes = 0;  // what the page changed by itself: a list that was asked for before that is out of date
@@ -435,7 +436,7 @@ function showItem() {
     panel.replaceChildren(h("h2", {}, dated ? dayName(r.date_taken) : "No date"), h("p", { class: "dim" }, dated ? `${day.toLocaleDateString("en", { weekday: "long" })}, ${r.date_taken.slice(11, 16)}, ${SOURCE[r.date_src] || ""}` : "Only the file's own time is known, and that is often wrong."),
       h("div", { class: "line" }, h("button", { class: "btn", onclick: () => changeDate(sel) }, "Change date"), h("button", { class: "btn", onclick: act(() => writeFeedback(sel)) }, "Something is wrong")), h("div", { class: "say" }, note, r.speech ? speakInto(note) : ""),
       ...(r.people.length ? [h("div", { class: "chips" }, ...r.people.map(p => h("button", { onclick: () => go("people", p.id) }, p.name)))] : []),
-      ...(r.faces?.length ? [h("h3", {}, r.faces.length > 1 ? "Faces in this photo" : "Face in this photo"), h("div", { class: "who" }, ...r.faces.map(f => h("button", { onclick: () => whoIs(f, facts) }, h("span", { class: "round" }, h("img", { src: `/face/${f.id}`, alt: "", onerror: e => e.target.remove() })), h("span", {}, f.hidden ? "Hidden" : { stranger: "Unknown", nobody: "No person" }[f.kind] || f.name || "Who?"))))]
+      ...(r.faces?.length ? [h("h3", {}, r.faces.length > 1 ? "Faces in this photo" : "Face in this photo"), h("div", { class: "who" }, ...r.faces.map(f => h("button", { onclick: () => whoIs(f, facts) }, h("span", { class: "round" }, h("img", { src: `/face/${f.id}`, alt: "", onerror: e => e.target.remove() })), h("span", {}, f.hidden ? "Hidden" : { stranger: "Unknown", nobody: "No person", unclear: "Can't tell" }[f.kind] || f.name || "Who?"))))]
         : r.faces || video ? [] : [h("p", { class: "dim" }, "Not searched for faces yet.")]),
       h("dl", {}, fact("Place", r.place), fact("Camera", r.camera), fact("Size", [r.width && r.height && `${num(r.width)} × ${num(r.height)}`, bytes(r.size)].filter(Boolean).join(", ")), fact("File", r.name), fact("Folder", r.path.slice(0, -r.name.length - 1))));
   }).catch(() => {});
@@ -452,7 +453,7 @@ function whoIs(f, done) {  // one face in a photo: name them, hide them, or say 
     f.name && !lost ? h("p", { class: "dim" }, "If it is somebody else, type the right name or press Other. Only this face and ones like it change.") : null, names, name,
     h("div", { class: "end" }, f.person && h("button", { type: "button", class: "btn left", onclick: () => { dialog.close(); go("people", f.person); } }, "All photos"),
       h("button", { type: "button", class: "btn", onclick: () => dialog.close() }, "Cancel"),
-      f.hidden ? h("button", { type: "button", class: "btn", onclick: run(async () => { await api("hide_person", { id: f.person, hidden: false }); return "Shown again"; }) }, "Show again") : h("button", { type: "button", class: "btn", "aria-haspopup": "menu", onclick: e => menu(e.currentTarget, [!lost && ["I forgot the name", run(forgot)], f.kind !== "stranger" && ["I don't know this person", run(label("stranger"))], f.kind !== "nobody" && ["Not a real person, or too blurry", run(label("nobody"))], ["Hide, not in memories", run(hide)]]) }, "Other"), h("button", { class: "main-btn" }, "Save")));
+      f.hidden ? h("button", { type: "button", class: "btn", onclick: run(async () => { await api("hide_person", { id: f.person, hidden: false }); return "Shown again"; }) }, "Show again") : h("button", { type: "button", class: "btn", "aria-haspopup": "menu", onclick: e => menu(e.currentTarget, [!lost && ["I forgot the name", run(forgot)], f.kind !== "stranger" && ["I don't know this person", run(label("stranger"))], f.kind !== "nobody" && ["Not a real person", run(label("nobody"))], f.kind !== "unclear" && ["I can't tell from the picture", run(label("unclear"))], ["Hide, not in memories", run(hide)]]) }, "Other"), h("button", { class: "main-btn" }, "Save")));
   form.onsubmit = e => { e.preventDefault(); run(save)(); };
   dialog.replaceChildren(form); dialog.showModal(); name.focus(); name.select();
   api("people?show=1").then(d => names.replaceChildren(...d.people.map(p => h("option", { value: p.name })))).catch(() => {});
@@ -543,7 +544,8 @@ const draw = {
       let want = new Set(p.files); const own = () => all().filter(i => want.has(lib.id[i]));
       const mine = own(), days = mine.map(i => lib.day[i]).filter(Boolean), c = mine.find(i => !lib.hidden[i] && lib.day[i]) ?? mine[0];
       showTimeline(own, p.name, days.length ? `${monthName(days.at(-1))} – ${monthName(days[0])}` : "In these photos", c !== undefined && { id: lib.id[c], v: lib.v[c] }, { fresh: async () => { const r = await api(`person?id=${id}`); return () => { want = new Set(r.files); }; } });
-      tools.prepend(h("button", { class: "btn", onclick: () => renamePerson(p) }, "Names"), h("button", { class: "btn", onclick: act(() => showFaces(p)) }, "Faces"),
+      view.person = p;
+      tools.prepend(p.questions ? h("button", { class: "btn", onclick: () => go("ask", p.id) }, `Is this ${p.name}? (${num(p.questions)})`) : "", h("button", { class: "btn", onclick: () => renamePerson(p) }, "Names"), h("button", { class: "btn", onclick: act(() => showFaces(p)) }, "Faces"),
         h("button", { class: "btn", onclick: act(async () => { await api("hide_person", { id: p.id, hidden: !p.hidden }); toast(p.hidden ? `${p.name} is back` : `${p.name} is hidden. The photos stay.`); go("people"); }) }, p.hidden ? "Show again" : "Hide"),
         p.kind || /^(Hidden|Forgot) \d+$/.test(p.name) ? h("button", { class: "btn", onclick: act(async () => { await api("ask_again", { people: [{ id: p.id, name: p.name }] }); go("people"); toast("Back under Who is this?"); }) }, "Ask me again") : "");
       return;
@@ -559,7 +561,8 @@ const draw = {
         h("button", { class: "btn" }, "Save"), h("button", { type: "button", class: "btn", "aria-haspopup": "menu", onclick: e => menu(e.currentTarget, [
           ["I forgot the name", async () => { const r = await api("name_group", { cluster: g.cluster, name: "forgot" }); done(`Saved as ${r.name}. Rename it when it comes back to you.`); }],
           ["I don't know this person", async () => { await api("label_group", { cluster: g.cluster, label: "stranger" }); done("Saved. You won't be asked again."); }],
-          ["Not a real person, or too blurry", async () => { await api("label_group", { cluster: g.cluster, label: "nobody" }); done("Saved. You won't be asked again."); }],
+          ["Not a real person", async () => { await api("label_group", { cluster: g.cluster, label: "nobody" }); done("Saved. You won't be asked again."); }],
+          ["I can't tell from the picture", async () => { await api("label_group", { cluster: g.cluster, label: "unclear" }); done("Saved. You won't be asked again."); }],
           ["Hide, not in memories", async () => { await api("hide_group", { cluster: g.cluster }); done("Hidden. You can bring them back below."); }]]) }, "Other")));
       box.onsubmit = act(async e => { e.preventDefault(); const r = await api("name_group", { cluster: g.cluster, name: input.value.trim() }); done(`${r.name}: ${count(r.faces, "face", "faces")} saved`); });
       return box;
@@ -567,14 +570,16 @@ const draw = {
     const card = p => h("button", { class: "person", onclick: () => go("people", p.id) }, face(p.face), h("b", {}, p.name), h("span", { class: "dim" }, count(p.photos, "photo", "photos")));
     tools.replaceChildren(h("button", { class: "btn", onclick: () => go("family") }, "Family tree")); d.people = d.people.filter(p => p.photos);  // without photos: only in the tree
     const missing = d.photos - d.scanned, lost = d.people.filter(p => /^Forgot \d+$/.test(p.name)), known = d.people.filter(p => !lost.includes(p));
+    if (d.behind >= 20) api("learn", {}).then(r => { if (r.busy || r.little || view !== home) return; toast(learned(r)); if (!/INPUT/.test(document.activeElement?.tagName) && !dialog.open) { const y = main.scrollTop; draw.people().then(() => main.scrollTop = y); } }).catch(() => {});
     main.replaceChildren(h("div", { class: "page" }, names,
+      d.questions || d.same ? h("div", { class: "teach" }, h("div", {}, h("b", {}, "Help me recognise people"), h("p", {}, [d.questions && `${count(d.questions, "face looks", "faces look")} like somebody you know`, d.same && `${count(d.same, "pair", "pairs")} may be the same person`].filter(Boolean).join(", ") + ". Yes or no is enough, and I learn from every answer.")), h("button", { class: "main-btn", onclick: () => go("ask") }, "Answer")) : null,
       known.length ? h("div", { class: "people" }, ...known.map(card)) : null,
       d.groups.length ? h("h2", {}, "Who is this?") : null, d.groups.length ? h("div", { class: "groups" }, ...d.groups.map(group)) : null,
       d.all_groups > d.groups.length ? h("p", {}, h("button", { class: "btn", onclick: act(async () => { const y = main.scrollTop; view.groups = (view.groups || 24) + 48; await draw.people(); main.scrollTop = y; }) }, `Show more (${num(d.all_groups - d.groups.length)} left)`)) : null,
       !d.groups.length && h("p", { class: "dim" }, !d.faces ? "No faces found yet. The face scan has to run first." : d.people.length ? "Every larger group has a name." : `${count(d.faces, "face", "faces")} found. They still have to be sorted into groups.`),
       missing > 50 && d.faces ? h("p", { class: "dim" }, `${count(missing, "photo is", "photos are")} not scanned for faces yet.`) : null,
       lost.length ? h("details", {}, h("summary", {}, `${count(lost.length, "person", "people")} whose name you forgot`), h("div", { class: "people" }, ...lost.map(card))) : null,
-      ...[["stranger", n => `${count(n, "person", "people")} you don't know`], ["nobody", n => `${count(n, "group", "groups")} without a real person`]].map(([k, text]) => d[k].length ? h("details", {}, h("summary", {}, text(d[k].length)), h("div", { class: "people" }, ...d[k].map(card))) : null),
+      ...[["stranger", n => `${count(n, "person", "people")} you don't know`], ["nobody", n => `${count(n, "group", "groups")} without a real person`], ["unclear", n => `${count(n, "group", "groups")} where you can't tell`]].map(([k, text]) => d[k].length ? h("details", {}, h("summary", {}, text(d[k].length)), h("div", { class: "people" }, ...d[k].map(card))) : null),
       d.hidden.length ? h("details", {}, h("summary", {}, count(d.hidden.length, "hidden person", "hidden people")), h("p", {}, h("button", { class: "btn", onclick: act(async () => { const r = await api("ask_again", { people: d.hidden.map(({ id, name }) => ({ id, name })) }); await draw.people(); toast([r.asked && `${count(r.asked, "group is", "groups are")} back under Who is this?`, r.shown && `${count(r.shown, "person", "people")} with a name shown again`].filter(Boolean).join(". ")); }) }, "Ask me again about all of them")), h("div", { class: "people" }, ...d.hidden.map(card))) : null));
   },
   async care() {
@@ -596,18 +601,35 @@ const draw = {
         o.undone ? h("span", { class: "dim" }, "Undone") : o.undoable ? h("button", { class: "btn", onclick: () => confirmUndo(o) }, "Undo") : null))))));
   },
 };
+const learned = r => `Learned from your answers. ${[r.named && `${count(r.named, "more face has", "more faces have")} a name`, r.forgotten && `${count(r.forgotten, "wrong looking one", "wrong looking ones")} taken out`].filter(Boolean).join(", ") || "Nothing new for now"}.`;
+const moved = r => r.name ? `${count(r.faces, "face", "faces")} moved to ${r.name}` : `${count(r.faces, "face", "faces")} taken out. They are under Who is this?`;
+function everyone() {  // names to choose from
+  const list = h("datalist", { id: "everyone" });
+  api("people?show=1").then(d => list.replaceChildren(...d.people.map(p => h("option", { value: p.name })))).catch(() => {}); return list;
+}
+function somebodyElse(p, sel) {  // the selected photos show somebody else than this person
+  const name = h("input", { class: "field", placeholder: "Name", "aria-label": "Name", list: "everyone", autocomplete: "off" }), n = sel.ids.length;
+  const send = act(async more => { const r = await api("move_faces", { ...sel, id: p.id, ...more }); dialog.close(); clearPicks(); toast(moved(r)); if (view.person?.id === p.id) route(); });
+  const form = h("form", {}, h("h1", {}, n > 1 ? "Who is this instead?" : "Who is it instead?"), h("p", { class: "dim" }, `${count(n, "photo is", "photos are")} taken from ${p.name}. Leave the name empty to be asked later.`), everyone(), name,
+    h("div", { class: "end" }, h("button", { type: "button", class: "btn", onclick: () => dialog.close() }, "Cancel"),
+      h("button", { type: "button", class: "btn", "aria-haspopup": "menu", onclick: e => menu(e.currentTarget, [["I don't know this person", () => send({ label: "stranger" })], ["Not a real person", () => send({ label: "nobody" })], ["I can't tell from the picture", () => send({ label: "unclear" })]]) }, "Other"), h("button", { class: "main-btn" }, "Save")));
+  form.onsubmit = e => { e.preventDefault(); send({ name: name.value.trim() }); };
+  dialog.replaceChildren(form); dialog.showModal(); name.focus();
+}
 async function showFaces(x, named) {  // all faces of a group (named: what to do afterwards) or of a person, to take wrong ones out
   const { faces, size } = await api(named ? `group?cluster=${x.cluster}` : `group?person=${x.id}`), wrong = new Set();
   const say = h("p", { class: "dim" }), name = named && h("input", { class: "field", placeholder: "Name", "aria-label": "Name", list: "names", autocomplete: "off", required: true });
-  const save = h("button", { class: "main-btn" }, "Save"), tell = () => { say.textContent = wrong.size ? `${count(wrong.size, "face", "faces")} taken out. You can name them afterwards.` : "Click the faces that are somebody else."; if (!named) save.disabled = !wrong.size; };
+  const else_ = named ? null : h("input", { class: "field", placeholder: "Who is it instead? Leave empty to be asked later", "aria-label": "Who is it instead?", list: "everyone", autocomplete: "off", hidden: true }), list = named ? null : everyone();
+  const other = named && h("button", { type: "button", class: "btn", "aria-haspopup": "menu", onclick: e => menu(e.currentTarget, [["I forgot the name", "forgot"], ["I don't know this person", "stranger"], ["Not a real person", "nobody"], ["I can't tell from the picture", "unclear"]].map(([t, k]) => [t, async () => { const r = k === "forgot" ? await api("name_group", { cluster: x.cluster, name: k }) : await api("label_group", { cluster: x.cluster, label: k }); dialog.close(); named(r.name ? `Saved as ${r.name}` : "Saved. You won't be asked again."); }])) }, "Other");
+  const save = h("button", { class: "main-btn" }, "Save"), tell = () => { if (else_) else_.hidden = !wrong.size; if (other) other.hidden = !!wrong.size; say.textContent = wrong.size ? `${count(wrong.size, "face", "faces")} taken out. You can name them afterwards.` : "Click the faces that are somebody else."; if (!named) save.disabled = !wrong.size; };
   const one = f => { const b = h("button", { type: "button", class: "round", "aria-pressed": "false", "aria-label": "Somebody else", onclick: () => { wrong.has(f) ? wrong.delete(f) : wrong.add(f); b.setAttribute("aria-pressed", wrong.has(f)); tell(); } }, h("img", { src: `/face/${f}`, alt: "", loading: "lazy", onerror: e => e.target.remove() })); return b; };
   const form = h("form", { class: "wide" }, h("h1", {}, named ? "Who is this?" : `Faces of ${x.name}`), say, h("div", { class: "faces" }, ...faces.map(one)),
-    size > faces.length && h("p", { class: "dim" }, `The clearest ${num(faces.length)} of ${num(size)}.`), name,
-    h("div", { class: "end" }, h("button", { type: "button", class: "btn", onclick: () => dialog.close() }, "Cancel"), save));
+    size > faces.length && h("p", { class: "dim" }, `The clearest ${num(faces.length)} of ${num(size)}.`), name, else_, list,
+    h("div", { class: "end" }, h("button", { type: "button", class: "btn", onclick: () => dialog.close() }, "Cancel"), other, save));
   form.onsubmit = act(async e => {
     e.preventDefault();
     if (named) { const r = await api("name_group", { cluster: x.cluster, name: name.value.trim(), without: [...wrong] }); dialog.close(); if (wrong.size) { toast(`${r.name}: ${count(r.faces, "face", "faces")} saved`); const y = main.scrollTop; await draw.people(); main.scrollTop = y; } else named(`${r.name}: ${count(r.faces, "face", "faces")} saved`); }
-    else { const r = await api("take_out", { id: x.id, faces: [...wrong] }); dialog.close(); toast(`${count(r.faces, "face", "faces")} taken out`); route(); }
+    else { const r = await api("move_faces", { id: x.id, faces: [...wrong], name: else_.value.trim() }); dialog.close(); toast(moved(r)); route(); }
   });
   tell(); dialog.replaceChildren(form); dialog.showModal();
 }
@@ -753,7 +775,7 @@ async function route() {
   if (view?.page === "periods" && !view.period) lifeScroll = main.scrollTop;
   closeViewer(); if (picked.size) clearPicks(); view?.tl?.destroy(); view?.map?.destroy(); view = { page: name, restore: lifeScroll };
   tools.replaceChildren();
-  main.scrollTop = 0; $("#size").hidden = true; tabs(PAGES[name] ? name : { spot: "map", tidy: "care", light: "care", phone: "care", family: "people" }[name] || "periods");
+  main.scrollTop = 0; $("#size").hidden = true; tabs(PAGES[name] ? name : { spot: "map", tidy: "care", light: "care", phone: "care", family: "people", ask: "people" }[name] || "periods");
   try { await draw[name](id); } catch (e) { main.replaceChildren(h("div", { class: "page" }, h("p", {}, e.message))); }
 }
 addEventListener("hashchange", route);  // more.js draws the first page

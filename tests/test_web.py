@@ -9,6 +9,7 @@ import time
 import pytest
 from PIL import Image
 
+from photovault.ai import learn
 from photovault.core import config, db, marks, periods, places, scanner
 
 
@@ -363,6 +364,37 @@ def test_family_tree(faces):
     assert two in {p["id"] for p in ask("/api/family")[1]["people"]}
     assert ask("/api/family_undo", "POST", {"change": r["change"]})[0].status == 400  # would bring back who is gone
     assert ask("/family.js")[0].status == ask("/family.css")[0].status == 200
+
+
+def test_questions_and_moving_faces(faces):
+    ask, ai, conn = faces
+    assert ask("/api/learn", "POST", {})[1] == {"little": True}  # a few faces are not enough
+    ask("/api/name_group", "POST", {"cluster": 1, "name": "Ben"})
+    d = ask("/api/people")[1]
+    ben = d["people"][0]["id"]
+    assert d["questions"] == d["same"] == 0 and d["behind"] > 0 and d["unclear"] == []
+    face, path = ai.execute("SELECT f.id, s.path FROM face f JOIN seen s ON s.hash=f.hash WHERE f.person_id IS NULL AND f.rejected=0").fetchone()
+    learn.questions(ai)
+    ai.execute("INSERT INTO question VALUES (?,?,.4)", (face, ben))
+    ai.commit()
+    q = ask(f"/api/questions?person={ben}")[1]
+    known = conn.execute("SELECT id FROM files WHERE path=?", (path,)).fetchone()
+    assert [x["face"] for x in q["questions"]] == [face] and (q["questions"][0]["photo"] or {}).get("id") == (known and known["id"])
+    assert ask(f"/api/person?id={ben}")[1]["questions"] == ask("/api/people")[1]["questions"] == 1
+    a = ask("/api/answer", "POST", {"face": face, "person": ben, "yes": True})[1]
+    assert ai.execute("SELECT person_id, manual FROM face WHERE id=?", (face,)).fetchone()[:] == (ben, 1)
+    assert ask("/api/undo_answer", "POST", a)[0].status == 200 and ask("/api/undo_answer", "POST", a)[0].status == 400
+    assert ask("/api/same_person", "POST", {"a": ben, "b": 999, "yes": True})[0].status == 400  # it was not asked
+    assert ask("/api/undo_same", "POST", {"joined": 1})[0].status == 400
+    mine = [r[0] for r in ai.execute("SELECT id FROM face WHERE person_id=?", (ben,))]
+    assert ask("/api/move_faces", "POST", {"id": ben, "faces": mine[:1], "name": "Nora"})[1]["name"] == "Nora"
+    t = ask("/api/timeline")[1]
+    files = ask(f"/api/person?id={ben}")[1]["files"]
+    if files:
+        r = ask("/api/move_faces", "POST", {"id": ben, "ids": files[:1], "lib": t["version"], "name": "Nora"})[1]
+        assert r["faces"] >= 1 and files[0] not in ask(f"/api/person?id={ben}")[1]["files"]
+        assert ask("/api/move_faces", "POST", {"id": ben, "ids": files[:1], "lib": "old", "name": "Nora"})[0].status == 400
+    assert ask("/api/move_faces", "POST", {"id": ben, "faces": mine[:1], "name": "Nora"})[0].status == 400
 
 
 def test_an_old_page_changes_nothing(faces):

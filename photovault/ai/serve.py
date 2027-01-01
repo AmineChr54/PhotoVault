@@ -7,7 +7,7 @@ import time
 
 
 def main():
-    from . import events, indexer, people, search, store
+    from . import events, indexer, learn, people, search, store
     from .models import SigLIP
     conn = store.connect()
     state = {"ix": search.Index(conn), "sig": None, "index_thread": None, "cancel": threading.Event()}
@@ -56,7 +56,7 @@ def main():
         "recluster": lambda r: {"clusters": people.recluster(conn)},
         "events": lambda r: {"events": events.recompute(
             conn, r.get("gap_hours", events.GAP_HOURS), r.get("split_km", events.SPLIT_KM))},
-        "assign": lambda r: {"assigned": people.assign_known(conn, r.get("threshold", people.ASSIGN_THRESHOLD))},
+        "assign": lambda r: {"assigned": learn.assign(conn)},
         "cancel": lambda r: (state["cancel"].set(), {})[1],
     }
     send({"event": "ready", "photos": len(state["ix"].hashes)})

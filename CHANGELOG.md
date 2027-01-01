@@ -4,6 +4,8 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 
 ## Unreleased
 ### Added
+- Faces (#65): Photo Vault learns from every face you name or take out, only on this PC. It finds more of the people you know, takes back matches that look wrong, and asks "Is this them?" about the rest. It also asks when two people may be one.
+- People (#65): select photos of a person and press "Not ..." to move them to somebody else, also under Faces. New answer: "I can't tell from the picture".
 - Family tree (#63), from People: drag people to their place, add parents, partners, children, brothers and sisters, also without photos. Undo takes the last step back.
 - People (#63): instead of a name you can say "I forgot the name", "I don't know this person" or "Not a real person, or too blurry". "Ask me again" takes it back, also for all hidden people at once.
 - Faces in a photo (#61): the details of a photo show every face in it. Click one to name or hide that person, or to say that it is somebody else. Faces that look the same come along.
