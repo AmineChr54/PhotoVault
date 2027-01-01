@@ -347,6 +347,24 @@ def test_labels_and_asking_again(faces):
     assert ask("/api/ask_again", "POST", {"people": "1"})[0].status == 400
 
 
+def test_family_tree(faces):
+    ask, ai, conn = faces
+    ask("/api/name_group", "POST", {"cluster": 1, "name": "Ben"})
+    me = ask("/api/people")[1]["people"][0]["id"]
+    assert "change" in ask("/api/family_me", "POST", {"id": me})[1]
+    r = ask("/api/family_add", "POST", {"to": me, "role": "sibling", "name": "Nora"})[1]  # their parents are not known yet
+    assert {p["name"] for p in ask("/api/family")[1]["people"]} >= {"Ben", "Nora"}
+    assert {p["name"] for p in ask("/api/people?show=1")[1]["people"]} == {"Ben", "Nora"}  # and nobody called "? 1"
+    assert ask("/api/family_add", "POST", {"to": me, "role": "cat", "name": "X"})[0].status == 400
+    # Nora's faces turn up under another name: joined, she keeps her place
+    ask("/api/name_group", "POST", {"cluster": 2, "name": "Nono"})
+    two = next(p["id"] for p in ask("/api/people")[1]["people"] if p["name"] == "Nono")
+    assert ask("/api/rename_person", "POST", {"id": r["id"], "name": "Nono"})[1]["id"] == two
+    assert two in {p["id"] for p in ask("/api/family")[1]["people"]}
+    assert ask("/api/family_undo", "POST", {"change": r["change"]})[0].status == 400  # would bring back who is gone
+    assert ask("/family.js")[0].status == ask("/family.css")[0].status == 200
+
+
 def test_an_old_page_changes_nothing(faces):
     ask, ai, conn = faces
     ai.execute("UPDATE face SET cluster=cluster+10")

@@ -101,7 +101,7 @@ def set_also_called(conn, pid: int, names) -> None:
 def called(conn) -> list:
     """[(what the user may type, person id)] for everyone who is not hidden: names, other names, and the single words of a
     longer name, so a first or last name is enough. Such a word is left out if it is the whole name of somebody."""
-    rows = conn.execute("SELECT id, name FROM person WHERE hidden=0 AND kind=''").fetchall()
+    rows = conn.execute("SELECT id, name FROM person WHERE hidden=0 AND kind='' AND name NOT GLOB '[?] [0-9]*'").fetchall()
     out = [(r["name"], r["id"]) for r in rows]
     out += [(r["name"], r["id"]) for r in conn.execute(
         "SELECT p.id, a.name FROM alias a JOIN person p ON p.id=a.person_id WHERE p.hidden=0 AND p.kind='' ORDER BY a.rowid")]
@@ -188,9 +188,11 @@ def rename_person(conn, pid: int, name: str) -> None:
 
 @_whole
 def merge_persons(conn, src: int, dst: int) -> None:
-    """src becomes dst, who from then on also goes by the names of src."""
+    """src becomes dst, who from then on also goes by the names of src and has their place in the family tree."""
+    from . import family  # it needs this module itself
+    family.moved(conn, src, dst)
     gone = conn.execute("SELECT name, hidden, kind FROM person WHERE id=?", (src,)).fetchone()
-    real = gone and not gone["hidden"] and not gone["kind"] and not re.fullmatch(r"Forgot \d+", gone["name"])
+    real = gone and not gone["hidden"] and not gone["kind"] and not re.fullmatch(r"(Forgot|\?) \d+", gone["name"])
     names = also_called(conn, dst) + ([gone["name"]] if real else []) + also_called(conn, src)
     conn.execute("UPDATE face SET person_id=? WHERE person_id=?", (dst, src))
     conn.execute("UPDATE OR IGNORE not_person SET person_id=? WHERE person_id=?", (dst, src))
@@ -237,10 +239,10 @@ def clusters(conn, limit=60, min_size=2):
 
 
 def persons(conn, hidden=False, kind=""):
-    """Everyone with a name, or those with one of the LABELS, or the hidden ones."""
+    """Everyone with a name, or those with one of the LABELS, or the hidden ones. "? 1" is an empty place in the family tree."""
     return [dict(r) for r in conn.execute(
         "SELECT p.id, p.name, COUNT(f.id) faces, COUNT(DISTINCT f.hash) photos FROM person p "
-        "LEFT JOIN face f ON f.person_id=p.id AND f.rejected=0 WHERE p.hidden=? AND (p.hidden=1 OR p.kind=?) GROUP BY p.id ORDER BY photos DESC",
+        "LEFT JOIN face f ON f.person_id=p.id AND f.rejected=0 WHERE p.hidden=? AND (p.hidden=1 OR p.kind=?) AND p.name NOT GLOB '[?] [0-9]*' GROUP BY p.id ORDER BY photos DESC",
         (int(hidden), kind))]
 
 

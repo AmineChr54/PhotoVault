@@ -565,6 +565,7 @@ const draw = {
       return box;
     };
     const card = p => h("button", { class: "person", onclick: () => go("people", p.id) }, face(p.face), h("b", {}, p.name), h("span", { class: "dim" }, count(p.photos, "photo", "photos")));
+    tools.replaceChildren(h("button", { class: "btn", onclick: () => go("family") }, "Family tree")); d.people = d.people.filter(p => p.photos);  // without photos: only in the tree
     const missing = d.photos - d.scanned, lost = d.people.filter(p => /^Forgot \d+$/.test(p.name)), known = d.people.filter(p => !lost.includes(p));
     main.replaceChildren(h("div", { class: "page" }, names,
       known.length ? h("div", { class: "people" }, ...known.map(card)) : null,
@@ -752,7 +753,7 @@ async function route() {
   if (view?.page === "periods" && !view.period) lifeScroll = main.scrollTop;
   closeViewer(); if (picked.size) clearPicks(); view?.tl?.destroy(); view?.map?.destroy(); view = { page: name, restore: lifeScroll };
   tools.replaceChildren();
-  main.scrollTop = 0; $("#size").hidden = true; tabs(PAGES[name] ? name : { spot: "map", tidy: "care", light: "care", phone: "care" }[name] || "periods");
+  main.scrollTop = 0; $("#size").hidden = true; tabs(PAGES[name] ? name : { spot: "map", tidy: "care", light: "care", phone: "care", family: "people" }[name] || "periods");
   try { await draw[name](id); } catch (e) { main.replaceChildren(h("div", { class: "page" }, h("p", {}, e.message))); }
 }
 addEventListener("hashchange", route);  // more.js draws the first page

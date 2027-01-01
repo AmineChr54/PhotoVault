@@ -4,6 +4,7 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 
 ## Unreleased
 ### Added
+- Family tree (#63), from People: drag people to their place, add parents, partners, children, brothers and sisters, also without photos. Undo takes the last step back.
 - People (#63): instead of a name you can say "I forgot the name", "I don't know this person" or "Not a real person, or too blurry". "Ask me again" takes it back, also for all hidden people at once.
 - Faces in a photo (#61): the details of a photo show every face in it. Click one to name or hide that person, or to say that it is somebody else. Faces that look the same come along.
 - Map (#59): countries and towns where you took photos have their own colour, with a count of places and countries.

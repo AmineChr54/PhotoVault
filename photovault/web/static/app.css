@@ -68,7 +68,7 @@ option { border-radius: 10px; padding: 8px 14px; } option:hover, option:focus { 
 .hero { min-height: 340px; height: 56vh; }
 .over { position: absolute; inset: auto 0 0; padding: 70px 20px 16px; color: #fff; background: linear-gradient(transparent, rgb(8 11 3 / .78)); } .over b { display: block; font-size: 18px; font-weight: 600; line-height: 1.2; } .over span, .over small { font-size: 14px; opacity: .9; }
 .hero .over { padding: 130px 28px 26px; } .hero .over b, .hero .over h1 { font-size: clamp(34px, 4.4vw, 60px); line-height: 1.02; letter-spacing: -.022em; margin-bottom: 8px; } .hero .over small { font-size: 16px; } .hero .over span { font-size: 16px; }
-.slab { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px; margin-top: 10px; } .slab .card { height: 128px; border-radius: 14px; } .tidy .slab { grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); } .tidy .slab .card { height: clamp(200px, 20vw, 300px); }
+.slab { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px; margin-top: 10px; } .slab .card { height: 128px; border-radius: 14px; } .tidy .slab { padding: 0 24px 110px; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); } .tidy .slab .card { height: clamp(200px, 20vw, 300px); }
 .card .edit { position: absolute; top: 8px; right: 8px; background: var(--glass); opacity: 0; transition: opacity .2s, scale .3s var(--spring); } .card:hover .edit, .edit:focus-visible { opacity: 1; }
 
 /* timeline: rows are placed by script, only the visible ones exist */
@@ -136,7 +136,7 @@ dialog:has(.feedback) { width: 560px; } .feedback .end { align-items: center; fl
 #find:focus-within { box-shadow: 0 0 0 2px var(--accent), 0 8px 30px rgb(0 0 0 / .34); } #find input { flex: 1; min-width: 0; background: none; border: 0; outline: 0; font-size: 17px; } #find input::-webkit-search-cancel-button { filter: grayscale(1); }
 .found { position: absolute; left: 0; right: 0; top: 60px; display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 8px; } .found button, .found span { display: flex; align-items: center; gap: 6px; padding: 5px 12px; border-radius: 99px; background: var(--glass); backdrop-filter: blur(20px); } .found button { background: var(--accent); color: var(--on-accent); font-weight: 600; animation: rise .4s var(--spring); } .found svg { width: 14px; height: 14px; stroke-width: 2.6; }
 .hints { padding-top: 150px; } .chips .btn { display: flex; align-items: center; gap: 8px; } .chips .btn svg { width: 18px; height: 18px; }
-#map { height: 100%; }
+#map, #family { height: 100%; }
 
 /* tidying up */
 .tidy .page { padding-bottom: 28px; margin: 0; } .page.wide { max-width: none; } .same { margin-top: 34px; } .same .top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; } .same h2 { margin: 0; }

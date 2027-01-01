@@ -23,7 +23,7 @@ from .. import __version__
 from ..core import (backup, bestshot, config, db, edits, export, feedback, joblock, junk, lighten, marks, periods, phone, places,
                     quarantine, scanner)
 from ..ai import paths as ai_paths
-from ..ai import people, store
+from ..ai import family, people, store
 from . import speech, thumbs
 from .search import Encoder, Search
 
@@ -208,8 +208,10 @@ class App:
         """The suggestions from before the app was closed. Files that are different now are left out by suggestions()."""
         try:
             series, kinds, was = json.loads((config.APP_DIR / "suggestions.json").read_text(encoding="utf-8"))
+            for s in series:
+                s["reasons"] = {int(i): v for i, v in s["reasons"].items()}
             return series, kinds, {int(i): tuple(v) for i, v in was.items()}
-        except (OSError, ValueError, TypeError, AttributeError):
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
             return None
 
     def _keep_found(self):
@@ -360,6 +362,32 @@ class App:
     def this_is(self, b):
         """Who one face in a photo is: a name, a label, or hide them."""
         return people.this_is(self.ai, int(b["face"]), None if b.get("hide") is True else str(b.get("name") or ""), str(b.get("label") or ""))
+
+    def family(self, _q):
+        return family.tree(self.ai)
+
+    def family_add(self, b):
+        person = b.get("person")
+        return family.add(self.ai, int(b["to"]), str(b.get("role")), str(b.get("name") or ""), None if person is None else int(person))
+
+    def family_unlink(self, b):
+        return family.unlink(self.ai, int(b["a"]), int(b["b"]), str(b.get("kind")))
+
+    def family_me(self, b):
+        return family.set_me(self.ai, int(b["id"]))
+
+    def family_off(self, b):
+        return family.take_off(self.ai, int(b["id"]))
+
+    def family_start(self, b):
+        return family.start(self.ai, int(b["me"]), self._faces(b.get("parents") or []), self._faces(b.get("siblings") or []))
+
+    def family_name(self, b):
+        return family.name(self.ai, int(b["id"]), str(b.get("name") or ""))
+
+    def family_undo(self, b):
+        family.undo(self.ai, int(b["change"]))
+        return {}
 
     def label_group(self, b):
         return {"id": people.label_group(self.ai, int(b["cluster"]), str(b.get("label") or ""))}
@@ -672,11 +700,12 @@ class App:
         return {}
 
 
-GET = {"timeline", "periods", "item", "care", "job", "people", "person", "group", "notes", "search", "hints", "map", "suggestions", "light", "phone"}
+GET = {"timeline", "periods", "item", "care", "job", "people", "person", "group", "notes", "search", "hints", "map", "suggestions", "light", "phone", "family"}
 POST = {"save_period", "remove_period", "cover", "reveal", "scan", "backup", "undo", "cancel", "classic",
         "name_group", "this_is", "label_group", "ask_again", "take_out", "hide_group", "hide_person", "rename_person", "send_note", "remove_note",
         "mark", "set_date", "set_aside", "copy_to", "caption", "find_suggestions", "keep", "auto_edit",
         "save_edit", "say", "find_originals", "lighten",
+        "family_add", "family_unlink", "family_me", "family_off", "family_start", "family_name", "family_undo",
         "add_drive", "phone_look", "phone_copy", "phone_clearable", "phone_clear", "catch_up"}
 
 

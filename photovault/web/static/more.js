@@ -41,6 +41,10 @@ draw.search = async start => {
 
 /* ---------- map ---------- */
 let there = null;
+draw.family = async () => {
+  const box = h("div", { id: "family" }); main.replaceChildren(box); tools.replaceChildren(h("button", { class: "btn", onclick: () => go("people") }, "All people"));
+  view.map = new FamilyTree(box, { api, toast, onOpen: id => go("people", id) });
+};
 draw.map = async () => {
   const here = view; await load(); const [{ points }, outline] = await Promise.all([api("map"), fetch("/outline").then(r => r.json())]); if (view !== here) return;
   if (!points.length) return main.replaceChildren(h("div", { class: "page" }, h("h1", {}, "No places yet"), h("p", { class: "dim" }, "Photo Vault reads where a photo was taken from the photo itself. This happens when it looks for new photos."),
