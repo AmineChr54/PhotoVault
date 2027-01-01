@@ -343,18 +343,18 @@ class ClusterCard(QFrame):
         nm = self.name.text().strip()
         if nm:
             try:
-                pid = people.person_id(self.page.conn, nm)
-            except ValueError as e:  # the nickname of several people
+                people.name_cluster(self.page.conn, self.c["cluster"], nm)
+            except ValueError as e:  # the nickname of several people, or the groups have changed
                 self.name.clear()
                 self.name.setPlaceholderText(str(e))
                 return
+            pid = people.find_person(self.page.conn, nm)
             nm = self.page.conn.execute("SELECT name FROM person WHERE id=?", (pid,)).fetchone()["name"]
-            people.name_cluster(self.page.conn, self.c["cluster"], nm)
             self.page.card_done(self, f"Saved “{nm}”")
 
     def reject(self):
-        people.reject_cluster(self.page.conn, self.c["cluster"])
-        self.page.card_done(self, "Hidden")
+        n = people.reject_cluster(self.page.conn, self.c["cluster"])
+        self.page.card_done(self, "Hidden" if n else "The groups have changed, nothing was hidden")
 
 
 class PeoplePage(Page):

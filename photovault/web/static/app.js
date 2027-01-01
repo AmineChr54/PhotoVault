@@ -463,7 +463,7 @@ const draw = {
       const all = h("button", { type: "button", class: "strip", title: "See all faces", "aria-label": `See all ${g.size} faces`, onclick: act(() => showFaces(g, name => { done(name); })) }, ...g.faces.slice(0, 4).map(face));
       box.append(all, h("div", { class: "line" }, input,
         h("button", { class: "btn" }, "Save"), h("button", { type: "button", class: "btn", onclick: act(async () => { await api("hide_group", { cluster: g.cluster }); done("Hidden. You can bring them back below."); }) }, "Hide")));
-      box.onsubmit = act(async e => { e.preventDefault(); const r = await api("name_group", { cluster: g.cluster, name: input.value.trim() }); done(`${r.name}: ${count(g.size, "face", "faces")} saved`); });
+      box.onsubmit = act(async e => { e.preventDefault(); const r = await api("name_group", { cluster: g.cluster, name: input.value.trim() }); done(`${r.name}: ${count(r.faces, "face", "faces")} saved`); });
       return box;
     };
     const card = p => h("button", { class: "person", onclick: () => go("people", p.id) }, face(p.face), h("b", {}, p.name), h("span", { class: "dim" }, count(p.photos, "photo", "photos")));
@@ -509,12 +509,12 @@ function memories(days) {  // this day in earlier years, one after the other
   show(0); return box;
 }
 async function showFaces(x, named) {  // all faces of a group (named: what to do afterwards) or of a person, to take wrong ones out
-  const { faces } = await api(named ? `group?cluster=${x.cluster}` : `group?person=${x.id}`), wrong = new Set();
+  const { faces, size } = await api(named ? `group?cluster=${x.cluster}` : `group?person=${x.id}`), wrong = new Set();
   const say = h("p", { class: "dim" }), name = named && h("input", { class: "field", placeholder: "Name", "aria-label": "Name", list: "names", autocomplete: "off", required: true });
   const save = h("button", { class: "main-btn" }, "Save"), tell = () => { say.textContent = wrong.size ? `${count(wrong.size, "face", "faces")} taken out. You can name them afterwards.` : "Click the faces that are somebody else."; if (!named) save.disabled = !wrong.size; };
   const one = f => { const b = h("button", { type: "button", class: "round", "aria-pressed": "false", "aria-label": "Somebody else", onclick: () => { wrong.has(f) ? wrong.delete(f) : wrong.add(f); b.setAttribute("aria-pressed", wrong.has(f)); tell(); } }, h("img", { src: `/face/${f}`, alt: "", loading: "lazy", onerror: e => e.target.remove() })); return b; };
   const form = h("form", { class: "wide" }, h("h1", {}, named ? "Who is this?" : `Faces of ${x.name}`), say, h("div", { class: "faces" }, ...faces.map(one)),
-    named && x.size > faces.length && h("p", { class: "dim" }, `The clearest ${num(faces.length)} of ${num(x.size)}.`), name,
+    size > faces.length && h("p", { class: "dim" }, `The clearest ${num(faces.length)} of ${num(size)}.`), name,
     h("div", { class: "end" }, h("button", { type: "button", class: "btn", onclick: () => dialog.close() }, "Cancel"), save));
   form.onsubmit = act(async e => {
     e.preventDefault();

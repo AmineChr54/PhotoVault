@@ -313,8 +313,10 @@ class App:
     def group(self, q):
         """Faces of an unnamed group, or of a person."""
         if q.get("person"):
-            return {"faces": people.person_faces(self.ai, int(q["person"]), 300)}
-        return {"faces": people.cluster_faces(self.ai, int(q["cluster"]))}
+            n = self.ai.execute("SELECT COUNT(*) FROM face WHERE person_id=? AND rejected=0", (int(q["person"]),)).fetchone()[0]
+            return {"faces": people.person_faces(self.ai, int(q["person"]), 300), "size": n}
+        n = self.ai.execute("SELECT COUNT(*) FROM face WHERE cluster=? AND person_id IS NULL AND rejected=0", (int(q["cluster"]),)).fetchone()[0]
+        return {"faces": people.cluster_faces(self.ai, int(q["cluster"])), "size": n}
 
     def take_out(self, b):
         return {"faces": people.take_out(self.ai, int(b["id"]), self._faces(b.get("faces")))}

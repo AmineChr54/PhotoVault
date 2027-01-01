@@ -312,6 +312,77 @@ def test_assign_known_threshold_and_vote(conn):
     assert own[near_a] == (pid_a, 0) and own[near_b] == (pid_b, 0) and own[far][0] is None
 
 
+def test_a_face_taken_out_is_not_given_back(conn):
+    ids = blob_faces(conn, [unit(1, 0, 0)], per=6)
+    conn.execute("UPDATE face SET cluster=5")
+    people.name_cluster(conn, 5, "Sam")
+    sam = people.find_person(conn, "Sam")
+    people.take_out(conn, sam, ids[:1])
+    assert people.assign_known(conn) == 0
+    people.merge_persons(conn, sam, people.person_id(conn, "Samuel"))  # the same person under another name
+    assert people.assign_known(conn) == 0
+    people.assign_face(conn, ids[0], "Samuel")  # the user changed their mind
+    assert conn.execute("SELECT COUNT(*) FROM not_person").fetchone()[0] == 0
+
+
+def test_a_face_taken_out_is_still_there_after_grouping_again(conn):
+    ids = blob_faces(conn, [unit(1, 0, 0), unit(0, 1, 0)], per=6)
+    conn.execute("UPDATE face SET cluster=5")
+    people.name_cluster(conn, 5, "Sam", without=ids[:1] + ids[6:])
+    people.recluster(conn)
+    got = {g["size"]: g["faces"] for g in people.clusters(conn, min_size=4)}
+    assert got[1] == ids[:1] and sorted(got[6]) == ids[6:]
+
+
+def test_joining_people_during_matching_leaves_no_face_behind(conn, monkeypatch):
+    ids = blob_faces(conn, [unit(1, 0, 0)], per=6)
+    for i in ids[:3]:
+        people.assign_face(conn, i, "Kid")
+    load = people._load_faces
+
+    def meanwhile(c, where):
+        got = load(c, where)
+        if where == "person_id IS NULL":
+            people.merge_persons(c, people.find_person(c, "Kid"), people.person_id(c, "Ann"))
+        return got
+    monkeypatch.setattr(people, "_load_faces", meanwhile)
+    assert people.assign_known(conn) == 0
+    assert conn.execute("SELECT COUNT(*) FROM face WHERE person_id NOT IN (SELECT id FROM person)").fetchone()[0] == 0
+
+
+def test_a_face_taken_out_during_matching_stays_out(conn, monkeypatch):
+    ids = blob_faces(conn, [unit(1, 0, 0)], per=6)
+    for i in ids[:3]:
+        people.assign_face(conn, i, "Sam")
+    argsort = np.argsort
+
+    def meanwhile(*a, **kw):  # after the notes were read, before anything is written
+        conn.execute("INSERT OR IGNORE INTO not_person(face_id, person_id) SELECT ?, id FROM person", (ids[3],))
+        return argsort(*a, **kw)
+    monkeypatch.setattr(np, "argsort", meanwhile)
+    assert people.assign_known(conn) == 2
+    assert conn.execute("SELECT person_id FROM face WHERE id=?", (ids[3],)).fetchone()[0] is None
+
+
+def test_an_error_leaves_nothing_half_done(conn):
+    pid = people.person_id(conn, "Sam")
+    conn.commit()
+    with pytest.raises(TypeError):
+        people.merge_persons(conn, pid, 999)
+    assert not conn.in_transaction and people.find_person(conn, "Sam") == pid
+
+
+def test_group_numbers_are_never_used_again(conn):
+    blob_faces(conn, [unit(1, 0, 0)], per=5)
+    people.recluster(conn)
+    first = conn.execute("SELECT MAX(cluster) FROM face").fetchone()[0]
+    people.recluster(conn, min_cluster_size=5)
+    conn.execute("UPDATE face SET cluster=-1")
+    conn.commit()
+    people.recluster(conn)
+    assert conn.execute("SELECT MIN(cluster) FROM face").fetchone()[0] > first
+
+
 def test_assign_known_without_named_faces(conn):
     blob_faces(conn, [unit(1, 0, 0)], per=2)
     assert people.assign_known(conn) == 0

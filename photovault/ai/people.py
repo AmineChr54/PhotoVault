@@ -1,5 +1,6 @@
 """People: cluster unnamed faces, name clusters, assign known people. SQL-only helpers are numpy-free
 (used by the GUI); clustering functions import numpy/sklearn lazily (worker venv)."""
+import functools
 import heapq
 import re
 
@@ -11,6 +12,15 @@ STOP = {"and", "with", "und", "et", "mit", "avec", "&", ","}
 
 
 # ---------- SQL only ----------
+def _whole(fn):
+    """All of it or nothing: an error takes back what was written and lets the others write again."""
+    @functools.wraps(fn)
+    def run(conn, *args, **kw):
+        with conn:
+            return fn(conn, *args, **kw)
+    return run
+
+
 def find_person(conn, name: str) -> int | None:
     """Who has this name, or this other name. Raises ValueError if it is the other name of several people. Other names of
     hidden people don't count, otherwise somebody else's photos would be hidden too."""
@@ -34,6 +44,7 @@ def also_called(conn, pid: int) -> list:
     return [r["name"] for r in conn.execute("SELECT name FROM alias WHERE person_id=? ORDER BY rowid", (pid,))]
 
 
+@_whole
 def set_also_called(conn, pid: int, names) -> None:
     """Other names of a person, such as nicknames. Two people can share one, a search then finds both."""
     main, new = conn.execute("SELECT name FROM person WHERE id=?", (pid,)).fetchone()["name"], {}
@@ -61,43 +72,82 @@ def called(conn) -> list:
     return out
 
 
-def name_cluster(conn, cluster: int, name: str, without=()) -> int:
-    """without: ids of faces that are somebody else. They stay behind as an unnamed group."""
-    pid, without = person_id(conn, name), {int(i) for i in without}
+def _write(conn) -> None:
+    """From here on nobody else writes, so what is read now is still true when it is changed."""
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+
+
+def _new_groups(conn, count=1) -> int:
+    """The first of `count` group numbers that never were in use: a page that is still open must not mean another group."""
+    _write(conn)
+    used = conn.execute("SELECT MAX(COALESCE((SELECT MAX(cluster) FROM face),0), "
+                        "COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key='last_group'),0))").fetchone()[0]
+    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('last_group', ?)", (str(used + count),))
+    return used + 1
+
+
+def _unnamed(conn, cluster) -> list:
+    _write(conn)
     ids = [r["id"] for r in conn.execute("SELECT id FROM face WHERE cluster=? AND person_id IS NULL AND rejected=0", (cluster,))]
-    ids = [i for i in ids if i not in without]
-    conn.executemany("UPDATE face SET person_id=?, manual=1 WHERE id=?", [(pid, i) for i in ids])
-    n = len(ids)
+    if not ids:
+        raise ValueError("The groups have changed. Open People again")
+    return ids
+
+
+@_whole
+def name_cluster(conn, cluster: int, name: str, without=()) -> int:
+    """without: ids of faces that are somebody else. They become an unnamed group of their own."""
+    without = {int(i) for i in without}
+    ids = _unnamed(conn, cluster)
+    if without.issuperset(ids):
+        raise ValueError("Every face is taken out, so there is nobody to name")
+    pid, rest = person_id(conn, name), _new_groups(conn) if without & set(ids) else None  # an old page must not mean the rest
+    for i in ids:
+        if i in without:
+            conn.execute("UPDATE face SET cluster=? WHERE id=?", (rest, i))
+            conn.execute("INSERT OR IGNORE INTO not_person(face_id, person_id) VALUES (?,?)", (i, pid))
+        else:
+            conn.execute("DELETE FROM not_person WHERE face_id=? AND person_id=?", (i, pid))
+            conn.execute("UPDATE face SET person_id=?, manual=1 WHERE id=?", (pid, i))
+    n = len(set(ids) - without)
     conn.commit()
     return n
 
 
+@_whole
 def reject_face(conn, face_id: int) -> None:
     conn.execute("UPDATE face SET rejected=1, person_id=NULL WHERE id=?", (face_id,))
     conn.commit()
 
 
-def reject_cluster(conn, cluster: int) -> None:
-    conn.execute("UPDATE face SET rejected=1 WHERE cluster=? AND person_id IS NULL", (cluster,))
-    conn.commit()
+@_whole
+def reject_cluster(conn, cluster: int) -> int:
+    return conn.execute("UPDATE face SET rejected=1 WHERE cluster=? AND person_id IS NULL", (cluster,)).rowcount
 
 
+@_whole
 def assign_face(conn, face_id: int, name: str) -> None:
     pid = person_id(conn, name)
     conn.execute("UPDATE face SET person_id=?, manual=1, rejected=0 WHERE id=?", (pid, face_id))
+    conn.execute("DELETE FROM not_person WHERE face_id=? AND person_id=?", (face_id, pid))
     conn.commit()
 
 
+@_whole
 def rename_person(conn, pid: int, name: str) -> None:
     conn.execute("UPDATE person SET name=? WHERE id=?", (name.strip(), pid))
     conn.commit()
 
 
+@_whole
 def merge_persons(conn, src: int, dst: int) -> None:
     """src becomes dst, who from then on also goes by the names of src."""
     gone = conn.execute("SELECT name, hidden FROM person WHERE id=?", (src,)).fetchone()
     names = also_called(conn, dst) + ([gone["name"]] if gone and not gone["hidden"] else []) + also_called(conn, src)
     conn.execute("UPDATE face SET person_id=? WHERE person_id=?", (dst, src))
+    conn.execute("UPDATE OR IGNORE not_person SET person_id=? WHERE person_id=?", (dst, src))
+    conn.execute("DELETE FROM not_person WHERE person_id=? AND face_id IN (SELECT id FROM face WHERE person_id=?)", (dst, dst))
     conn.execute("DELETE FROM person WHERE id=?", (src,))
     set_also_called(conn, dst, names)
 
@@ -107,24 +157,30 @@ def cluster_faces(conn, cluster: int, limit=300) -> list:
                                           "ORDER BY score DESC LIMIT ?", (cluster, limit))]
 
 
+@_whole
 def take_out(conn, pid: int, faces) -> int:
     """These faces are not this person. They become an unnamed group of their own."""
-    new = (conn.execute("SELECT COALESCE(MAX(cluster),0) FROM face").fetchone()[0] or 0) + 1
-    n = sum(conn.execute("UPDATE face SET person_id=NULL, manual=0, cluster=? WHERE id=? AND person_id=?", (new, int(i), pid)).rowcount
-            for i in faces)
+    new, n = _new_groups(conn), 0
+    for i in faces:
+        if conn.execute("UPDATE face SET person_id=NULL, manual=0, cluster=? WHERE id=? AND person_id=?", (new, int(i), pid)).rowcount:
+            conn.execute("INSERT OR IGNORE INTO not_person(face_id, person_id) VALUES (?,?)", (int(i), pid))
+            n += 1
     conn.commit()
     return n
 
 
+SHOWN = ("cluster>=0 AND person_id IS NULL AND rejected=0 GROUP BY cluster "  # small ones only if the user took them out
+         "HAVING COUNT(*)>=? OR MAX(id IN (SELECT face_id FROM not_person))")
+
+
 def count_clusters(conn, min_size=2) -> int:
-    return conn.execute("SELECT COUNT(*) FROM (SELECT 1 FROM face WHERE cluster>=0 AND person_id IS NULL AND rejected=0 "
-                        "GROUP BY cluster HAVING COUNT(*)>=?)", (min_size,)).fetchone()[0]
+    return conn.execute(f"SELECT COUNT(*) FROM (SELECT 1 FROM face WHERE {SHOWN})", (min_size,)).fetchone()[0]
 
 
 def clusters(conn, limit=60, min_size=2):
     """Unnamed clusters, biggest first, each with its best sample faces."""
-    rows = conn.execute("SELECT cluster, COUNT(*) n FROM face WHERE cluster>=0 AND person_id IS NULL AND rejected=0 "
-                        "GROUP BY cluster HAVING n>=? ORDER BY n DESC LIMIT ?", (min_size, limit)).fetchall()
+    rows = conn.execute(f"SELECT cluster, COUNT(*) n FROM face WHERE {SHOWN} "
+                        "ORDER BY MAX(id IN (SELECT face_id FROM not_person)) DESC, n DESC LIMIT ?", (min_size, limit)).fetchall()
     out = []
     for r in rows:
         faces = conn.execute("SELECT id FROM face WHERE cluster=? AND person_id IS NULL AND rejected=0 "
@@ -140,9 +196,11 @@ def persons(conn, hidden=False):
         (int(hidden),))]
 
 
+@_whole
 def hide_cluster(conn, cluster: int) -> int:
     """Hide the person behind an unnamed group. They are kept as a hidden person (not just dropped), so a later
     scan recognises new faces of them and those stay hidden too. Returns the person id."""
+    _unnamed(conn, cluster)
     n = conn.execute("SELECT COALESCE(MAX(id),0)+1 FROM person").fetchone()[0]
     while conn.execute("SELECT 1 FROM person WHERE name=?", (f"Hidden {n}",)).fetchone():
         n += 1
@@ -152,6 +210,7 @@ def hide_cluster(conn, cluster: int) -> int:
     return pid
 
 
+@_whole
 def set_hidden(conn, pid: int, hidden: bool) -> None:
     conn.execute("UPDATE person SET hidden=? WHERE id=?", (int(hidden), pid))
     conn.commit()
@@ -215,11 +274,12 @@ def _neighbours(x, count=60):
     import numpy as np
     n, k = len(x), min(count, len(x) - 1)
     near, sims = np.empty((n, k), np.int64), np.empty((n, k), np.float32)
-    for s in range(0, n, 2000):
-        part = x[s:s + 2000] @ x.T
+    step = min(2000, max(50, 40_000_000 // n))  # rows at a time, so that large libraries don't take more memory for this
+    for s in range(0, n, step):
+        part = x[s:s + step] @ x.T
         part[np.arange(len(part)), np.arange(s, s + len(part))] = -2  # not itself
-        near[s:s + 2000] = np.argpartition(-part, k - 1, axis=1)[:, :k]
-        sims[s:s + 2000] = np.take_along_axis(part, near[s:s + 2000], axis=1)
+        near[s:s + step] = np.argpartition(-part, k - 1, axis=1)[:, :k]
+        sims[s:s + step] = np.take_along_axis(part, near[s:s + step], axis=1)
     a, b, w = np.repeat(np.arange(n), k), near.ravel(), sims.ravel()
     _, once = np.unique(np.minimum(a, b) * n + np.maximum(a, b), return_index=True)
     return a[once], b[once], w[once]
@@ -269,6 +329,7 @@ def group_faces(x, photos, threshold=GROUP_THRESHOLD):
     return np.array(label)
 
 
+@_whole
 def recluster(conn, min_cluster_size=4):
     """Group all unnamed faces. Named faces are untouched, so names survive re-runs."""
     import numpy as np
@@ -278,13 +339,16 @@ def recluster(conn, min_cluster_size=4):
     photo = {r["id"]: r["hash"] for r in conn.execute("SELECT id, hash FROM face")}
     x = x / (np.linalg.norm(x, axis=1, keepdims=True) + 1e-9)
     _, labels, sizes = np.unique(group_faces(x, [photo[i] for i in ids]), return_inverse=True, return_counts=True)
-    base = (conn.execute("SELECT COALESCE(MAX(cluster),0) FROM face").fetchone()[0] or 0) + 1
+    base = _new_groups(conn, len(sizes))
+    out = {r["face_id"] for r in conn.execute("SELECT face_id FROM not_person")}
+    keep = {int(g) for i, g in zip(ids, labels) if i in out} | set(np.flatnonzero(sizes >= min_cluster_size).tolist())
     conn.executemany("UPDATE face SET cluster=? WHERE id=? AND person_id IS NULL",  # named in the meantime
-                     [(int(g) + base if sizes[g] >= min_cluster_size else -1, int(i)) for i, g in zip(ids, labels)])
+                     [(int(g) + base if int(g) in keep else -1, int(i)) for i, g in zip(ids, labels)])
     conn.commit()
     return int((sizes >= min_cluster_size).sum())
 
 
+@_whole
 def assign_known(conn, threshold=ASSIGN_THRESHOLD):
     """Give unnamed faces to the closest named person (cosine >= threshold, vote of the 5 nearest named faces)."""
     import numpy as np
@@ -298,15 +362,16 @@ def assign_known(conn, threshold=ASSIGN_THRESHOLD):
     if not un_ids:
         return 0
     sims = un @ kn.T
+    never = {(r["face_id"], r["person_id"]) for r in conn.execute("SELECT face_id, person_id FROM not_person")}
     changed = []
     for row, fid in zip(sims, un_ids):
         top = np.argsort(-row)[:5]
         votes = {}
         for t in top:
-            if row[t] >= threshold:
+            if row[t] >= threshold and (fid, int(owners[t])) not in never:
                 votes[int(owners[t])] = votes.get(int(owners[t]), 0) + float(row[t])
         if votes:
             changed.append((max(votes, key=votes.get), int(fid)))
-    conn.executemany("UPDATE face SET person_id=?, manual=0 WHERE id=?", changed)
-    conn.commit()
-    return len(changed)
+    return sum(conn.execute("UPDATE face SET person_id=?, manual=0 WHERE id=? AND person_id IS NULL AND rejected=0 "  # as above
+                            "AND EXISTS (SELECT 1 FROM person WHERE id=?) "
+                            "AND NOT EXISTS (SELECT 1 FROM not_person WHERE face_id=face.id AND person_id=?)", (pid, fid, pid, pid)).rowcount for pid, fid in changed)

@@ -4,7 +4,7 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 
 ## Unreleased
 ### Added
-- People (#54): click a group to see all its faces and take out the ones that are somebody else, also later under Faces. "Show more" brings up every group, not only the largest.
+- People (#54): click a group to see all its faces and take out the ones that are somebody else, also later under Faces. Matching does not put them back; only joining people in an older version forgets that. "Show more" brings up every group, not only the largest.
 - Other names for people (#52): give a person nicknames or a last name under People, Names. Search understands all of them, and also the first or last name alone. Typing a nickname for a new face group adds it to the same person.
 - Life shows different pictures each time you open it (#52). "Use as cover" keeps one, and Edit period goes back to changing ones. Photos of hidden people, receipts and documents are avoided.
 - Phone (#35): Care, Phone gets new photos and videos from an Android phone over USB. Every file is compared with the phone by checksum, originals go to the external drives you chose, this PC gets lighter copies, and screenshots and the like can be left out. Afterwards you can make room on the phone: only files whose original was just read again on a drive are offered, and they go to the phone's trash after you confirm.

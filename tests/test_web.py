@@ -269,7 +269,7 @@ def test_wrong_faces_can_be_taken_out(faces):
     assert len(got) == 8 and ask("/api/people?show=1")[1]["all_groups"] == 2 and len(ask("/api/people?show=1")[1]["groups"]) == 1
     assert ask("/api/name_group", "POST", {"cluster": 1, "name": "Sam", "without": got[:4]})[1]["faces"] == 4
     d = ask("/api/people")[1]
-    assert {(g["cluster"], g["size"]) for g in d["groups"]} == {(1, 4), (2, 4)}  # the others can still be named
+    assert sorted(g["size"] for g in d["groups"]) == [4, 4] and d["groups"][1]["cluster"] == 2  # the others can still be named, and come first
     pid = d["people"][0]["id"]
     mine = ask(f"/api/group?person={pid}")[1]["faces"]
     assert sorted(mine) == sorted(got[4:])
@@ -278,6 +278,35 @@ def test_wrong_faces_can_be_taken_out(faces):
     d = ask("/api/people")[1]
     assert sorted(g["size"] for g in d["groups"]) == [4, 4, 4] and d["people"][0]["photos"] == 0
     assert ask("/api/take_out", "POST", {"id": pid, "faces": "x"})[0].status == 400
+
+
+def test_one_face_taken_out_can_still_be_named(faces):
+    ask, ai, conn = faces
+    got = ask("/api/group?cluster=1")[1]["faces"]
+    ask("/api/name_group", "POST", {"cluster": 1, "name": "Sam", "without": got[:1]})
+    assert {g["size"] for g in ask("/api/people")[1]["groups"]} == {1, 4}
+    pid, left = ask("/api/people")[1]["people"][0]["id"], ask("/api/people")[1]["groups"][0]["cluster"]
+    for what in ("name_group", "hide_group"):  # a second window that still shows the whole group
+        assert ask(f"/api/{what}", "POST", {"cluster": 1, "name": "Sam"})[0].status == 400
+    ask("/api/take_out", "POST", {"id": pid, "faces": got[1:2]})
+    d = ask("/api/people")[1]
+    assert sorted(g["size"] for g in d["groups"]) == [1, 1, 4] and d["all_groups"] == 3
+    assert ask("/api/name_group", "POST", {"cluster": left, "name": "Lena", "without": got[:1]})[0].status == 400  # nobody left
+    assert ask("/api/take_out", "POST", {"id": pid, "faces": got[2:3] + ["x"]})[0].status == 400
+    assert ai.execute("SELECT person_id FROM face WHERE id=?", (got[2],)).fetchone()[0] == pid
+    assert len(ask("/api/people")[1]["people"]) == 1
+    ask("/api/name_group", "POST", {"cluster": left, "name": "Lena"})
+    assert [(p["name"], p["faces"]) for p in ask("/api/people")[1]["people"]] in ([("Sam", 6), ("Lena", 1)], [("Lena", 1), ("Sam", 6)])
+
+
+def test_an_old_page_changes_nothing(faces):
+    ask, ai, conn = faces
+    ai.execute("UPDATE face SET cluster=cluster+10")
+    ai.commit()
+    assert ask("/api/name_group", "POST", {"cluster": 1, "name": "Sam"})[0].status == 400
+    assert ask("/api/hide_group", "POST", {"cluster": 1})[0].status == 400
+    d = ask("/api/people")[1]
+    assert d["people"] == d["hidden"] == [] and [g["size"] for g in d["groups"]] == [8, 4]
 
 
 def test_nicknames_of_hidden_and_deleted_people(faces):
@@ -313,6 +342,7 @@ def test_two_people_with_the_same_first_name(faces):
     for p in (a, b):
         people.set_also_called(ai, p, ["Boss"])
     assert found("boss") == 3 and ask("/api/name_group", "POST", {"cluster": 9, "name": "boss"})[0].status == 400
+    assert ask("/api/name_group", "POST", {"cluster": 9, "name": "Nobody"})[0].status == 400 and people.find_person(ai, "Nobody") is None
     assert people.parse_query(ai, "boss at the lake") == (["Sam Lake"], "boss at the")
     people.set_also_called(ai, b, ["Sam"])
     assert found("sam") == 1  # somebody's own name goes before a part of another one
