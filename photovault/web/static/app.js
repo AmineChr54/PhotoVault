@@ -545,7 +545,7 @@ const draw = {
       showTimeline(own, p.name, days.length ? `${monthName(days.at(-1))} – ${monthName(days[0])}` : "In these photos", c !== undefined && { id: lib.id[c], v: lib.v[c] }, { fresh: async () => { const r = await api(`person?id=${id}`); return () => { want = new Set(r.files); }; } });
       tools.prepend(h("button", { class: "btn", onclick: () => renamePerson(p) }, "Names"), h("button", { class: "btn", onclick: act(() => showFaces(p)) }, "Faces"),
         h("button", { class: "btn", onclick: act(async () => { await api("hide_person", { id: p.id, hidden: !p.hidden }); toast(p.hidden ? `${p.name} is back` : `${p.name} is hidden. The photos stay.`); go("people"); }) }, p.hidden ? "Show again" : "Hide"),
-        p.hidden || p.kind || /^Forgot \d+$/.test(p.name) ? h("button", { class: "btn", onclick: act(async () => { await api("ask_again", { ids: [p.id] }); go("people"); toast("Back under Who is this?"); }) }, "Ask me again") : "");
+        p.kind || /^(Hidden|Forgot) \d+$/.test(p.name) ? h("button", { class: "btn", onclick: act(async () => { await api("ask_again", { people: [{ id: p.id, name: p.name }] }); go("people"); toast("Back under Who is this?"); }) }, "Ask me again") : "");
       return;
     }
     const d = await api(`people?show=${view.groups || 24}`); if (view !== home) return;
@@ -574,7 +574,7 @@ const draw = {
       missing > 50 && d.faces ? h("p", { class: "dim" }, `${count(missing, "photo is", "photos are")} not scanned for faces yet.`) : null,
       lost.length ? h("details", {}, h("summary", {}, `${count(lost.length, "person", "people")} whose name you forgot`), h("div", { class: "people" }, ...lost.map(card))) : null,
       ...[["stranger", n => `${count(n, "person", "people")} you don't know`], ["nobody", n => `${count(n, "group", "groups")} without a real person`]].map(([k, text]) => d[k].length ? h("details", {}, h("summary", {}, text(d[k].length)), h("div", { class: "people" }, ...d[k].map(card))) : null),
-      d.hidden.length ? h("details", {}, h("summary", {}, count(d.hidden.length, "hidden person", "hidden people")), h("p", {}, h("button", { class: "btn", onclick: act(async () => { const r = await api("ask_again", { ids: d.hidden.map(p => p.id) }); await draw.people(); toast(`${count(r.people, "group is", "groups are")} back under Who is this?`); }) }, "Ask me again about all of them")), h("div", { class: "people" }, ...d.hidden.map(card))) : null));
+      d.hidden.length ? h("details", {}, h("summary", {}, count(d.hidden.length, "hidden person", "hidden people")), h("p", {}, h("button", { class: "btn", onclick: act(async () => { const r = await api("ask_again", { people: d.hidden.map(({ id, name }) => ({ id, name })) }); await draw.people(); toast([r.asked && `${count(r.asked, "group is", "groups are")} back under Who is this?`, r.shown && `${count(r.shown, "person", "people")} with a name shown again`].filter(Boolean).join(". ")); }) }, "Ask me again about all of them")), h("div", { class: "people" }, ...d.hidden.map(card))) : null));
   },
   async care() {
     const home = view, c = await api("care"), b = c.backup; if (view !== home) return;
@@ -591,8 +591,8 @@ const draw = {
       row("No date", `${count(c.undated, "file has", "files have")} no real date, so no period shows them`, null),
       row("Set aside", `${count(c.quarantine, "file", "files")} waiting in quarantine. Nothing there has been deleted.`, null),
       row("Import, duplicates, sorting and settings", "Still in the classic window while they move over here", h("button", { class: "btn", onclick: act(() => api("classic", {})) }, "Open classic window"))),
-      h("h2", {}, "What the app did"), h("div", { class: "rows" }, ...c.ops.map(o => row(new Date(o.ts * 1000).toLocaleDateString("en", { day: "numeric", month: "long", year: "numeric" }), o.summary,
-        o.undone ? h("span", { class: "dim" }, "Undone") : o.undoable ? h("button", { class: "btn", onclick: () => confirmUndo(o) }, "Undo") : null)))));
+      h("details", {}, h("summary", {}, `What the app did (${num(c.ops.length)})`), h("div", { class: "rows" }, ...c.ops.map(o => row(new Date(o.ts * 1000).toLocaleDateString("en", { day: "numeric", month: "long", year: "numeric" }), o.summary,
+        o.undone ? h("span", { class: "dim" }, "Undone") : o.undoable ? h("button", { class: "btn", onclick: () => confirmUndo(o) }, "Undo") : null))))));
   },
 };
 async function showFaces(x, named) {  // all faces of a group (named: what to do afterwards) or of a person, to take wrong ones out
@@ -729,6 +729,7 @@ async function poll() {
         break;
       }
       if (told < 0) told = j.n - 1; box.hidden = false; document.body.classList.add("working");
+      const far = $("#far"); if (far) far.textContent = j.text || j.title;
       box.replaceChildren(h("span", {}, j.text || j.title), h("button", { class: "btn", onclick: act(() => api("cancel", {})) }, "Stop"));
       await new Promise(r => setTimeout(r, 500));
     }

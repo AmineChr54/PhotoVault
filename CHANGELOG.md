@@ -29,6 +29,7 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 - In-app Help page (#28): the user guide and a What's new section render inside the app (sidebar > Help, or F1 anywhere). New About dialog (sidebar footer or Help page) with version, GitHub link, privacy note and AI model credits (including InsightFace's non-commercial licence). The first-run notice links to Help. The guide and changelog are bundled into the exe.
 
 ### Changed
+- Tidy up (#63): the suggestions are still there after closing the app, and the first search shows how far it is. "What the app did" in Care is folded, and Lighter copies has far less text.
 - Life (#63): every chapter shows several small pictures instead of one huge one, and On this day is one row.
 - Feedback (#59): the buttons are easier to see, and notes waiting for Claude are folded up.
 - Phone (#58): when the phone drops off in the middle, copying waits for it and goes on by itself once it is plugged in again.

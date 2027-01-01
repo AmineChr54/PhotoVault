@@ -328,6 +328,9 @@ def test_commas_and_forgotten_names(faces):
     p = ask("/api/people")[1]["people"][0]
     assert (p["name"], p["also"]) == ("Sam Stone", ["Sammy"])
     assert ask("/api/rename_person", "POST", {"id": pid, "name": " , "})[0].status == 400
+    other = ask("/api/name_group", "POST", {"cluster": 2, "name": "Sam Stone (cousin)"})[1]["name"]
+    two = next(p["id"] for p in ask("/api/people")[1]["people"] if p["name"] == other)
+    assert other == "Sam Stone (cousin)" and ask("/api/rename_person", "POST", {"id": two, "name": other, "also": ["Sammo"]})[1]["id"] == two  # stays apart
 
 
 def test_labels_and_asking_again(faces):
@@ -338,10 +341,10 @@ def test_labels_and_asking_again(faces):
     d = ask("/api/people")[1]
     assert d["people"] == d["groups"] == d["nobody"] == [] and [p["id"] for p in d["stranger"]] == [pid] and len(d["hidden"]) == 1
     assert ask(f"/api/person?id={pid}")[1]["kind"] == "stranger"
-    assert ask("/api/ask_again", "POST", {"ids": [pid, d["hidden"][0]["id"]]})[1] == {"people": 2}
+    assert ask("/api/ask_again", "POST", {"people": [{"id": pid, "name": "Stranger 1"}, d["hidden"][0]]})[1] == {"asked": 2, "shown": 0}
     d = ask("/api/people")[1]
     assert d["hidden"] == d["stranger"] == [] and sorted(g["size"] for g in d["groups"]) == [4, 8]
-    assert ask("/api/ask_again", "POST", {"ids": "1"})[0].status == 400
+    assert ask("/api/ask_again", "POST", {"people": "1"})[0].status == 400
 
 
 def test_an_old_page_changes_nothing(faces):
@@ -681,6 +684,20 @@ def test_series_is_suggested_and_can_be_kept(series):
     ask("/api/find_suggestions", "POST", {})
     finish(app)
     assert ask("/api/suggestions")[1]["series"] == []
+
+
+def test_suggestions_are_still_there_after_closing_the_app(series):
+    ask, app, conn, lib = series
+    again = type(app)()
+    assert again.found == (list(app.found[0]), list(app.found[1]), app.found[2]) and len(again.suggestions({})["series"]) == 1
+    ids = app.found[0][0]["ids"]
+    os.utime(lib / "s1.jpg", (1_650_000_000,) * 2)
+    scanner.scan(app.settings, conn=conn)
+    assert again.suggestions({})["series"] == []  # one of them is different now
+    ask("/api/keep", "POST", {"ids": ids, "lib": ask("/api/timeline")[1]["version"], "series": True})
+    assert type(app)().found[0] == []
+    (config.APP_DIR / "suggestions.json").write_text("[1, 2", encoding="utf-8")
+    assert type(app)().found is None
 
 
 def test_old_suggestions_never_reach_another_photo(series):

@@ -224,7 +224,12 @@ def test_labels_instead_of_a_name(conn):
     hid = people.hide_cluster(conn, 3)
     r = people.this_is(conn, ids[3], kind="nobody")
     assert r["name"] == "No person 2" and r["more"] == 0
-    assert people.ask_again(conn, [hid, blur, 9999]) == 2  # two groups again, not one
+    name = dict(conn.execute("SELECT id, name FROM person").fetchall())
+    for old in ((9999, "Hidden 9"), (who, "Stranger 7")):  # an old page: nobody is asked again, also not the right ones beside it
+        with pytest.raises(ValueError):
+            people.ask_again(conn, [(hid, name[hid]), old])
+    assert people.ask_again(conn, [(hid, name[hid]), (blur, name[blur])]) == {"asked": 2, "shown": 0}  # two groups again, not one
+    assert people.count_clusters(conn, 4) == 2  # asked about although they are small
     rows = {r["id"]: r for r in conn.execute("SELECT id, cluster, person_id, manual FROM face")}
     assert rows[ids[1]]["person_id"] is rows[ids[2]]["person_id"] is None and rows[ids[1]]["cluster"] != rows[ids[2]]["cluster"]
     assert not conn.execute("SELECT 1 FROM person WHERE hidden=1").fetchone() and not conn.in_transaction
@@ -233,6 +238,38 @@ def test_labels_instead_of_a_name(conn):
     lost = people.name_group(conn, rows[ids[1]]["cluster"], "forgot")[0]
     people.merge_persons(conn, lost, who)  # the name came back: "Forgot 1" is no nickname
     assert people.also_called(conn, who) == []
+    people.set_also_called(conn, who, ["Lenny"])
+    with pytest.raises(ValueError):
+        people.ask_again(conn, [(who, "Lena")])  # named and not hidden
+    people.set_hidden(conn, who, True)
+    assert people.ask_again(conn, [(who, "Lena")]) == {"asked": 0, "shown": 1}  # her name stays
+    assert [p["name"] for p in people.persons(conn)] == ["Lena"] and people.also_called(conn, who) == ["Lenny"]
+
+
+def test_brackets_tell_two_people_apart(conn):
+    for n in range(1, 4):
+        add_photo(conn, f"p{n}", unit(1, 0))
+        add_face(conn, f"p{n}", unit(1, 0, 0), cluster=n)
+    one, two = people.name_group(conn, 1, "Max (uncle)")[0], people.name_group(conn, 2, "Max (cousin)")[0]
+    assert one != two and [p["name"] for p in people.persons(conn)] == ["Max", "Max (cousin)"] and people.also_called(conn, one) == ["uncle"]
+    assert people.read_name(conn, "Max (friend), Maxi", one) == ["Max", "friend", "Maxi"]
+
+
+def test_no_real_person_is_only_that_face(conn):
+    add_photo(conn, "p", unit(1, 0))
+    ids = [add_face(conn, "p", unit(1, 0, 0), cluster=1) for _ in range(5)]
+    assert people.this_is(conn, ids[0], kind="nobody")["faces"] == 1
+    assert conn.execute("SELECT COUNT(*) FROM face WHERE person_id IS NULL AND cluster=1").fetchone()[0] == 4
+
+
+def test_a_label_ends_when_an_older_version_gives_a_name(tmp_path):
+    c = store.connect(tmp_path / "ai.db")
+    c.executemany("INSERT INTO person(name, kind) VALUES (?,'stranger')", [("Stranger 1",), ("Lena",)])
+    c.commit()
+    c.close()
+    c = store.connect(tmp_path / "ai.db")
+    assert [tuple(r) for r in c.execute("SELECT name, kind FROM person")] == [("Stranger 1", "stranger"), ("Lena", "")]
+    c.close()
 
 
 def test_one_face_in_a_photo(conn):

@@ -68,7 +68,7 @@ draw.tidy = async kind => {
   const again = () => h("button", { class: "btn", onclick: act(async () => { await api("find_suggestions", {}); poll(); }) }, "Look again");
   if (!d.ready) {
     if (looked) return main.replaceChildren(h("div", { class: "page" }, h("h1", {}, "Tidy up"), h("p", { class: "dim" }, "There are no suggestions yet."), again()));
-    looked = true; main.replaceChildren(h("div", { class: "page" }, h("h1", {}, "Tidy up"), h("p", { class: "dim" }, "Looking for near-identical photos, screenshots, blurry pictures and more. The first time takes a few minutes. Nothing is moved.")));
+    looked = true; main.replaceChildren(h("div", { class: "page" }, h("h1", {}, "Tidy up"), h("p", { class: "dim" }, "Looking for near-identical photos, screenshots, blurry pictures and more. This takes a few minutes, and only the first time. They appear here by themselves."), h("p", { id: "far" }, "Starting")));
     try { await api("find_suggestions", {}); poll(); } catch (e) { main.firstChild.append(h("p", {}, e.message), again()); }
     return;
   }
@@ -148,17 +148,18 @@ draw.light = async () => {
   const go2 = (name, label, cls = "btn", body = {}) => h("button", { class: cls, onclick: act(async () => { const r = await api(name, body); if (!r.cancelled) poll(); }) }, label);
   const row = (title, text, btn) => h("div", {}, h("div", {}, h("b", {}, title), h("p", {}, text)), btn), files = g => `${count(g.files, "file", "files")}, ${gb(g.bytes)}`;
   const start = () => {
-    dialog.replaceChildren(h("h1", {}, `Make ${count(p.ready.files, "lighter copy", "lighter copies")}?`), h("p", {}, "Each original on the drive is read and compared first. Only if it is the same, the file on this PC is replaced by a smaller one. The replaced files wait in quarantine, so Undo in Care brings them back. This takes hours for a large library. You can stop and go on later. Keep the drive connected."), h("p", { class: "warn" }, "Once you empty the quarantine, the drive holds the only full version. Two drives are safer than one. If Photo Vault is also installed on another PC or in another folder, update it first: older versions do not know lighter copies."),
+    dialog.replaceChildren(h("h1", {}, `Make ${count(p.ready.files, "lighter copy", "lighter copies")}?`), h("p", {}, "Keep the drive connected. This can take hours, and you can stop and go on any time. Undo is in Care."), h("p", { class: "warn" }, "Once you empty the quarantine, only the drive has the full versions. Two drives are safer than one. Photo Vault on another PC has to be updated first."),
       h("div", { class: "end" }, h("button", { class: "btn", onclick: () => dialog.close() }, "Cancel"), h("button", { class: "main-btn", onclick: act(async () => { dialog.close(); await api("lighten", {}); poll(); }) }, "Start")));
     dialog.showModal();
   };
-  main.replaceChildren(h("div", { class: "page narrow" }, h("h1", {}, "Lighter copies"), h("p", { class: "dim" }, "Your drives keep the full originals, this PC keeps smaller versions made for the screen. A file is only replaced after its original on the drive has been compared byte for byte."),
+  main.replaceChildren(h("div", { class: "page narrow" }, h("h1", {}, "Lighter copies"), h("p", { class: "dim" }, "Smaller versions here, the originals on your drives. Each original is checked first."),
     h("div", { class: "rows" },
-      d.files ? row("On this PC", `${count(d.files, "lighter copy", "lighter copies")}, ${gb(d.saved)} smaller than the originals`, null) : "",
-      d.waiting_files ? row("Waiting in quarantine", `${count(d.waiting_files, "replaced file", "replaced files")}, ${gb(d.waiting)}. The space is free once you send them to the Recycle Bin and empty it. After that, only your drives have the full versions.`, h("button", { class: "btn", onclick: act(() => api("classic", {})) }, "Open classic window")) : "",
-      row("Originals", d.known ? `${count(d.known, "file", "files")} on your drives are known, ${gb(d.known_bytes)}` : "Choose the folder with the originals on an external drive. Reading everything once takes a while.", go2("find_originals", d.known ? "Add a folder" : "Choose folder", d.known ? "btn" : "main-btn")),
-      p ? row("Can be lighter", files(p.ready) + (p.ready.away ? `. The drive is not connected for ${num(p.ready.away)} of them.` : ""), h("button", { class: "main-btn", disabled: !p.ready.files, onclick: start }, "Make lighter copies")) : d.known ? row("Can be lighter", "Compare this PC with the known originals", go2("find_originals", "Look", "main-btn", { again: true })) : "",
-      p && p.without.files ? row("No original on a drive", `${files(p.without)}. These stay as they are.`, null) : "", p && p.keep.files ? row("Stay as they are", `${files(p.keep)}. They would not get smaller, or their quality would suffer.`, null) : "")));
+      p ? row("Can be lighter", files(p.ready) + (p.ready.away ? `. Connect the drive for ${num(p.ready.away)} of them.` : ""), h("button", { class: "main-btn", disabled: !p.ready.files, onclick: start }, "Make lighter copies"))
+        : d.known ? row("How much can be lighter?", "Compares this PC with your drives", go2("find_originals", "Look", "main-btn", { again: true })) : row("Where are the originals?", "Choose their folder on a drive", go2("find_originals", "Choose folder", "main-btn")),
+      d.files ? row("Lighter already", `${count(d.files, "file", "files")}, ${gb(d.saved)} saved`, null) : "",
+      d.waiting_files ? row("Waiting in quarantine", `${count(d.waiting_files, "full version", "full versions")}, ${gb(d.waiting)}. The space is free once you empty it.`, h("button", { class: "btn", onclick: act(() => api("classic", {})) }, "Open classic window")) : ""),
+    d.known ? h("details", {}, h("summary", {}, "More"), h("div", { class: "rows" }, row("Originals on your drives", `${count(d.known, "file", "files")}, ${gb(d.known_bytes)}`, go2("find_originals", "Add a folder")),
+      p && p.without.files ? row("No original on a drive", `${files(p.without)}. These stay as they are.`, null) : "", p && p.keep.files ? row("Small enough already", files(p.keep), null) : "")) : ""));
 };
 
 /* ---------- a spoken caption, written down on this PC ---------- */

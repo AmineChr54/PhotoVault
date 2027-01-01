@@ -103,7 +103,7 @@ class App:
 
     def __init__(self):
         self.seen = {}  # what the page was given lately, version -> {id: (path, size, modified time)}
-        self.found = None  # the last tidy-up suggestions
+        self.found = self._read_found()  # the last tidy-up suggestions
         self.on_phone = self.off_phone = None  # what is new on the phone, and what could be cleared from it
         self.originals = None  # what the last look at a drive with originals said
         self.encoder = Encoder()
@@ -203,6 +203,23 @@ class App:
         return {"points": places.points(self.conn)}
 
     # ----- tidying up: suggestions only, the user decides
+    @staticmethod
+    def _read_found():
+        """The suggestions from before the app was closed. Files that are different now are left out by suggestions()."""
+        try:
+            series, kinds, was = json.loads((config.APP_DIR / "suggestions.json").read_text(encoding="utf-8"))
+            return series, kinds, {int(i): tuple(v) for i, v in was.items()}
+        except (OSError, ValueError, TypeError, AttributeError):
+            return None
+
+    def _keep_found(self):
+        f = config.APP_DIR / "suggestions.json"
+        try:
+            f.with_suffix(".tmp").write_text(json.dumps(self.found), encoding="utf-8")
+            os.replace(f.with_suffix(".tmp"), f)
+        except OSError:
+            pass  # only looked for again next time
+
     def find_suggestions(self, _b):
         def fn(c, p, x):
             # taken first: whatever changes while this runs is left out later
@@ -220,6 +237,7 @@ class App:
             series, kinds = bestshot.find(c, p, x, faces), junk.find(c, tags, p, x)
             ids = {i for s in series for i in s["ids"]} | {i for k in kinds for i in k["ids"]}
             self.found = (series, kinds, {i: was[i] for i in ids if i in was})
+            self._keep_found()
             return {"series": len(series), "kinds": len(kinds)}
         return self._start("Looking for photos you may not need", fn)
 
@@ -248,6 +266,7 @@ class App:
             gone = set(ids)
             self.found = ([s for s in series if not (b.get("series") and gone >= set(s["ids"]))],
                           kinds if b.get("series") else [{**k, "ids": [i for i in k["ids"] if i not in gone]} for k in kinds], was)
+            self._keep_found()
         return {}
 
     # ----- edits: always a second file, the original is only read
@@ -346,7 +365,10 @@ class App:
         return {"id": people.label_group(self.ai, int(b["cluster"]), str(b.get("label") or ""))}
 
     def ask_again(self, b):
-        return {"people": people.ask_again(self.ai, self._faces(b.get("ids")))}
+        who = b.get("people")
+        if not isinstance(who, list) or not all(isinstance(p, dict) for p in who):
+            raise ValueError("People must be a list")
+        return people.ask_again(self.ai, [(int(p["id"]), str(p.get("name"))) for p in who])
 
     def hide_group(self, b):
         return {"id": people.hide_cluster(self.ai, int(b["cluster"]))}
@@ -357,7 +379,9 @@ class App:
 
     def rename_person(self, b):
         """A new name, or the name of someone who is already there: then both become one person. also: their other names."""
-        pid, (name, *more) = int(b["id"]), people.split_names(b.get("name") or "") or [""]
+        pid, name = int(b["id"]), str(b.get("name") or "").strip()
+        was = self.ai.execute("SELECT name FROM person WHERE id=?", (pid,)).fetchone()
+        name, *more = [name] if was and was["name"] == name else people.read_name(self.ai, name, pid) or [""]
         if not name:
             raise ValueError("Type a name first")
         also = b.get("also")

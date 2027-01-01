@@ -47,14 +47,24 @@ def person_id(conn, name: str) -> int:
 
 
 def split_names(text: str) -> list:
-    """What was typed for one person: the name, then other names, after commas or in brackets."""
-    return [" ".join(n.split()) for n in re.split(r"[,;()]", str(text)) if n.strip()]
+    """What was typed for one person: the name, then other names, separated by commas."""
+    return [" ".join(n.split()) for n in re.split(r"[,;]", str(text)) if n.strip()]
+
+
+def read_name(conn, text: str, pid=None) -> list:
+    """split_names(), and "Jed (my nephew)" is Jed, also called my nephew. But if there is a Jed already, the brackets tell the
+    two apart and stay. pid: whose new name it is."""
+    names = split_names(text)
+    m = names and re.fullmatch(r"(.+?) ?\((.+)\)", names[0])
+    if m and not conn.execute("SELECT 1 FROM person WHERE lower(name)=lower(?) AND id IS NOT ?", (m[1], pid)).fetchone():
+        names[:1] = [m[1], m[2].strip()]
+    return names
 
 
 def _typed(conn, text: str) -> int:
     """The person meant by what was typed for a group. "Forgot" is no name: everyone whose name was forgotten stays their own
     person, as Forgot 1, Forgot 2 and so on. Part of a larger change, so it does not commit."""
-    names = split_names(text)
+    names = read_name(conn, text)
     if not names:
         raise ValueError("Type a name first")
     if names[0].casefold() in FORGOT:
@@ -253,14 +263,28 @@ def label_group(conn, cluster: int, kind: str) -> int:
 
 
 @_whole
-def ask_again(conn, pids) -> int:
-    """These people are unnamed groups again, one for each, and the page asks who they are. Returns how many."""
-    n = 0
-    for pid in pids:
+def ask_again(conn, who) -> dict:
+    """who: [(id, name the page showed)] of people without a real name. They are unnamed groups again, one for each, and the page
+    asks who they are. Somebody hidden who has a name is only shown again. Returns {"asked", "shown"}."""
+    _write(conn)
+    out = {"asked": 0, "shown": 0}
+    for pid, name in who:
+        p = conn.execute("SELECT name, hidden, kind FROM person WHERE id=?", (int(pid),)).fetchone()
+        empty = p and (p["kind"] or re.fullmatch(r"(Hidden|Forgot) \d+", p["name"]))
+        if not p or p["name"] != name or not (empty or p["hidden"]):  # an old page: this may be somebody else by now
+            raise ValueError("People have changed. Open People again")
+        if not empty:
+            conn.execute("UPDATE person SET hidden=0 WHERE id=?", (int(pid),))
+            out["shown"] += 1
+            continue
         new = _new_groups(conn)
-        conn.execute("UPDATE face SET person_id=NULL, manual=0, cluster=? WHERE person_id=?", (new, int(pid)))
-        n += conn.execute("DELETE FROM person WHERE id=?", (int(pid),)).rowcount
-    return n
+        ids = [r["id"] for r in conn.execute("SELECT id FROM face WHERE person_id=?", (int(pid),))]
+        conn.executemany("UPDATE face SET person_id=NULL, manual=0, cluster=? WHERE id=?", [(new, i) for i in ids])
+        if len(ids) < 4:  # too small to be asked about, except for what the user has touched (see SHOWN). Nobody has number 0
+            conn.executemany("INSERT OR IGNORE INTO not_person(face_id, person_id) VALUES (?,0)", [(i,) for i in ids])
+        conn.execute("DELETE FROM person WHERE id=?", (int(pid),))
+        out["asked"] += 1
+    return out
 
 
 def _hidden_person(conn) -> int:
@@ -318,7 +342,7 @@ def faces_in(conn, path: str) -> list | None:
 
 @_whole
 def this_is(conn, face_id: int, name=None, kind="") -> dict:
-    """Name the person behind one face, or give them one of LABELS, or hide them if there is neither. The rest of an unnamed group comes along, and so do
+    """Name the person behind one face, or give them one of LABELS, or hide them if there is neither. The rest of an unnamed group comes along (not for "nobody"), and so do
     faces nobody named by hand that look more like this one than like the person they were given to.
     Returns {"person", "name", "faces": how many, "more": how many of them were found by likeness}."""
     _write(conn)
@@ -330,7 +354,7 @@ def this_is(conn, face_id: int, name=None, kind="") -> dict:
     if old == pid:
         conn.execute("UPDATE face SET manual=1 WHERE id=?", (face_id,))
     else:
-        if old is None and (face["cluster"] if face["cluster"] is not None else -1) >= 0:
+        if kind != "nobody" and old is None and (face["cluster"] if face["cluster"] is not None else -1) >= 0:
             ids += [r["id"] for r in conn.execute("SELECT id FROM face WHERE cluster=? AND person_id IS NULL AND rejected=0 AND id<>? "
                                                   "AND id NOT IN (SELECT face_id FROM not_person WHERE person_id=?)", (face["cluster"], face_id, pid))]
         if old is not None:
