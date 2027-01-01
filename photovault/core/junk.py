@@ -1,5 +1,6 @@
 """Things the user may not want to keep: screenshots, blurry or blank photos, forwarded pictures and so on. Only
 suggestions: files are read, never changed, and what was looked after (favourite, caption, own date) is never listed."""
+import functools
 import os
 import re
 import struct
@@ -33,6 +34,7 @@ DOCUMENT_TAGS = {"document", "receipt"}
 _SCREEN = re.compile(r"screen[ _-]?shot|bildschirmfoto|capture[ _]d.[eé]cran", re.I)
 _SCREEN_DIRS = {"screenshot", "screenshots", "screenshots & recordings", "bildschirmfotos"}
 _GAME_DIRS = re.compile(r"gaming|games|steam", re.I)
+_PAPER_DIRS = re.compile(r"((desktop|phone) ?)?(wallpapers?|backgrounds?)|hintergrundbilder|fonds? d.[eé]cran", re.I)
 _CHAT = re.compile(r"(img|vid|photo|stk)-\d{8}-wa\d{4}|whatsapp (image|video) \d|fb_img_\d|received_\d{6}", re.I)
 _CHAT_DIRS = re.compile(r"sent|whatsapp|(whatsapp|telegram|viber)( business)? "
                         r"(images|video|documents|stickers|animated gifs)", re.I)
@@ -78,6 +80,59 @@ def _by_name(r, tags):
     if chat and not r["camera"]:  # chat apps remove the camera data, so with it this is an original
         return "forwarded"
     return None
+
+
+_SHARED = re.compile(r"received_\d|fb_img_\d|messenger|\d{5,}(_\d{5,})+_[a-z](\W|$)|(img|photo)-\d{8}-wa\d{4}|whatsapp image \d", re.I)
+_SHARED_DIRS = re.compile(r"messenger|facebook|whatsapp|instagram|telegram|viber", re.I)
+
+
+def shared(rel) -> bool:
+    """Sent by somebody or saved from a social network, by the name or the folder. Such pictures have lost their camera
+    data and their date, so they can be from any time: also the old family photos that relatives send around."""
+    folder, name = os.path.split(rel)
+    return bool(_SHARED.match(name) or _SHARED_DIRS.search(folder))
+
+
+OWN = 20  # so many pictures from one source are the user's own, and not single finds from the web
+
+
+@functools.lru_cache(1 << 17)  # asked for the whole library each time Life opens
+def _place(root, rel) -> str:
+    parts = rel.split(os.sep)
+    if any(_PAPER_DIRS.fullmatch(d.strip()) for d in parts[:-1]):
+        return "wallpapers"
+    return _by_name({"root": root, "rel": rel, "path": "", "name": parts[-1], "kind": "image", "camera": None}, {}) or ""
+
+
+def no_memories(conn, faces) -> tuple:
+    """(ids of pictures that are clearly no memories, day of the first photo from one of the user's own cameras or None).
+    Periods don't show these by themselves; nothing else happens to them. In doubt a picture is not in here.
+
+    Screenshots and wallpapers always count. A picture saved from the web often has the date, and even the camera, of a
+    stranger's photo. That can only be told for the time before the user had a camera: later it may be from a friend.
+    faces: {path: "known", "some" or "none"}. A path that is missing was not searched for faces yet."""
+    rows = [r for r in conn.execute(f"""SELECT id, path, root, rel, camera, date_taken, date_src, {LOOKED_AFTER} AS kept FROM files
+                                        WHERE kind='image' AND date_taken IS NOT NULL AND date_src<>'mtime'""") if not r["kept"]]
+    shots = {}
+    for r in rows:
+        if r["camera"]:  # one photo of somebody the user knows is enough
+            shots[r["camera"]] = shots.get(r["camera"], 0) + (OWN if faces.get(r["path"]) == "known" else 1)
+    own = {c for c, n in shots.items() if n >= OWN}
+    first = min((r["date_taken"][:10] for r in rows if r["camera"] in own and r["date_src"] == "exif"), default=None)
+    early = {r["id"] for r in rows if first and r["date_taken"][:10] < first}
+    # Old prints that were scanned and got their real date have no camera either, but then there are many, with people in them.
+    scans = sum(r["id"] in early and not r["camera"] and r["date_src"] == "exif" and faces.get(r["path"]) != "none" for r in rows) >= OWN
+    odd = set()
+    for r in rows:
+        face, place = faces.get(r["path"]), _place(r["root"], r["rel"])
+        sent = not r["camera"] and shared(r["rel"])
+        if face == "known" or r["camera"] in own or sent and face != "none":
+            continue
+        found = r["id"] in early and not sent and r["date_src"] != "filename" and \
+            (face == "none" and (r["camera"] or not scans) or not r["camera"] and r["date_src"] == "exif" and not scans)
+        if place == "wallpapers" or place == "screenshots" and not r["camera"] or found:
+            odd.add(r["id"])
+    return odd, first
 
 
 def _table(conn) -> None:

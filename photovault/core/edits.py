@@ -399,7 +399,7 @@ def save_copy(conn, settings, file_id, edit) -> str:
     an HDR gain map or depth picture is left out. XMP is dropped, because it describes exactly these extras.
     A corrected date and "hidden" carry over to the copy, "favourite" does not."""
     edit = check(edit)
-    row = conn.execute(f"""SELECT files.path, files.kind, files.date_taken, files.date_src, m.hidden, m.trusted, m.date
+    row = conn.execute(f"""SELECT files.path, files.kind, files.date_taken, files.date_src, m.hidden, m.trusted, m.date, {marks.ROUGH} AS rough
                            FROM files LEFT JOIN marks m ON m.key={marks.KEY} WHERE files.id=?""", (int(file_id),)).fetchone()
     if row is None:
         raise LookupError("That photo is not there any more")
@@ -426,6 +426,8 @@ def save_copy(conn, settings, file_id, edit) -> str:
             conn.execute(f"""INSERT INTO marks(key, date) SELECT {marks.KEY}, ? FROM files WHERE path=? AND date_taken<>?
                              ON CONFLICT(key) DO UPDATE SET date=excluded.date""", (row["date_taken"], dst, row["date_taken"]))
             marks.apply_dates(conn)
+        if row["rough"]:
+            conn.execute(f"INSERT OR IGNORE INTO rough_dates(key, date) SELECT {marks.KEY}, date_taken FROM files WHERE path=?", (dst,))
         db.new_op(conn, "edit", f"Saved an edited copy: {os.path.basename(dst)}", False)
         conn.commit()
     return dst

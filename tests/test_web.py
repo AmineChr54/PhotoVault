@@ -214,7 +214,7 @@ def test_name_a_group_and_find_the_photos(faces):
     ask, ai, conn = faces
     d = ask("/api/people")[1]
     assert [g["cluster"] for g in d["groups"]] == [1, 2] and d["scanned"] == 3 and d["photos"] == 4
-    assert ask("/api/name_group", "POST", {"cluster": 1, "name": " Sam "})[1] == {"faces": 8, "name": "Sam"}
+    assert ask("/api/name_group", "POST", {"cluster": 1, "name": " Sam "})[1].items() >= {"faces": 8, "name": "Sam"}.items()
     d = ask("/api/people")[1]
     assert [(p["name"], p["photos"]) for p in d["people"]] == [("Sam", 2)] and len(d["groups"]) == 1
     got = ask(f"/api/person?id={d['people'][0]['id']}")[1]["files"]
@@ -257,9 +257,9 @@ def test_other_names(faces):
     for text in ("Samuel Stone", "sammy", "uncle s", "samuel", "Stone"):
         assert len(ask(f"/api/search?q={text.replace(' ', '%20')}")[1]["ids"]) == 2, text
     # another group under the nickname is the same person
-    assert ask("/api/name_group", "POST", {"cluster": 2, "name": "SAMMY"})[1] == {"faces": 4, "name": "Samuel Stone"}
+    assert ask("/api/name_group", "POST", {"cluster": 2, "name": "SAMMY"})[1].items() >= {"faces": 4, "name": "Samuel Stone"}.items()
     assert [(p["id"], p["photos"]) for p in ask("/api/people")[1]["people"]] == [(pid, 3)]
-    assert rename(pid, "Sammy", "Samuel")[1] == {"id": pid}  # the nickname becomes the name
+    assert rename(pid, "Sammy", "Samuel")[1].items() >= {"id": pid}.items()  # the nickname becomes the name
     assert ask(f"/api/person?id={pid}")[1]["also"] == ["Samuel"]
     ask("/api/rename_person", "POST", {"id": pid, "name": "Sam"})  # without a list they stay
     assert ask(f"/api/person?id={pid}")[1]["also"] == ["Samuel"]
@@ -277,7 +277,7 @@ def test_wrong_faces_can_be_taken_out(faces):
     mine = ask(f"/api/group?person={pid}")[1]["faces"]
     assert sorted(mine) == sorted(got[4:])
     other = ask("/api/group?cluster=2")[1]["faces"][0]
-    assert ask("/api/take_out", "POST", {"id": pid, "faces": mine + [other]})[1] == {"faces": 4}  # only faces of this person
+    assert ask("/api/take_out", "POST", {"id": pid, "faces": mine + [other]})[1].items() >= {"faces": 4}.items()  # only faces of this person
     d = ask("/api/people")[1]
     assert sorted(g["size"] for g in d["groups"]) == [4, 4, 4] and d["people"][0]["photos"] == 0
     assert ask("/api/take_out", "POST", {"id": pid, "faces": "x"})[0].status == 400
@@ -323,7 +323,7 @@ def test_one_face_taken_out_can_still_be_named(faces):
 def test_commas_and_forgotten_names(faces):
     ask, ai, conn = faces
     got = ask("/api/group?cluster=1")[1]["faces"]
-    assert ask("/api/name_group", "POST", {"cluster": 1, "name": "forgot", "without": got[:1]})[1] == {"faces": len(got) - 1, "name": "Forgot 1"}
+    assert ask("/api/name_group", "POST", {"cluster": 1, "name": "forgot", "without": got[:1]})[1].items() >= {"faces": len(got) - 1, "name": "Forgot 1"}.items()
     pid = ask("/api/people")[1]["people"][0]["id"]
     assert ask("/api/rename_person", "POST", {"id": pid, "name": "Sam Stone, Sammy"})[0].status == 200
     p = ask("/api/people")[1]["people"][0]
@@ -342,7 +342,7 @@ def test_labels_and_asking_again(faces):
     d = ask("/api/people")[1]
     assert d["people"] == d["groups"] == d["nobody"] == [] and [p["id"] for p in d["stranger"]] == [pid] and len(d["hidden"]) == 1
     assert ask(f"/api/person?id={pid}")[1]["kind"] == "stranger"
-    assert ask("/api/ask_again", "POST", {"people": [{"id": pid, "name": "Stranger 1"}, d["hidden"][0]]})[1] == {"asked": 2, "shown": 0}
+    assert ask("/api/ask_again", "POST", {"people": [{"id": pid, "name": "Stranger 1"}, d["hidden"][0]]})[1].items() >= {"asked": 2, "shown": 0}.items()
     d = ask("/api/people")[1]
     assert d["hidden"] == d["stranger"] == [] and sorted(g["size"] for g in d["groups"]) == [4, 8]
     assert ask("/api/ask_again", "POST", {"people": "1"})[0].status == 400
@@ -364,6 +364,46 @@ def test_family_tree(faces):
     assert two in {p["id"] for p in ask("/api/family")[1]["people"]}
     assert ask("/api/family_undo", "POST", {"change": r["change"]})[0].status == 400  # would bring back who is gone
     assert ask("/family.js")[0].status == ask("/family.css")[0].status == 200
+
+
+def test_circles_and_taking_back(faces):
+    ask, ai, conn = faces
+    ask("/api/name_group", "POST", {"cluster": 1, "name": "Ben"})
+    ai.execute("INSERT INTO face(hash,score,emb,cluster) VALUES ('ha',.9,x'00',2)")  # the second group is in a.jpg too
+    ai.commit()
+    ask("/api/name_group", "POST", {"cluster": 2, "name": "Nora"})
+    ben, nora = (next(p["id"] for p in ask("/api/people")[1]["people"] if p["name"] == n) for n in ("Ben", "Nora"))
+    r = ask("/api/circle_make", "POST", {"name": "Band", "ids": [ben, nora]})[1]
+    c = ask(f"/api/circle?id={r['id']}")[1]
+    name = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM files")}
+    assert [name[i] for i in c["together"]] == ["a.jpg"] and sorted(name[i] for i in c["all"]) == ["a.jpg", "b.jpg", "c.jpg"]
+    top = ask("/api/people")[1]["top"]
+    assert top["friends"]["circles"] == ["Band"] and top["friends"]["people"] == len(top["friends"]["faces"]) == 2 and top["family"]["people"] == 0
+    assert ask("/api/friends")[1]["ideas"] == [] and ask("/api/people?show=1")[1]["top"] is None
+    assert ask("/api/person_join", "POST", {"id": nora, "into": ben})[1] == {"together": 1, "undo": None}  # two faces in one photo: asks first
+    j = ask("/api/person_join", "POST", {"id": nora, "into": ben, "sure": True})[1]
+    assert j["id"] == ben and [p["id"] for p in ask(f"/api/circle?id={r['id']}")[1]["people"]] == [ben]
+    assert ask("/api/people_undo", "POST", {"n": r["undo"]})[0].status == 400  # only the last one
+    assert ask("/api/people_undo", "POST", {"n": j["undo"]})[0].status == 200
+    assert {p["id"] for p in ask(f"/api/circle?id={r['id']}")[1]["people"]} == {ben, nora}
+    forgot = ask("/api/move_faces", "POST", {"id": nora, "faces": [ask(f"/api/group?person={nora}")[1]["faces"][0]], "name": "forgot"})[1]["person"]
+    assert ask("/api/person_join", "POST", {"id": ben, "into": forgot, "sure": True})[1]["id"] == ben  # the real name stays
+    for bad in ({"id": ben, "into": 999}, {"id": ben, "into": ben}):
+        assert ask("/api/person_join", "POST", bad)[0].status == 400
+    assert ask("/api/circle?id=99")[0].status == 404
+    assert all(ask(f"/{f}")[0].status == 200 for f in ("people.js", "circles.js", "people.css"))
+
+
+def test_later_and_split(faces):
+    ask, ai, conn = faces
+    r = ask("/api/ask_later", "POST", {"cluster": 1})[1]
+    d = ask("/api/people")[1]
+    assert [g["cluster"] for g in d["groups"]] == [2] and [g["cluster"] for g in d["later"]] == [1] and d["all_groups"] == 1
+    ask("/api/people_undo", "POST", {"n": r["undo"]})
+    got = ask("/api/group?cluster=1")[1]["faces"]
+    new = ask("/api/split_group", "POST", {"cluster": 1, "faces": got[:2]})[1]["cluster"]
+    assert {g["cluster"]: g["size"] for g in ask("/api/people")[1]["groups"]} == {1: 6, 2: 4, new: 2}
+    assert ask("/api/split_group", "POST", {"cluster": 1, "faces": "x"})[0].status == 400
 
 
 def test_questions_and_moving_faces(faces):
@@ -415,7 +455,7 @@ def test_nicknames_of_hidden_and_deleted_people(faces):
     people.set_also_called(ai, ben, ["Benny; B, Stone", "Benny"])
     assert people.also_called(ai, ben) == ["Benny B Stone", "Benny"]
     people.set_hidden(ai, ben, True)
-    assert ask("/api/name_group", "POST", {"cluster": 2, "name": "Benny"})[1] == {"faces": 4, "name": "Benny"}
+    assert ask("/api/name_group", "POST", {"cluster": 2, "name": "Benny"})[1].items() >= {"faces": 4, "name": "Benny"}.items()
     assert [(p["name"], p["photos"]) for p in ask("/api/people")[1]["people"]] == [("Benny", 1)]
     # an older version joins people without knowing about other names
     other = people.find_person(ai, "Benny")
@@ -447,7 +487,7 @@ def test_two_people_with_the_same_first_name(faces):
     people.set_hidden(ai, b, True)
     assert found("lake") == 0 and found("sam") == 2
     people.set_hidden(ai, b, False)
-    assert ask("/api/rename_person", "POST", {"id": a, "name": "Sam"})[1] == {"id": a}  # a nickname of somebody else joins nobody
+    assert ask("/api/rename_person", "POST", {"id": a, "name": "Sam"})[1].items() >= {"id": a}.items()  # a nickname of somebody else joins nobody
     assert len(ask("/api/people")[1]["people"]) == 2
     people.rename_person(ai, a, "Sam Stone")
     people.merge_persons(ai, b, a)

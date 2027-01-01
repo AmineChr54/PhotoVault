@@ -172,16 +172,24 @@ def run(limit=None, use_faces=True, prefer_gpu=True, cancel=None, workers=4, sam
 
     def flush():
         nonlocal n, nfaces, t_inf
-        ok = []
+        ok, known = [], []
         for b in batch:
             if "error" in b:
                 continue
-            if conn.execute("SELECT 1 FROM embedding WHERE hash=?", (b["hash"],)).fetchone() or                     any(o["hash"] == b["hash"] for o in ok):
-                # identical content already indexed (duplicate copy): just remember this path
-                conn.execute("INSERT OR REPLACE INTO seen(path,size,mtime,hash) VALUES (?,?,?,?)",
-                             (b["path"], b["size"], b["mtime"], b["hash"]))
+            if conn.execute("SELECT 1 FROM embedding WHERE hash=?", (b["hash"],)).fetchone() or any(o["hash"] == b["hash"] for o in ok):
+                known.append(b)
             else:
                 ok.append(b)
+        # everything slow comes before the first write: the user may be naming people meanwhile and must not wait for it
+        t1 = time.time()
+        emb = sig.encode_images(np.stack([sig.prep(b["img"]) for b in ok])) if ok else []
+        found = {}
+        for b in ok if faces else []:
+            rgb = np.asarray(b["img"])
+            found[b["hash"]] = [(box, score, faces.embed(rgb, kps)) for box, score, kps in faces.detect(rgb)
+                                if min(box[2] - box[0], box[3] - box[1]) >= MIN_FACE]
+        for b in known:  # identical content already indexed (duplicate copy): just remember this path
+            conn.execute("INSERT OR REPLACE INTO seen(path,size,mtime,hash) VALUES (?,?,?,?)", (b["path"], b["size"], b["mtime"], b["hash"]))
         for b in batch:
             if "error" in b:
                 conn.execute("INSERT OR REPLACE INTO seen(path,size,mtime,hash) VALUES (?,?,?,NULL)",
@@ -189,23 +197,15 @@ def run(limit=None, use_faces=True, prefer_gpu=True, cancel=None, workers=4, sam
                 conn.execute("INSERT OR REPLACE INTO photo(hash,path,size,mtime,status,error) VALUES (?,?,?,?,?,?)",
                              ("err:" + b["path"], b["path"], b["size"], b["mtime"], "error", b["error"]))
         if ok:
-            t1 = time.time()
-            x = np.stack([sig.prep(b["img"]) for b in ok])
-            emb = sig.encode_images(x)
             for b, e in zip(ok, emb):
                 nf = 0
-                if faces:
-                    rgb = np.asarray(b["img"])
-                    for box, score, kps in faces.detect(rgb):
-                        if min(box[2] - box[0], box[3] - box[1]) < MIN_FACE:
-                            continue
-                        fe = faces.embed(rgb, kps)
-                        hh, ww = rgb.shape[:2]
-                        cur = conn.execute("INSERT INTO face(hash,x1,y1,x2,y2,score,emb) VALUES (?,?,?,?,?,?,?)",
-                                     (b["hash"], float(box[0] / ww), float(box[1] / hh), float(box[2] / ww), float(box[3] / hh), score,
-                                      store.vec_to_blob(fe, np.float32)))
-                        save_face_crop(b["img"], box, cur.lastrowid)
-                        nf += 1
+                ww, hh = b["img"].size
+                for box, score, fe in found.get(b["hash"], []):
+                    cur = conn.execute("INSERT INTO face(hash,x1,y1,x2,y2,score,emb) VALUES (?,?,?,?,?,?,?)",
+                                       (b["hash"], float(box[0] / ww), float(box[1] / hh), float(box[2] / ww), float(box[3] / hh), score,
+                                        store.vec_to_blob(fe, np.float32)))
+                    save_face_crop(b["img"], box, cur.lastrowid)
+                    nf += 1
                 conn.execute("INSERT OR REPLACE INTO embedding(hash,vec) VALUES (?,?)", (b["hash"], store.vec_to_blob(e)))
                 conn.execute("INSERT OR REPLACE INTO photo(hash,path,size,mtime,date_taken,width,height,n_faces,status,lat,lon,taken_ts) "
                              "VALUES (?,?,?,?,?,?,?,?, 'ok',?,?,?)",

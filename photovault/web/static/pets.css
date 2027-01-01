@@ -1,0 +1,15 @@
+/* Pets: the row on the People page, and the page where the user picks the right pictures */
+.pets .round { display: grid; place-items: center; } .pets .round img { grid-area: 1 / 1; } .pets .round svg, .choose .round svg { width: 38%; height: 38%; margin: auto; color: var(--dim); } .pets .add .round { background: none; box-shadow: inset 0 0 0 2px var(--line); } .pets .add:hover .round { background: var(--raised); }
+.pets em { font-style: normal; color: var(--accent); } .choose .round { display: grid; place-items: center; } .kinds { display: flex; gap: 22px; } dialog .kinds label { margin: 0; }
+.page.finding { max-width: 1560px; } .finding > p { max-width: 860px; margin: 10px 0 22px; } .finding > p b { color: var(--text); font-weight: 600; }
+.petgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(218px, 1fr)); gap: 10px; transition: opacity .2s; } .petgrid.waiting { opacity: .35; pointer-events: none; }
+.pet { position: relative; aspect-ratio: 1; animation: rise .5s var(--spring) backwards; animation-delay: calc(var(--i) * 12ms); }
+.pet .pick { width: 100%; height: 100%; display: block; border-radius: 16px; overflow: hidden; background: var(--raised); transition: scale .4s var(--spring), box-shadow .2s; } .pet .pick:hover { scale: 1.02; } .pet .pick:active { scale: .96; }
+.pet .pick img { width: 100%; height: 100%; object-fit: cover; display: block; transition: opacity .2s, filter .2s; }
+.pet .mark { position: absolute; left: 10px; top: 10px; width: 34px; height: 34px; display: grid; place-items: center; border-radius: 50%; background: var(--accent); color: var(--on-accent); scale: 0; transition: scale .4s var(--spring); } .pet .mark svg { stroke-width: 2.8; }
+.pet[data-say=yes] .pick { box-shadow: 0 0 0 4px var(--accent); scale: .95; } .pet[data-say=yes] .mark { scale: 1; } .pet[data-say=no] .pick { scale: .9; } .pet[data-say=no] .pick img { opacity: .28; filter: grayscale(1); }
+.pet > .ico { position: absolute; right: 8px; width: 38px; height: 38px; background: rgb(12 16 6 / .62); opacity: 0; transition: opacity .15s, background .2s, scale .3s var(--spring); } .pet .not { top: 8px; } .pet .close-up { bottom: 8px; } .pet > .ico svg { width: 19px; height: 19px; }
+.pet:is(:hover, :focus-within) > .ico, .pet[data-say=no] > .not { opacity: 1; } .pet > .ico:hover { background: var(--line); } .pet[data-say=no] > .not { background: var(--second); color: #2b1206; } @media (hover: none) { .pet > .ico { opacity: 1; } }
+.petbar { position: fixed; right: 22px; bottom: 24px; z-index: 4; display: flex; gap: 10px; } .petbar button { padding: 13px 24px; font-size: 15px; box-shadow: 0 8px 30px rgb(0 0 0 / .4); } .petbar button:disabled { opacity: .5; }
+.petbar .btn { max-width: 380px; overflow: hidden; text-overflow: ellipsis; } @media (max-width: 1480px) { .petbar { bottom: 92px; } } @media (prefers-reduced-motion: reduce) { .pet .pick:hover { scale: 1; } }
+dialog:has(.closer) { width: min(1100px, 92vw); } .closer img { display: block; max-width: 100%; max-height: 72vh; margin: 0 auto; border-radius: 14px; }

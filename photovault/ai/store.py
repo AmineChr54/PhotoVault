@@ -38,6 +38,9 @@ CREATE TABLE IF NOT EXISTS face (
 CREATE INDEX IF NOT EXISTS ix_face_hash ON face(hash);
 CREATE INDEX IF NOT EXISTS ix_face_cluster ON face(cluster);
 CREATE INDEX IF NOT EXISTS ix_face_person ON face(person_id);
+-- "ask me later": until (seconds since 1970) nobody is asked about this face
+CREATE TABLE IF NOT EXISTS ask_later (face_id INTEGER PRIMARY KEY, until REAL NOT NULL);
+CREATE TRIGGER IF NOT EXISTS ask_later_goes_with_face AFTER DELETE ON face BEGIN DELETE FROM ask_later WHERE face_id=OLD.id; END;
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS tag (
     id INTEGER PRIMARY KEY,

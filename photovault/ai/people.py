@@ -219,6 +219,8 @@ def merge_persons(conn, src: int, dst: int) -> None:
 
 def take_over(conn, src: int, dst: int) -> None:
     """The part of merge_persons() without the family tree. It does not commit."""
+    from . import circles
+    circles.moved(conn, src, dst)
     gone = conn.execute("SELECT name, hidden, kind FROM person WHERE id=?", (src,)).fetchone()
     real = gone and not gone["hidden"] and not gone["kind"] and not re.fullmatch(r"(Forgot|\?) \d+", gone["name"])
     names = also_called(conn, dst) + ([gone["name"]] if real else []) + also_called(conn, src)
@@ -279,16 +281,23 @@ def real_name(p) -> bool:
 
 
 SHOWN = ("cluster>=0 AND person_id IS NULL AND rejected=0 GROUP BY cluster "  # small ones only if the user took them out
-         "HAVING COUNT(*)>=? OR MAX(id IN (SELECT face_id FROM not_person))")
+         "HAVING (COUNT(*)>=? OR MAX(id IN (SELECT face_id FROM not_person)))")
+LATER = "SELECT face_id FROM ask_later WHERE until>CAST(strftime('%s','now') AS INTEGER)"
+LATER_DAYS = 30
 
 
-def count_clusters(conn, min_size=2) -> int:
-    return conn.execute(f"SELECT COUNT(*) FROM (SELECT 1 FROM face WHERE {SHOWN})", (min_size,)).fetchone()[0]
+def _asked(later) -> str:
+    """SHOWN, and if later is True or False only those the user wants to be asked about later, or only the others."""
+    return SHOWN if later is None else f"{SHOWN} AND (AVG(id IN ({LATER}))>=.5)={int(later)}"
 
 
-def clusters(conn, limit=60, min_size=2):
-    """Unnamed clusters, biggest first, each with its best sample faces."""
-    rows = conn.execute(f"SELECT cluster, COUNT(*) n FROM face WHERE {SHOWN} "
+def count_clusters(conn, min_size=2, later=None) -> int:
+    return conn.execute(f"SELECT COUNT(*) FROM (SELECT 1 FROM face WHERE {_asked(later)})", (min_size,)).fetchone()[0]
+
+
+def clusters(conn, limit=60, min_size=2, later=None):
+    """Unnamed clusters, biggest first, each with its best sample faces. later: see _asked()."""
+    rows = conn.execute(f"SELECT cluster, COUNT(*) n FROM face WHERE {_asked(later)} "
                         "ORDER BY MAX(id IN (SELECT face_id FROM not_person)) DESC, n DESC LIMIT ?", (min_size, limit)).fetchall()
     out = []
     for r in rows:
@@ -322,6 +331,34 @@ def label_group(conn, cluster: int, kind: str) -> int:
     pid = _labelled(conn, kind)
     conn.execute("UPDATE face SET person_id=?, manual=1 WHERE cluster=? AND person_id IS NULL AND rejected=0", (pid, cluster))
     return pid
+
+
+@_whole
+def ask_later(conn, cluster=None, face=None, on=True) -> None:
+    """Nobody is asked about this unnamed group, or this face, for LATER_DAYS days. on=False: ask now."""
+    ids = _unnamed(conn, cluster) if cluster is not None else [int(face)]
+    _write(conn)
+    if on:
+        conn.executemany("INSERT OR REPLACE INTO ask_later(face_id, until) SELECT id, CAST(strftime('%s','now') AS INTEGER)+? FROM face WHERE id=?",
+                         [(LATER_DAYS * 86400, i) for i in ids])
+    else:
+        conn.executemany("DELETE FROM ask_later WHERE face_id=?", [(i,) for i in ids])
+
+
+@_whole
+def split_group(conn, cluster: int, faces) -> int:
+    """These faces of an unnamed group are another person. They become a group of their own. Returns its number."""
+    ids, out = _unnamed(conn, cluster), {int(i) for i in faces}
+    out &= set(ids)
+    if not out:
+        raise ValueError("Choose the faces first")
+    if out == set(ids):
+        raise ValueError("These are all of them. Leave somebody in the group")
+    new = _new_groups(conn)
+    conn.executemany("UPDATE face SET cluster=? WHERE id=?", [(new, i) for i in out])
+    # shown next to each other, also if they are small now. Nobody has number 0
+    conn.executemany("INSERT OR IGNORE INTO not_person(face_id, person_id) VALUES (?,0)", [(i,) for i in [*sorted(out)[:4], *sorted(set(ids) - out)[:4]]])
+    return new
 
 
 @_whole
@@ -396,11 +433,12 @@ def in_photo(conn, path: str) -> list:
 
 
 def faces_in(conn, path: str) -> list | None:
-    """Every face in one photo, from left to right: {id, person, name, hidden, kind}. None if it was not scanned yet. Hidden people
+    """Every face in one photo, from left to right: {id, person, name, hidden, kind, group}, group: the unnamed one it is in. None if it was not scanned yet. Hidden people
     have no name here."""
     seen = conn.execute("SELECT hash FROM seen WHERE path=?", (path,)).fetchone()
-    return seen and [{"id": r["id"], "person": r["person_id"], "name": None if r["hidden"] else r["name"], "hidden": bool(r["hidden"]), "kind": r["kind"] or ""}
-                     for r in conn.execute("SELECT f.id, f.person_id, p.name, p.hidden, p.kind FROM face f LEFT JOIN person p ON p.id=f.person_id "
+    return seen and [{"id": r["id"], "person": r["person_id"], "name": None if r["hidden"] else r["name"], "hidden": bool(r["hidden"]), "kind": r["kind"] or "",
+                      "group": r["cluster"] if r["person_id"] is None and (r["cluster"] if r["cluster"] is not None else -1) >= 0 else None}
+                     for r in conn.execute("SELECT f.id, f.person_id, f.cluster, p.name, p.hidden, p.kind FROM face f LEFT JOIN person p ON p.id=f.person_id "
                                            "WHERE f.hash=? AND f.rejected=0 ORDER BY f.x1, f.id", (seen["hash"],))]
 
 

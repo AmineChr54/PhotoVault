@@ -229,7 +229,8 @@ def _save(conn, limits, then, ids, who, sure, alike) -> dict:
 # Nobody is asked about hidden people or strangers, or about what they said no to somewhere else
 OPEN = ("FROM question q JOIN face f ON f.id=q.face_id JOIN person p ON p.id=q.person_id WHERE f.manual=0 AND f.rejected=0 AND p.hidden=0 AND p.kind='' "
         "AND NOT EXISTS (SELECT 1 FROM person h WHERE h.id=f.person_id AND h.hidden=1) "
-        "AND NOT EXISTS (SELECT 1 FROM not_person n WHERE n.face_id=q.face_id AND n.person_id=q.person_id) AND (?1 IS NULL OR q.person_id=?1)")
+        "AND NOT EXISTS (SELECT 1 FROM not_person n WHERE n.face_id=q.face_id AND n.person_id=q.person_id) "
+        f"AND q.face_id NOT IN ({people.LATER}) AND (?1 IS NULL OR q.person_id=?1)")
 
 
 def questions(conn, pid=None, limit=30) -> list:
@@ -352,7 +353,7 @@ def _around(conn, a) -> list:
 @_whole
 def join(conn, a: int, b: int) -> int:
     """a and b are one person: b becomes a. Returns a number for undo_join()."""
-    from . import family
+    from . import circles, family
     _write(conn)
     ready(conn)
     family.ready(conn)
@@ -363,7 +364,8 @@ def join(conn, a: int, b: int) -> int:
            "faces": [i for i, in _rows(conn, "SELECT id FROM face WHERE person_id=?", b)],
            "no": [[i for i, in _rows(conn, "SELECT face_id FROM not_person WHERE person_id=?", p)] for p in (a, b)],
            "asked": [i for i, in _rows(conn, "SELECT face_id FROM question WHERE person_id=?", b)],
-           "alike": _rows(conn, "SELECT a, b, score FROM same_person WHERE ? IN (a, b) OR ? IN (a, b)", a, b), "not": _rows(conn, "SELECT a, b FROM not_same WHERE ? IN (a, b)", b)}
+           "alike": _rows(conn, "SELECT a, b, score FROM same_person WHERE ? IN (a, b) OR ? IN (a, b)", a, b), "not": _rows(conn, "SELECT a, b FROM not_same WHERE ? IN (a, b)", b),
+           "circles": circles.places(conn, a, b)}
     others = [x + y - b for x, y in was["not"]]  # who is not b is not a either
     was["new_not"] = [p for p in map(sorted, ([a, i] for i in others)) if conn.execute("INSERT OR IGNORE INTO not_same(a, b) VALUES (?,?)", p).rowcount]
     conn.executemany("DELETE FROM same_person WHERE a=? AND b=?", was["new_not"])
@@ -380,7 +382,7 @@ def join(conn, a: int, b: int) -> int:
 @_whole
 def undo_join(conn, n: int) -> None:
     """Take the last join() back. Faces that were given to somebody else since then stay there."""
-    from . import family
+    from . import circles, family
     _write(conn)
     ready(conn)
     family.ready(conn)
@@ -407,6 +409,7 @@ def undo_join(conn, n: int) -> None:
     conn.executemany("INSERT INTO meta(key, value) VALUES ('family_me', ?)", me)
     if was["made"]:
         conn.execute("INSERT OR IGNORE INTO family_new(id) VALUES (?)", (b,))
+    circles.part(conn, a, b, was.get("circles", {}))
     conn.executemany("DELETE FROM not_same WHERE a=? AND b=?", was["new_not"])
     alive = "WHERE ?1 IN (SELECT id FROM person) AND ?2 IN (SELECT id FROM person)"
     conn.executemany(f"INSERT OR IGNORE INTO same_person(a, b, score) SELECT ?1, ?2, ?3 {alive} AND NOT EXISTS (SELECT 1 FROM not_same WHERE a=?1 AND b=?2)", was["alike"])

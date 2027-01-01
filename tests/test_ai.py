@@ -866,3 +866,38 @@ def test_download_resumes_with_range(tmp_path):
     assert seen["range"] == "bytes=5-" and dest.read_bytes() == b"helloworld"
     assert not (tmp_path / "m" / "f.onnx.part").exists()
 
+
+def test_naming_people_never_waits_for_the_scan(tmp_path, monkeypatch):
+    """While faces are being looked for, somebody else can write into the same database at once."""
+    import sqlite3
+    from types import SimpleNamespace
+    from photovault.ai import models, store
+    db_file, lib, wrote = tmp_path / "ai.db", tmp_path / "lib", []
+    lib.mkdir()
+    for n in range(3):
+        Image.new("RGB", (400, 300), (n * 60, 90, 20)).save(lib / f"{n}.jpg")
+    (lib / "copy.jpg").write_bytes((lib / "0.jpg").read_bytes())
+    (lib / "broken.jpg").write_bytes(b"no picture")
+    store.connect(db_file).close()
+
+    def write():
+        c = sqlite3.connect(db_file, timeout=0)
+        c.execute("INSERT INTO person(name) VALUES (?)", (f"P{len(wrote)}",))
+        c.commit()
+        c.close()
+        wrote.append(1)
+    vec = np.ones(8, np.float32) / 8 ** .5
+    monkeypatch.setattr(models, "SigLIP", lambda gpu: SimpleNamespace(prep=lambda im: np.zeros(3), encode_text=None,
+                                                                      encode_images=lambda x: (write(), np.tile(vec, (len(x), 1)))[1]))
+    monkeypatch.setattr(models, "Faces", lambda gpu: SimpleNamespace(detect=lambda a: (write(), [((40, 40, 200, 200), .9, None), ((1, 1, 4, 4), .9, None)])[1],
+                                                                     embed=lambda a, k: (write(), vec)[1]))
+    monkeypatch.setattr(indexer.autotag, "tag_embeddings", lambda *a: 0)
+    monkeypatch.setattr(indexer, "BATCH", 2)
+    for k in ("AI_DB", "THUMBS", "FACE_CROPS"):
+        monkeypatch.setattr(indexer.paths, k, {"AI_DB": db_file}.get(k, tmp_path / k))
+    monkeypatch.setattr(indexer, "list_photos", lambda: [(str(p), p.stat().st_size, p.stat().st_mtime) for p in sorted(lib.iterdir())])
+    indexer.run()
+    c = store.connect(db_file)
+    assert len(wrote) >= 8 and c.execute("SELECT COUNT(*) FROM face").fetchone()[0] == 3
+    assert c.execute("SELECT COUNT(*) FROM seen").fetchone()[0] == 5 and c.execute("SELECT COUNT(*) FROM embedding").fetchone()[0] == 3
+    c.close()

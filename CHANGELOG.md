@@ -4,6 +4,11 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 
 ## Unreleased
 ### Added
+- Family and Friends at the top of People (#68). Friends are circles such as school or university: Photo Vault suggests who belongs together, you name them, and a circle shows the photos they are in together. Right click or the ... button on a person renames, joins, hides or adds them to a circle. Faces you cannot name have more answers under "Other", such as "Ask me later" and "These are different people". All of it has Undo.
+- Childhood photos, from Life and Care (#68): Photo Vault finds pictures of old prints and old photos your family sent you. Pick them, say how old you were, and they move to the right time in Life with a rough date ("About 2009"). Only the library remembers it, and Undo brings the old date back. Life no longer fills periods with screenshots, wallpapers and pictures from the web; a button in each period still shows them.
+- Pets, on the People page: add a cat, a dog or another animal, click the right pictures, and the app puts the ones most like them first. "Add to a pet" is also in the More menu of a photo, and search knows the name.
+- The top of the window is now one slim bar (#68): a menu under the logo, search that works from every page, what is running with Stop, and the buttons of Windows. Ctrl+Z undoes the last step.
+- The people in a photo are shown next to it as round faces: one click opens all photos of them, and Back returns to the photo (#68).
 - Faces (#65): Photo Vault learns from every face you name or take out, only on this PC. It finds more of the people you know, takes back matches that look wrong, and asks "Is this them?" about the rest. It also asks when two people may be one.
 - People (#65): select photos of a person and press "Not ..." to move them to somebody else, also under Faces. New answer: "I can't tell from the picture".
 - Family tree (#63), from People: drag people to their place, add parents, partners, children, brothers and sisters, also without photos. Undo takes the last step back.
