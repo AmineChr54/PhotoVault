@@ -420,8 +420,8 @@ function showItem() {
   if (!video) zoomable(box, viewer.querySelector(".stage")); fit(); wake();
   const next = shown.tl.items[shown.pos + 1];
   if (next !== undefined && !lib.video[next]) new Image().src = `/file/${lib.id[next]}?v=${lib.v[next]}`;
-  api(`item?id=${id}`).then(r => {
-    if (!title.isConnected) return; const dated = r.date_taken && r.date_src !== "mtime";
+  const facts = () => api(`item?id=${id}`).then(r => {
+    if (!title.isConnected) return; title.querySelector("small")?.remove(); const dated = r.date_taken && r.date_src !== "mtime";
     if (dated) title.textContent = `${dayName(r.date_taken)}, ${r.date_taken.slice(11, 16)}`; if (r.caption) title.append(h("small", {}, r.caption));
     const note = h("textarea", { class: "field", rows: 2, id: "caption", placeholder: "Add a caption", "aria-label": "Caption" }); note.value = r.caption;
     const save = act(async () => { if (note.value.trim() === r.caption) return; r.caption = (await api("caption", { ...sel, text: note.value })).caption; toast(r.caption ? "Caption saved" : "Caption removed"); });
@@ -430,8 +430,26 @@ function showItem() {
     panel.replaceChildren(h("h2", {}, dated ? dayName(r.date_taken) : "No date"), h("p", { class: "dim" }, dated ? `${day.toLocaleDateString("en", { weekday: "long" })}, ${r.date_taken.slice(11, 16)}, ${SOURCE[r.date_src] || ""}` : "Only the file's own time is known, and that is often wrong."),
       h("div", { class: "line" }, h("button", { class: "btn", onclick: () => changeDate(sel) }, "Change date"), h("button", { class: "btn", onclick: act(() => writeFeedback(sel)) }, "Something is wrong")), h("div", { class: "say" }, note, r.speech ? speakInto(note) : ""),
       ...(r.people.length ? [h("div", { class: "chips" }, ...r.people.map(p => h("button", { onclick: () => go("people", p.id) }, p.name)))] : []),
+      ...(r.faces?.length ? [h("h3", {}, r.faces.length > 1 ? "Faces in this photo" : "Face in this photo"), h("div", { class: "who" }, ...r.faces.map(f => h("button", { onclick: () => whoIs(f, facts) }, h("span", { class: "round" }, h("img", { src: `/face/${f.id}`, alt: "", onerror: e => e.target.remove() })), h("span", {}, f.hidden ? "Hidden" : f.name || "Who?"))))]
+        : r.faces || video ? [] : [h("p", { class: "dim" }, "Not searched for faces yet.")]),
       h("dl", {}, fact("Place", r.place), fact("Camera", r.camera), fact("Size", [r.width && r.height && `${num(r.width)} × ${num(r.height)}`, bytes(r.size)].filter(Boolean).join(", ")), fact("File", r.name), fact("Folder", r.path.slice(0, -r.name.length - 1))));
   }).catch(() => {});
+  facts();
+}
+function whoIs(f, done) {  // one face in a photo: name them, hide them, or say that it is somebody else
+  const lost = /^Forgot \d+$/.test(f.name || ""), name = h("input", { class: "field", placeholder: "Name", "aria-label": "Name", list: "everyone", autocomplete: "off", value: lost || !f.name ? "" : f.name }), names = h("datalist", { id: "everyone" });
+  const run = fn => act(async () => { const text = await fn(); dialog.close(); toast(text); done(); });
+  const others = r => r.more ? `, and ${count(r.more, "more face that looks", "more faces that look")} the same` : "";
+  const save = async () => { const n = name.value.trim(); if (lost) { await api("rename_person", { id: f.person, name: n }); return `${n} saved`; } const r = await api("this_is", { face: f.id, name: n }); return `${r.name} saved${others(r)}`; };
+  const hide = async () => { if (lost) await api("hide_person", { id: f.person, hidden: true }); const r = lost ? {} : await api("this_is", { face: f.id, hide: true }); return `Hidden${others(r)}. The photos stay.`; };
+  const form = h("form", {}, h("h1", {}, f.hidden ? "This person is hidden" : f.name && !lost ? `This is ${f.name}` : "Who is this?"), h("div", { class: "round big" }, h("img", { src: `/face/${f.id}`, alt: "", onerror: e => e.target.remove() })),
+    f.name && !lost ? h("p", { class: "dim" }, "If it is somebody else, type the right name or press Hide. Only this face and ones like it change.") : null, names, name,
+    h("div", { class: "end" }, f.person && h("button", { type: "button", class: "btn left", onclick: () => { dialog.close(); go("people", f.person); } }, "All photos"),
+      h("button", { type: "button", class: "btn", onclick: () => dialog.close() }, "Cancel"),
+      f.hidden ? h("button", { type: "button", class: "btn", onclick: run(async () => { await api("hide_person", { id: f.person, hidden: false }); return "Shown again"; }) }, "Show again") : h("button", { type: "button", class: "btn", onclick: run(hide) }, "Hide"), h("button", { class: "main-btn" }, "Save")));
+  form.onsubmit = e => { e.preventDefault(); run(save)(); };
+  dialog.replaceChildren(form); dialog.showModal(); name.focus(); name.select();
+  api("people?show=1").then(d => names.replaceChildren(...d.people.map(p => h("option", { value: p.name })))).catch(() => {});
 }
 function burst(b) {
   if (still.matches) return;
