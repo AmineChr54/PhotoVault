@@ -35,3 +35,9 @@ Things the AI cannot verify. Tick only after trying it yourself on a real machin
 - [ ] No real photo is missing in a period of Life. "Show other pictures" there shows what was left out.
 - [ ] Pets: after about 20 answers most suggestions are the right animal.
 - [ ] Faces next to a photo: one click opens all photos of that person, Back returns to the photo.
+
+## Pictures on Life, faces from the side, faster lighter copies (#70)
+- [ ] Life: the pictures of a period named after a place are from there, and none is blurry, dark or a screen. "Other pictures" brings good ones too.
+- [ ] "Don't show here" takes the picture away at once, and Undo brings it back.
+- [ ] Faces from the side: the ring is around the right face, and the right person is usually among the three suggestions.
+- [ ] While lighter copies are made, the PC still feels quick, also when a video plays or a photo is set aside.
