@@ -1024,6 +1024,48 @@ def test_phone_unplugged(env, on):
     assert env.imp()["copied"] == 3 - r["copied"] and sorted(read(p) for p in env.stored("E")) == raw
 
 
+@pytest.mark.parametrize("on", ["sums", "pull"])
+def test_goes_on_by_itself_when_the_phone_is_back(env, on):
+    env.target("E")
+    raw = [env.shoot(f"{n}.jpg", n.encode() * 99, mtime=T + i) for i, n in enumerate("abc")]
+    other = {"serial": "ANOTHER", "state": "device", "model": "Test 9"}
+    mine = {"serial": SERIAL, "state": "device", "model": "Test 9"}
+    env.set(faults=[(on, 2 if on == "pull" else 1, "unplug")])
+    said = []
+
+    def progress(done, total, text=""):
+        if "goes on by itself" not in text:
+            return
+        said.append(text)  # first another phone, then the right one still locked, then ready
+        env.set(faults=[], devices=[[other], [{**mine, "state": "unauthorized"}], [other, mine]][min(len(said), 3) - 1])
+    r = phone.run_on(env.conn, env.s, env.phone(), progress=progress)
+    assert (r["status"], r["lost"], r["copied"], r["skipped"]) == ("ok", None, 3, []) and len(said) == 3, (r, said)
+    assert "disconnected" in said[1] and "Unlock it" in said[2] and SERIAL not in json.dumps([r, said])
+    assert sorted(read(p) for p in env.stored("E")) == raw and [d["files"] for d in r["drives"]] == [3] and env.tidy()
+    assert not any(a[:2] == ["-s", "ANOTHER"] for a in env.log())
+
+
+def test_does_not_wait_for_ever(env, monkeypatch):
+    env.target("E")
+    env.shoot("a.jpg")
+    env.set(faults=[("sums", 1, "unplug")])
+    device = env.phone()
+    r = phone.run_on(env.conn, env.s, device, wait=0)
+    assert r["status"] == "stopped: No phone is connected" and r["copied"] == 0 and env.tidy()
+    stop = threading.Event()  # Stop while it waits
+    r = phone.run_on(env.conn, env.s, device, progress=lambda d, t, x="": "by itself" in x and stop.set(), cancel=stop)
+    assert r["status"] == "cancelled" and env.tidy()
+    env.set(faults=[], devices=[{"serial": SERIAL, "state": "device", "model": "Test 9"}])
+    tries = []
+
+    def silent(*a, **kw):  # there, but it never answers
+        tries.append(1)
+        raise phone.PhoneError("silent")
+    monkeypatch.setattr(phone.Phone, "checksum", silent)
+    r = phone.run_on(env.conn, env.s, device)
+    assert r["status"] == "stopped: The phone stopped answering" and r["copied"] == 0 and 1 < len(tries) < 12
+
+
 @pytest.mark.parametrize("both", [False, True])
 def test_drive_unplugged_in_the_middle(env, monkeypatch, both):
     env.target("E", "F") if both else env.target("E")

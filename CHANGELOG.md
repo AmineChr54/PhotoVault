@@ -25,6 +25,7 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 - In-app Help page (#28): the user guide and a What's new section render inside the app (sidebar > Help, or F1 anywhere). New About dialog (sidebar footer or Help page) with version, GitHub link, privacy note and AI model credits (including InsightFace's non-commercial licence). The first-run notice links to Help. The guide and changelog are bundled into the exe.
 
 ### Changed
+- Phone (#58): when the phone drops off in the middle, copying waits for it and goes on by itself once it is plugged in again.
 - Hiding, setting aside, changing dates and Undo no longer reload the page (#56): the photo leaves at once, the others close up, and you stay where you were. In full screen the next photo follows. Up to 20 photos are set aside without a question, with Undo in the message.
 - Faces are grouped better (#54): one person is no longer spread over many small groups, and two faces from the same photo never end up in one group. Run "Find groups" in the classic window to group the unnamed faces again. Names stay.
 - The window and the taskbar show the shutter icon instead of the one of Python (#52).

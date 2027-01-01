@@ -47,6 +47,7 @@ STATES = {
     "silent": "The phone stopped answering",
 }
 GONE, FULL = "disconnected", "full"
+WAIT = 1800.0  # seconds to wait for a phone that dropped off in the middle
 NO_DRIVE = "no drive took the original, and this PC has only a lighter copy"
 
 # ---------- commands for the phone ----------
@@ -951,10 +952,11 @@ def run(conn, settings, phone, ids=None, partly=False, progress=_noop, cancel=No
         skipped   [(path on the phone, reason)], tried again next time
         drives    [{"name", "path", "files", "bytes", "problem"}]; problem: "disconnected", "full" or a text
         later     result of catch_up() or None
-        op        number in the history or None"""
+        op        number in the history or None
+        lost      which of STATES ended it, or None"""
     lighten._ready(conn)
     out = {"status": "ok", "copied": 0, "bytes": 0, "lighter": 0, "after": 0, "full": {}, "known": 0, "only_here": 0, "skipped": [],
-           "drives": [], "later": None, "op": None}
+           "drives": [], "later": None, "op": None, "lost": None}
     goals = []
     try:
         if ids is None:
@@ -1011,7 +1013,7 @@ def run(conn, settings, phone, ids=None, partly=False, progress=_noop, cancel=No
     except InterruptedError:
         out["status"] = "cancelled"
     except (_Stop, PhoneError) as e:
-        out["status"] = f"stopped: {e}"
+        out["status"], out["lost"] = f"stopped: {e}", getattr(e, "state", None)
     finally:
         _stage(settings, clean=True)
         out["drives"] = [{k: g[k] for k in ("name", "path", "files", "bytes", "problem")} for g in goals]
@@ -1020,6 +1022,57 @@ def run(conn, settings, phone, ids=None, partly=False, progress=_noop, cancel=No
                                                   f"lighter copies, {out['only_here']:,} with their original only on this PC", False)
         conn.commit()
     return out
+
+
+def _again(settings, phone_id, wait, progress, cancel) -> Phone | None:
+    """The same phone as soon as it is ready again, None if it does not come back in time."""
+    end = time.monotonic() + wait
+    while True:
+        _check(cancel)
+        try:
+            return connect(settings, phone_id)
+        except PhoneError as e:
+            if e.state in ("no_adb", "several") or time.monotonic() > end:
+                return None
+            progress(0, 0, "The phone was disconnected. Plug it in again, then this goes on by itself" if e.state == "no_phone" else
+                     f"{e}. Then this goes on by itself")
+        for _ in range(10):
+            _check(cancel)
+            time.sleep(0.2)
+
+
+def run_on(conn, settings, phone, ids=None, partly=False, progress=_noop, cancel=None, wait=WAIT) -> dict:
+    """run(), but when the phone drops off it waits for the same phone and goes on where it was. Every round checks everything
+    like the first. Gives up when the phone stays away for `wait` seconds, or drops off five times without one more file."""
+    all_, idle = None, 0
+    while True:
+        r = run(conn, settings, phone, ids, partly, progress, cancel)
+        if all_ is None:
+            all_, drives, skipped = r, {d["path"]: d for d in r["drives"]}, dict(r["skipped"])
+        else:
+            for k in ("copied", "bytes", "lighter", "after", "known", "only_here"):
+                all_[k] += r[k]
+            for why, n in r["full"].items():
+                all_["full"][why] = all_["full"].get(why, 0) + n
+            for d in r["drives"]:
+                was = drives.get(d["path"], {"files": 0, "bytes": 0})
+                drives[d["path"]] = {**d, "files": was["files"] + d["files"], "bytes": was["bytes"] + d["bytes"]}
+            skipped.update(r["skipped"])
+            all_.update(status=r["status"], lost=r["lost"], later=r["later"] or all_["later"], op=r["op"] or all_["op"])
+        idle = 0 if r["copied"] or r["known"] else idle + 1
+        if not r["lost"] or idle >= 5:
+            break
+        try:
+            back = _again(settings, phone.id, wait, progress, cancel)
+        except InterruptedError:
+            all_.update(status="cancelled", lost=None)
+            break
+        if back is None:
+            break
+        phone = back
+    here = {r["path"] for r in conn.execute("SELECT path FROM phone_files WHERE phone=? AND state IN ('done', 'known')", (phone.id,))}
+    all_["drives"], all_["skipped"] = list(drives.values()), [x for x in skipped.items() if x[0] not in here]  # a later round may have got it
+    return all_
 
 
 def _sources(conn, settings, volumes, row, goal) -> list:
