@@ -99,6 +99,8 @@ def test_covers_change_until_one_is_chosen(site):
         return {periods.listing(conn, **kw)[0]["cover"] for _ in range(60)}
     assert seen() == set(ids) - {hidden, chat}
     assert seen(without={ids[odd]}) == set(ids) - {hidden, chat, odd}
+    p = periods.listing(conn, without={ids[odd]})[0]
+    assert p["cover"] not in p["pics"] and set(p["pics"]) | {p["cover"]} == set(ids) - {hidden, chat, odd}
     assert periods.listing(conn, without={ids[odd]})[0]["count"] == len(ids) - 1  # it only is no cover
     assert seen(without=set(ids.values())) == {None}
     assert ask("/api/cover", "POST", {"period": pid, "file": chat})[0].status == 200
@@ -326,6 +328,20 @@ def test_commas_and_forgotten_names(faces):
     p = ask("/api/people")[1]["people"][0]
     assert (p["name"], p["also"]) == ("Sam Stone", ["Sammy"])
     assert ask("/api/rename_person", "POST", {"id": pid, "name": " , "})[0].status == 400
+
+
+def test_labels_and_asking_again(faces):
+    ask, ai, conn = faces
+    assert ask("/api/label_group", "POST", {"cluster": 1, "label": "cat"})[0].status == 400
+    pid = ask("/api/label_group", "POST", {"cluster": 1, "label": "stranger"})[1]["id"]
+    ask("/api/hide_group", "POST", {"cluster": 2})
+    d = ask("/api/people")[1]
+    assert d["people"] == d["groups"] == d["nobody"] == [] and [p["id"] for p in d["stranger"]] == [pid] and len(d["hidden"]) == 1
+    assert ask(f"/api/person?id={pid}")[1]["kind"] == "stranger"
+    assert ask("/api/ask_again", "POST", {"ids": [pid, d["hidden"][0]["id"]]})[1] == {"people": 2}
+    d = ask("/api/people")[1]
+    assert d["hidden"] == d["stranger"] == [] and sorted(g["size"] for g in d["groups"]) == [4, 8]
+    assert ask("/api/ask_again", "POST", {"ids": "1"})[0].status == 400
 
 
 def test_an_old_page_changes_nothing(faces):

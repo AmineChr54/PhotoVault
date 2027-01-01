@@ -168,7 +168,8 @@ class App:
         """Life as periods, plus this day in earlier years. Covers carry their file version for the preview address."""
         def cover(x):
             r = self.file_row(x["cover"]) if x["cover"] else None
-            return {**x, "v": file_version(r) if r else None}
+            more = [(i, self.file_row(i)) for i in x.get("pics") or ()]
+            return {**x, "v": file_version(r) if r else None, "pics": [{"id": i, "v": file_version(m)} for i, m in more if m]}
         hidden = people.hidden_paths(self.ai)
         papers = {r["path"] for r in self.ai.execute(
             "SELECT DISTINCT s.path FROM tag t JOIN photo_tag x ON x.tag_id=t.id JOIN seen s ON s.hash=x.hash WHERE x.rejected=0 "
@@ -298,17 +299,18 @@ class App:
             return {**p, "face": next(iter(people.person_faces(c, p["id"], 1)), None)}
         total = self.conn.execute("SELECT COUNT(*) FROM files WHERE kind='image'").fetchone()[0]
         return {"people": [{**card(p), "also": people.also_called(c, p["id"])} for p in people.persons(c)], "hidden": [card(p) for p in people.persons(c, hidden=True)],
+                **{k: [card(p) for p in people.persons(c, kind=k)] for k in people.LABELS},
                 "groups": people.clusters(c, limit=show, min_size=4), "all_groups": people.count_clusters(c, 4), "photos": total,
                 "scanned": c.execute("SELECT COUNT(*) FROM seen").fetchone()[0],
                 "faces": c.execute("SELECT COUNT(*) FROM face WHERE rejected=0").fetchone()[0]}
 
     def person(self, q):
         """Library ids of the photos a person is in."""
-        p = self.ai.execute("SELECT id, name, hidden FROM person WHERE id=?", (int(q["id"]),)).fetchone()
+        p = self.ai.execute("SELECT id, name, hidden, kind FROM person WHERE id=?", (int(q["id"]),)).fetchone()
         if not p:
             raise LookupError("That person is not there any more")
         want = set(people.person_paths(self.ai, p["id"]))
-        return {"id": p["id"], "name": p["name"], "also": people.also_called(self.ai, p["id"]), "hidden": bool(p["hidden"]),
+        return {"id": p["id"], "name": p["name"], "also": people.also_called(self.ai, p["id"]), "hidden": bool(p["hidden"]), "kind": p["kind"],
                 "files": [r["id"] for r in self.conn.execute("SELECT id, path FROM files WHERE kind='image'") if r["path"] in want]}
 
     def group(self, q):
@@ -337,8 +339,14 @@ class App:
         return {"faces": n, "name": who["name"]}
 
     def this_is(self, b):
-        """Who one face in a photo is. Without a name: hide them."""
-        return people.this_is(self.ai, int(b["face"]), None if b.get("hide") is True else str(b.get("name") or ""))
+        """Who one face in a photo is: a name, a label, or hide them."""
+        return people.this_is(self.ai, int(b["face"]), None if b.get("hide") is True else str(b.get("name") or ""), str(b.get("label") or ""))
+
+    def label_group(self, b):
+        return {"id": people.label_group(self.ai, int(b["cluster"]), str(b.get("label") or ""))}
+
+    def ask_again(self, b):
+        return {"people": people.ask_again(self.ai, self._faces(b.get("ids")))}
 
     def hide_group(self, b):
         return {"id": people.hide_cluster(self.ai, int(b["cluster"]))}
@@ -642,7 +650,7 @@ class App:
 
 GET = {"timeline", "periods", "item", "care", "job", "people", "person", "group", "notes", "search", "hints", "map", "suggestions", "light", "phone"}
 POST = {"save_period", "remove_period", "cover", "reveal", "scan", "backup", "undo", "cancel", "classic",
-        "name_group", "this_is", "take_out", "hide_group", "hide_person", "rename_person", "send_note", "remove_note",
+        "name_group", "this_is", "label_group", "ask_again", "take_out", "hide_group", "hide_person", "rename_person", "send_note", "remove_note",
         "mark", "set_date", "set_aside", "copy_to", "caption", "find_suggestions", "keep", "auto_edit",
         "save_edit", "say", "find_originals", "lighten",
         "add_drive", "phone_look", "phone_copy", "phone_clearable", "phone_clear", "catch_up"}

@@ -36,6 +36,11 @@ function icon(name) {
   const t = document.createElement("template");
   t.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${ICONS[name]}"/></svg>`; return t.content.firstChild;
 }
+function menu(from, items) {  // a few choices below a button
+  const m = h("div", { class: "menu", popover: "auto" }, ...items.filter(Boolean).map(([label, fn]) => h("button", { type: "button", onclick: act(async () => { m.hidePopover(); await fn(); }) }, label))), r = from.getBoundingClientRect();
+  (from.closest("dialog") || document.body).append(m); m.showPopover(); m.addEventListener("toggle", e => { if (e.newState === "closed") m.remove(); });
+  m.style.left = Math.max(8, Math.min(r.left, innerWidth - m.offsetWidth - 8)) + "px"; m.style.top = (r.bottom + 6 + m.offsetHeight > innerHeight ? r.top - 6 - m.offsetHeight : r.bottom + 6) + "px"; m.firstChild.focus();
+}
 const ico = (name, label, onclick, props = {}) => h("button", { class: "ico", title: label, "aria-label": label, onclick, ...props }, icon(name));
 const thumb = (id, v, s) => `/thumb/${id}?v=${v}${s ? "&s=" + s : ""}`;
 const still = matchMedia("(prefers-reduced-motion: reduce)");
@@ -430,23 +435,24 @@ function showItem() {
     panel.replaceChildren(h("h2", {}, dated ? dayName(r.date_taken) : "No date"), h("p", { class: "dim" }, dated ? `${day.toLocaleDateString("en", { weekday: "long" })}, ${r.date_taken.slice(11, 16)}, ${SOURCE[r.date_src] || ""}` : "Only the file's own time is known, and that is often wrong."),
       h("div", { class: "line" }, h("button", { class: "btn", onclick: () => changeDate(sel) }, "Change date"), h("button", { class: "btn", onclick: act(() => writeFeedback(sel)) }, "Something is wrong")), h("div", { class: "say" }, note, r.speech ? speakInto(note) : ""),
       ...(r.people.length ? [h("div", { class: "chips" }, ...r.people.map(p => h("button", { onclick: () => go("people", p.id) }, p.name)))] : []),
-      ...(r.faces?.length ? [h("h3", {}, r.faces.length > 1 ? "Faces in this photo" : "Face in this photo"), h("div", { class: "who" }, ...r.faces.map(f => h("button", { onclick: () => whoIs(f, facts) }, h("span", { class: "round" }, h("img", { src: `/face/${f.id}`, alt: "", onerror: e => e.target.remove() })), h("span", {}, f.hidden ? "Hidden" : f.name || "Who?"))))]
+      ...(r.faces?.length ? [h("h3", {}, r.faces.length > 1 ? "Faces in this photo" : "Face in this photo"), h("div", { class: "who" }, ...r.faces.map(f => h("button", { onclick: () => whoIs(f, facts) }, h("span", { class: "round" }, h("img", { src: `/face/${f.id}`, alt: "", onerror: e => e.target.remove() })), h("span", {}, f.hidden ? "Hidden" : { stranger: "Unknown", nobody: "No person" }[f.kind] || f.name || "Who?"))))]
         : r.faces || video ? [] : [h("p", { class: "dim" }, "Not searched for faces yet.")]),
       h("dl", {}, fact("Place", r.place), fact("Camera", r.camera), fact("Size", [r.width && r.height && `${num(r.width)} × ${num(r.height)}`, bytes(r.size)].filter(Boolean).join(", ")), fact("File", r.name), fact("Folder", r.path.slice(0, -r.name.length - 1))));
   }).catch(() => {});
   facts();
 }
 function whoIs(f, done) {  // one face in a photo: name them, hide them, or say that it is somebody else
-  const lost = /^Forgot \d+$/.test(f.name || ""), name = h("input", { class: "field", placeholder: "Name", "aria-label": "Name", list: "everyone", autocomplete: "off", value: lost || !f.name ? "" : f.name }), names = h("datalist", { id: "everyone" });
+  const lost = !!f.kind || /^Forgot \d+$/.test(f.name || ""), name = h("input", { class: "field", placeholder: "Name", "aria-label": "Name", list: "everyone", autocomplete: "off", value: lost || !f.name ? "" : f.name }), names = h("datalist", { id: "everyone" });
   const run = fn => act(async () => { const text = await fn(); dialog.close(); toast(text); done(); });
   const others = r => r.more ? `, and ${count(r.more, "more face that looks", "more faces that look")} the same` : "";
-  const save = async () => { const n = name.value.trim(); if (lost) { await api("rename_person", { id: f.person, name: n }); return `${n} saved`; } const r = await api("this_is", { face: f.id, name: n }); return `${r.name} saved${others(r)}`; };
+  const save = async () => { const n = name.value.trim(); if (lost && !f.kind) { await api("rename_person", { id: f.person, name: n }); return `${n} saved`; } const r = await api("this_is", { face: f.id, name: n }); return `${r.name} saved${others(r)}`; };
+  const label = kind => async () => { const r = await api("this_is", { face: f.id, label: kind }); return `Saved${others(r)}`; }, forgot = async () => `Saved as ${(await api("this_is", { face: f.id, name: "forgot" })).name}`;
   const hide = async () => { if (lost) await api("hide_person", { id: f.person, hidden: true }); const r = lost ? {} : await api("this_is", { face: f.id, hide: true }); return `Hidden${others(r)}. The photos stay.`; };
   const form = h("form", {}, h("h1", {}, f.hidden ? "This person is hidden" : f.name && !lost ? `This is ${f.name}` : "Who is this?"), h("div", { class: "round big" }, h("img", { src: `/face/${f.id}`, alt: "", onerror: e => e.target.remove() })),
-    f.name && !lost ? h("p", { class: "dim" }, "If it is somebody else, type the right name or press Hide. Only this face and ones like it change.") : null, names, name,
+    f.name && !lost ? h("p", { class: "dim" }, "If it is somebody else, type the right name or press Other. Only this face and ones like it change.") : null, names, name,
     h("div", { class: "end" }, f.person && h("button", { type: "button", class: "btn left", onclick: () => { dialog.close(); go("people", f.person); } }, "All photos"),
       h("button", { type: "button", class: "btn", onclick: () => dialog.close() }, "Cancel"),
-      f.hidden ? h("button", { type: "button", class: "btn", onclick: run(async () => { await api("hide_person", { id: f.person, hidden: false }); return "Shown again"; }) }, "Show again") : h("button", { type: "button", class: "btn", onclick: run(hide) }, "Hide"), h("button", { class: "main-btn" }, "Save")));
+      f.hidden ? h("button", { type: "button", class: "btn", onclick: run(async () => { await api("hide_person", { id: f.person, hidden: false }); return "Shown again"; }) }, "Show again") : h("button", { type: "button", class: "btn", "aria-haspopup": "menu", onclick: e => menu(e.currentTarget, [!lost && ["I forgot the name", run(forgot)], f.kind !== "stranger" && ["I don't know this person", run(label("stranger"))], f.kind !== "nobody" && ["Not a real person, or too blurry", run(label("nobody"))], ["Hide, not in memories", run(hide)]]) }, "Other"), h("button", { class: "main-btn" }, "Save")));
   form.onsubmit = e => { e.preventDefault(); run(save)(); };
   dialog.replaceChildren(form); dialog.showModal(); name.focus(); name.select();
   api("people?show=1").then(d => names.replaceChildren(...d.people.map(p => h("option", { value: p.name })))).catch(() => {});
@@ -506,8 +512,11 @@ const draw = {
       return showTimeline(() => all().filter(i => lib.day[i] && lib.day[i] >= p.first_day && lib.day[i] <= end), p.name, span(p), p.cover && { id: p.cover, v: p.v });
     }
     const over = (name, sub) => h("div", { class: "over" }, h("b", {}, name), h("span", {}, sub));
-    const card = (p, big) => h("div", { class: big ? "card hero" : "card" }, h("button", { onclick: () => go("periods", p.id) },
-      p.cover && h("img", { src: thumb(p.cover, p.v, big ? "l" : "m"), alt: "", loading: "lazy" }), over(p.name, `${span(p)}  ·  ${num(p.count)}`)),
+    const pic = (p, x, size) => h("button", { class: "pic", "aria-label": p.name, onclick: () => { if (!p.fixed) covers[p.id] = { cover: x.id, v: x.v }; go("periods", p.id); } }, h("img", { src: thumb(x.id, x.v, size), alt: "", loading: "lazy" }));  // it opens with the picture that was clicked
+    const chapter = p => [h("div", { class: "head" }, h("button", { onclick: () => go("periods", p.id) }, h("h2", {}, p.name), h("span", { class: "dim" }, `${span(p)}  ·  ${count(p.count, "item", "items")}`)), ico("edit", `Edit ${p.name}`, () => editPeriod(p))),
+      p.cover ? h("div", { class: `mosaic n${p.pics.length >= 6 ? 6 : p.pics.length >= 4 ? 4 : p.pics.length >= 2 ? 2 : 0}` }, pic(p, { id: p.cover, v: p.v }, "l"), ...p.pics.slice(0, p.pics.length >= 6 ? 6 : p.pics.length >= 4 ? 4 : p.pics.length >= 2 ? 2 : 0).map(x => pic(p, x, "m"))) : ""];
+    const card = p => h("div", { class: "card" }, h("button", { onclick: () => go("periods", p.id) },
+      p.cover && h("img", { src: thumb(p.cover, p.v, "m"), alt: "", loading: "lazy" }), over(p.name, `${span(p)}  ·  ${num(p.count)}`)),
       ico("edit", `Edit ${p.name}`, () => editPeriod(p), { class: "ico edit" }));
     const late = (a, b) => a.first_day > b.first_day ? -1 : a.first_day < b.first_day ? 1 : 0;
     const chapters = periodList.filter(p => p.kind === "chapter").sort(late), trips = periodList.filter(p => p.kind === "trip").sort(late);
@@ -516,9 +525,9 @@ const draw = {
     for (const t of trips) (parts.find(x => x.chapter.first_day <= t.first_day)?.trips || loose).push(t);
     if (loose.length) parts.push({ trips: loose });
     tools.replaceChildren(h("button", { class: "btn", onclick: () => editPeriod() }, "New period"));
-    main.replaceChildren(h("div", { class: "life" }, today.length ? memories(today) : null,
+    main.replaceChildren(h("div", { class: "life" }, ...(today.length ? [h("h3", {}, "On this day"), h("div", { class: "days" }, ...today.map(d => h("div", { class: "card" }, h("button", { onclick: () => go("day", d.day) }, d.cover && h("img", { src: thumb(d.cover, d.v, "m"), alt: "" }), over(count(d.years, "year ago", "years ago"), `${dayName(d.day)}  ·  ${count(d.count, "item", "items")}`)))))] : []),
       periodList.length ? null : h("div", { class: "page" }, h("h1", {}, "Your life in periods"), h("p", { class: "dim" }, "Give a time in your life a name and two dates. The photos fall in by themselves.")),
-      ...parts.map(x => h("section", {}, x.chapter && card(x.chapter, true), x.trips.length ? h("div", { class: "slab" }, ...x.trips.map(t => card(t))) : null))));
+      ...parts.map(x => h("section", {}, ...(x.chapter ? chapter(x.chapter) : []), x.trips.length ? h("div", { class: "slab" }, ...x.trips.map(t => card(t))) : null))));
     where("Photo Vault");
     if (view.restore) main.scrollTop = view.restore;
   },
@@ -535,7 +544,8 @@ const draw = {
       const mine = own(), days = mine.map(i => lib.day[i]).filter(Boolean), c = mine.find(i => !lib.hidden[i] && lib.day[i]) ?? mine[0];
       showTimeline(own, p.name, days.length ? `${monthName(days.at(-1))} – ${monthName(days[0])}` : "In these photos", c !== undefined && { id: lib.id[c], v: lib.v[c] }, { fresh: async () => { const r = await api(`person?id=${id}`); return () => { want = new Set(r.files); }; } });
       tools.prepend(h("button", { class: "btn", onclick: () => renamePerson(p) }, "Names"), h("button", { class: "btn", onclick: act(() => showFaces(p)) }, "Faces"),
-        h("button", { class: "btn", onclick: act(async () => { await api("hide_person", { id: p.id, hidden: !p.hidden }); toast(p.hidden ? `${p.name} is back` : `${p.name} is hidden. The photos stay.`); go("people"); }) }, p.hidden ? "Show again" : "Hide"));
+        h("button", { class: "btn", onclick: act(async () => { await api("hide_person", { id: p.id, hidden: !p.hidden }); toast(p.hidden ? `${p.name} is back` : `${p.name} is hidden. The photos stay.`); go("people"); }) }, p.hidden ? "Show again" : "Hide"),
+        p.hidden || p.kind || /^Forgot \d+$/.test(p.name) ? h("button", { class: "btn", onclick: act(async () => { await api("ask_again", { ids: [p.id] }); go("people"); toast("Back under Who is this?"); }) }, "Ask me again") : "");
       return;
     }
     const d = await api(`people?show=${view.groups || 24}`); if (view !== home) return;
@@ -546,7 +556,11 @@ const draw = {
       const done = text => { const next = box.nextElementSibling?.querySelector("input"); box.remove(); next?.focus(); toast(text); if (!main.querySelector(".group")) route(); };
       const all = h("button", { type: "button", class: "strip", title: "See all faces", "aria-label": `See all ${g.size} faces`, onclick: act(() => showFaces(g, name => { done(name); })) }, ...g.faces.slice(0, 4).map(face));
       box.append(all, h("div", { class: "line" }, input,
-        h("button", { class: "btn" }, "Save"), h("button", { type: "button", class: "btn", title: "Keeps this group as its own person, without a name for now", onclick: act(async () => { const r = await api("name_group", { cluster: g.cluster, name: "forgot" }); done(`Saved as ${r.name}. Rename it when it comes back to you.`); }) }, "Forgot"), h("button", { type: "button", class: "btn", onclick: act(async () => { await api("hide_group", { cluster: g.cluster }); done("Hidden. You can bring them back below."); }) }, "Hide")));
+        h("button", { class: "btn" }, "Save"), h("button", { type: "button", class: "btn", "aria-haspopup": "menu", onclick: e => menu(e.currentTarget, [
+          ["I forgot the name", async () => { const r = await api("name_group", { cluster: g.cluster, name: "forgot" }); done(`Saved as ${r.name}. Rename it when it comes back to you.`); }],
+          ["I don't know this person", async () => { await api("label_group", { cluster: g.cluster, label: "stranger" }); done("Saved. You won't be asked again."); }],
+          ["Not a real person, or too blurry", async () => { await api("label_group", { cluster: g.cluster, label: "nobody" }); done("Saved. You won't be asked again."); }],
+          ["Hide, not in memories", async () => { await api("hide_group", { cluster: g.cluster }); done("Hidden. You can bring them back below."); }]]) }, "Other")));
       box.onsubmit = act(async e => { e.preventDefault(); const r = await api("name_group", { cluster: g.cluster, name: input.value.trim() }); done(`${r.name}: ${count(r.faces, "face", "faces")} saved`); });
       return box;
     };
@@ -559,7 +573,8 @@ const draw = {
       !d.groups.length && h("p", { class: "dim" }, !d.faces ? "No faces found yet. The face scan has to run first." : d.people.length ? "Every larger group has a name." : `${count(d.faces, "face", "faces")} found. They still have to be sorted into groups.`),
       missing > 50 && d.faces ? h("p", { class: "dim" }, `${count(missing, "photo is", "photos are")} not scanned for faces yet.`) : null,
       lost.length ? h("details", {}, h("summary", {}, `${count(lost.length, "person", "people")} whose name you forgot`), h("div", { class: "people" }, ...lost.map(card))) : null,
-      d.hidden.length ? h("details", {}, h("summary", {}, count(d.hidden.length, "hidden person", "hidden people")), h("div", { class: "people" }, ...d.hidden.map(card))) : null));
+      ...[["stranger", n => `${count(n, "person", "people")} you don't know`], ["nobody", n => `${count(n, "group", "groups")} without a real person`]].map(([k, text]) => d[k].length ? h("details", {}, h("summary", {}, text(d[k].length)), h("div", { class: "people" }, ...d[k].map(card))) : null),
+      d.hidden.length ? h("details", {}, h("summary", {}, count(d.hidden.length, "hidden person", "hidden people")), h("p", {}, h("button", { class: "btn", onclick: act(async () => { const r = await api("ask_again", { ids: d.hidden.map(p => p.id) }); await draw.people(); toast(`${count(r.people, "group is", "groups are")} back under Who is this?`); }) }, "Ask me again about all of them")), h("div", { class: "people" }, ...d.hidden.map(card))) : null));
   },
   async care() {
     const home = view, c = await api("care"), b = c.backup; if (view !== home) return;
@@ -580,19 +595,6 @@ const draw = {
         o.undone ? h("span", { class: "dim" }, "Undone") : o.undoable ? h("button", { class: "btn", onclick: () => confirmUndo(o) }, "Undo") : null)))));
   },
 };
-function memories(days) {  // this day in earlier years, one after the other
-  let at = 0, timer = 0;
-  const img = h("img", { alt: "" }), name = h("b"), sub = h("span"), dots = h("div", { class: "dots" });
-  const open = h("button", { onclick: () => go("day", days[at].day) }, img, h("div", { class: "over" }, h("small", {}, "On this day"), name, sub)), box = h("div", { class: "card hero" }, open, dots);
-  const show = i => {
-    at = i; const d = days[i], next = h("img", { alt: "", src: thumb(d.cover, d.v, "l") });
-    next.onload = () => { if (at !== i) return; open.querySelectorAll("img").forEach(o => { if (o !== next) setTimeout(() => o.remove(), 900); }); const c = tone(next); if (c) box.style.setProperty("--tint", c); };
-    open.querySelector(".over").before(next); name.textContent = count(d.years, "year ago", "years ago"); sub.textContent = `${dayName(d.day)}  ·  ${count(d.count, "item", "items")}`;
-    dots.replaceChildren(...(days.length > 1 ? days.map((x, k) => h("button", { "aria-label": x.day.slice(0, 4), "aria-current": k === i ? "true" : null, onclick: () => show(k) })) : []));
-  };
-  timer = setInterval(() => { if (!box.isConnected) return clearInterval(timer); if (!still.matches && !document.hidden && !box.matches(":hover, :focus-within") && main.scrollTop < innerHeight / 2) show((at + 1) % days.length); }, 6500);
-  show(0); return box;
-}
 async function showFaces(x, named) {  // all faces of a group (named: what to do afterwards) or of a person, to take wrong ones out
   const { faces, size } = await api(named ? `group?cluster=${x.cluster}` : `group?person=${x.id}`), wrong = new Set();
   const say = h("p", { class: "dim" }), name = named && h("input", { class: "field", placeholder: "Name", "aria-label": "Name", list: "names", autocomplete: "off", required: true });
