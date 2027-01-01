@@ -67,7 +67,10 @@ class Jobs:
         if self.thread:
             self.thread.join()
 
-    def start(self, title, fn) -> bool:
+    WAIT = 20
+
+    def start(self, title, fn, wait=None) -> bool:
+        """wait: how many seconds for another window, or for the long job of this one that lets others go first."""
         with self.lock:
             if self.state["running"] or self.closed:
                 return False
@@ -75,17 +78,19 @@ class Jobs:
             # n counts the jobs, so the page also notices one that was over before it asked
             self.state = {"n": self.state["n"] + 1, "running": True, "title": title, "done": 0, "total": 0, "text": "", "error": "",
                           "result": None}
-            self.thread = threading.Thread(target=self._run, args=(fn,), daemon=True)
+            self.thread = threading.Thread(target=self._run, args=(fn, self.WAIT if wait is None else wait), daemon=True)
             self.thread.start()
         return True
 
     def _progress(self, done, total, text=""):
         self.state.update(done=done, total=total, text=text)
 
-    def _run(self, fn):
+    def _run(self, fn, wait):
         result, error = None, ""
         try:
-            with joblock.hold():
+            self._progress(0, 0, f"{self.state['title']}: starts as soon as the other work is at a safe point")  # seen only if it takes a while
+            with joblock.hold(wait, self.cancel):
+                self._progress(0, 0)
                 conn = db.connect()
                 try:
                     result = fn(conn, self._progress, self.cancel)
@@ -112,6 +117,8 @@ class App:
         self.pick_folder = lambda: None  # the window puts its folder dialog here
         self.token = secrets.token_urlsafe(24)
         self.jobs = Jobs()
+        self.short = Jobs()  # what the user does, while a long job goes on in self.jobs
+        self.picks_lock = threading.Lock()
         self.local = threading.local()
 
     @property
@@ -125,8 +132,8 @@ class App:
             self.local.conn = db.connect()
         return self.local.conn
 
-    def file_row(self, file_id):
-        return self.conn.execute("SELECT * FROM files WHERE id=?", (int(file_id),)).fetchone()
+    def file_row(self, file_id, conn=None):
+        return (conn or self.conn).execute("SELECT * FROM files WHERE id=?", (int(file_id),)).fetchone()
 
     # ----- reads
     def timeline(self, _q):
@@ -161,9 +168,62 @@ class App:
         if not isinstance(ids, list) or not ids:
             raise ValueError("Select something first")
         rows = [self.file_row(i) for i in dict.fromkeys(int(i) for i in ids)]
-        if seen is None or any(r is None or seen.get(r["id"]) != (r["path"], r["size"], r["mtime"]) for r in rows):
+        rows = [r for r in rows if r is not None and self._same(seen and seen.get(r["id"]), r)]  # not what is gone by now
+        if not rows:
             raise LookupError("The library has changed. Select again.")
         return rows
+
+    def _same(self, was, r, conn=None) -> bool:
+        """Is this row still the file it was, (path, size, modified time)? Also if it became a lighter copy, or the original
+        came back: for the user that is the same photo."""
+        now = r["path"], r["size"], r["mtime"]
+        return was is not None and (tuple(was) == now or was[0] == now[0] and (conn or self.conn).execute(
+            "SELECT 1 FROM lightened WHERE path=? AND ((orig_size, orig_mtime, size, mtime)=(?,?,?,?) OR (size, mtime, orig_size, orig_mtime)=(?,?,?,?))",
+            (now[0], *was[1:], *now[1:], *was[1:], *now[1:])).fetchone() is not None)
+
+    # ----- what is selected on a page, so that it is never lost: not by an error, and not by closing the app
+    PICKS_DAYS = 14
+
+    @staticmethod
+    def _picks():
+        try:
+            d = json.loads((config.APP_DIR / "selection.json").read_text(encoding="utf-8"))
+            return {str(k): v for k, v in d.items() if time.time() - v["ts"] < App.PICKS_DAYS * 86400 and isinstance(v["files"], list)}
+        except (OSError, ValueError, TypeError, AttributeError, LookupError):
+            return {}
+
+    def save_picks(self, b):
+        """{"page", "lib", "ids"}: all that is selected there now."""
+        seen = self.seen.get(b.get("lib"))
+        if seen is None:
+            raise LookupError("The library has changed.")
+        files = [list(seen[int(i)]) for i in b.get("ids") or [] if int(i) in seen]
+        with self.picks_lock:
+            d = self._picks()
+            d.pop(str(b["page"]), None)
+            if files:
+                d[str(b["page"])] = {"ts": time.time(), "files": files}
+            f = config.APP_DIR / "selection.json"
+            f.with_suffix(".tmp").write_text(json.dumps(d), encoding="utf-8")
+            os.replace(f.with_suffix(".tmp"), f)
+        return {}
+
+    def picks(self, q):
+        """The ids of what was selected on this page, as far as it is still there."""
+        seen, out = self.seen.get(q.get("lib")) or {}, []
+        files = self._picks().get(q.get("page"), {}).get("files", [])
+        at = {v[0]: i for i, v in seen.items()} if files else {}
+        for was in files:
+            i = at.get(was[0])
+            r = self.file_row(i) if i is not None else None
+            if r is not None and self._same(was, r):
+                out.append(i)
+        return {"ids": out}
+
+    def follow(self, b):
+        """Ids from an older list that still are the same photos."""
+        seen = self.seen.get(b.get("lib")) or {}
+        return {"ids": [i for i in map(int, b["ids"]) if (r := self.file_row(i)) is not None and self._same(seen.get(i), r)]}
 
     def periods(self, _q):
         """Life as periods, plus this day in earlier years. Covers carry their file version for the preview address."""
@@ -254,8 +314,10 @@ class App:
             return {"ready": False, "series": [], "kinds": []}
         series, kinds, was = self.found
         same, free = set(), set()
+        lighter = {(r["path"], r["size"], r["mtime"]): (r["path"], r["orig_size"], r["orig_mtime"]) for r in self.conn.execute("SELECT * FROM lightened")}
         for r in self.conn.execute(f"SELECT id, path, size, mtime, {marks.HIDDEN} AS hidden, {junk.LOOKED_AFTER} AS kept FROM files"):
-            if was.get(r["id"]) == (r["path"], r["size"], r["mtime"]):
+            now = r["path"], r["size"], r["mtime"]
+            if was.get(r["id"]) in (now, lighter.get(now, now)):
                 if not r["hidden"]:
                     same.add(r["id"])
                 if not r["kept"]:
@@ -485,7 +547,9 @@ class App:
         people.set_also_called(self.ai, pid, names)
         return {"id": pid}
 
-    def job(self, _q):
+    def job(self, q):
+        if q.get("short"):
+            return self.short.state
         return self.jobs.state
 
     # ----- actions
@@ -504,41 +568,48 @@ class App:
     def mark(self, b):
         rows = self._chosen(b)
         marks.mark(self.conn, [r["id"] for r in rows], **{k: b[k] for k in ("favorite", "hidden") if k in b})
-        return {"count": len(rows)}
+        return {"count": len(rows), "ids": [r["id"] for r in rows]}
 
     def set_date(self, b):
         """Corrects the date in the library only. Without a date, the original one comes back."""
         ids = [r["id"] for r in self._chosen(b)]
         if b.get("date"):
             n = marks.set_date(self.conn, ids, b["date"], bool(b.get("shift")))
-            return {"count": n, "left": len(ids) - n}
+            return {"count": n, "left": len(set(b["ids"])) - n}
         return self._start("Reading original dates", lambda c, p, x: scanner.original_dates(c, ids, self.settings, p, x))
 
     def set_aside(self, b):
-        rows = self._chosen(b)
-        if b.get("suggested"):  # ids from the tidy-up pages must still be the files the suggestion was about
-            was = self.found[2] if self.found else {}
-            if any(was.get(r["id"]) != (r["path"], r["size"], r["mtime"]) for r in rows):
-                raise LookupError("The library has changed since these suggestions were made. Look again.")
-            ids = {r["id"] for r in rows}
-            for s in self.found[0]:  # what is said to stay has to be there
-                rest = [i for i in s["ids"] if i not in ids]
-                if rest and len(rest) < len(s["ids"]) and not any((r := self.file_row(i)) and unchanged(r) for i in rest):
-                    raise LookupError("The photo that should stay is not there any more. Look for new photos first.")
+        rows, asked = self._chosen(b), {int(i) for i in b["ids"]}
+        chosen = {r["id"]: (r["path"], r["size"], r["mtime"]) for r in rows}
+        series, _, was = self.found if b.get("suggested") and self.found else ([], [], {})
 
-        def fn(c, p, x):
-            items = [(r["path"], None) for r in rows if unchanged(r)]
+        def check(c):  # ids from the tidy-up pages must still be the files the suggestion was about
+            if not all(self._same(was.get(r["id"]), r, c) for r in rows):
+                raise LookupError("The library has changed since these suggestions were made. Look again.")
+            for s in series:  # what is said to stay has to be there
+                rest = [i for i in s["ids"] if i not in asked]
+                if rest and len(rest) < len(s["ids"]) and not any((r := self.file_row(i, c)) and self._same(was.get(i), r, c) and unchanged(r) for i in rest):
+                    raise LookupError("The photo that should stay is not there any more. Look for new photos first.")
+        if b.get("suggested"):
+            check(self.conn)
+
+        def fn(c, p, x):  # it may have waited for a long job: everything is looked at again
+            if b.get("suggested"):
+                check(c)
+            now = [r for i, w in chosen.items() if (r := self.file_row(i, c)) is not None and self._same(w, r, c)]
+            items = [(r["path"], None) for r in now if unchanged(r)]
             res = quarantine.quarantine_files(c, self.settings, items, "chosen by you", "Set aside by you", p, x)
-            res["skipped"] += len(rows) - len(items)
+            res["skipped"] += len(asked) - len(items)
             return res
-        return self._start("Setting aside", fn)
+        return self._start_short("Setting aside", fn)
 
     def copy_to(self, b):
         paths = [r["path"] for r in self._chosen(b)]
         folder = self.pick_folder()
         if not folder:
             return {"cancelled": True}
-        return self._start("Copying", lambda c, p, x: export.copy_to(paths, folder, p, x))
+        asked = len(set(b["ids"]))  # with those that are gone or changed, so that the page says it if one is missing
+        return self._start("Copying", lambda c, p, x: {**export.copy_to(paths, folder, p, x), "asked": asked})
 
     def reveal(self, b):
         r = self.file_row(b["id"])
@@ -553,6 +624,12 @@ class App:
 
     def _start(self, title, fn):
         if not self.jobs.start(title, fn):
+            raise ValueError("Something else is still running")
+        return {}
+
+    def _start_short(self, title, fn):
+        """What the user does is never refused because something long is running: it waits for its turn."""
+        if not self.short.start(title, fn, wait=86400):
             raise ValueError("Something else is still running")
         return {}
 
@@ -709,7 +786,7 @@ class App:
             scanner.index_paths(r.pop("paths"), s, c)
             c.commit()
             return r
-        return self._start("Undoing", fn)
+        return (self._start_short if b.get("short") else self._start)("Undoing", fn)
 
     def classic(self, _b):
         """Open the older window for the tools that are not here yet."""
@@ -727,7 +804,7 @@ class App:
                                  "ORDER BY date_taken DESC").fetchall()
 
         def one(r):
-            while self.jobs.state["running"] and not stop.is_set():
+            while (self.jobs.state["running"] or self.short.state["running"]) and not stop.is_set():
                 stop.wait(0.5)  # a job may want to move files; don't hold them open
             if not stop.is_set():
                 thumbs.get(r)
@@ -755,16 +832,16 @@ class App:
         feedback.remove(b.get("id"))
         return {}
 
-    def cancel(self, _b):
-        self.jobs.cancel.set()
+    def cancel(self, b):
+        (self.short if b.get("short") else self.jobs).cancel.set()
         return {}
 
 
-GET = {"timeline", "periods", "item", "care", "job", "people", "person", "group", "notes", "search", "hints", "map", "suggestions", "light", "phone", "family", "questions"}
+GET = {"timeline", "periods", "item", "care", "job", "people", "person", "group", "notes", "search", "hints", "map", "suggestions", "light", "phone", "family", "questions", "picks"}
 POST = {"save_period", "remove_period", "cover", "reveal", "scan", "backup", "undo", "cancel", "classic",
         "name_group", "this_is", "label_group", "ask_again", "take_out", "move_faces", "learn", "answer", "undo_answer", "same_person", "undo_same", "hide_group", "hide_person", "rename_person", "send_note", "remove_note",
         "mark", "set_date", "set_aside", "copy_to", "caption", "find_suggestions", "keep", "auto_edit",
-        "save_edit", "say", "find_originals", "lighten",
+        "save_edit", "say", "save_picks", "follow", "find_originals", "lighten",
         "family_add", "family_unlink", "family_me", "family_off", "family_start", "family_name", "family_undo",
         "add_drive", "phone_look", "phone_copy", "phone_clearable", "phone_clear", "catch_up"}
 

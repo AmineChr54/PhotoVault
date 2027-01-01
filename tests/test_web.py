@@ -456,9 +456,9 @@ def test_two_people_with_the_same_first_name(faces):
 
 
 # ---------- jobs, undo, two windows ----------
-def _wait(app, ask):
-    app.jobs.thread.join(20)
-    return ask("/api/job")[1]
+def _wait(app, ask, short=False):
+    (app.short if short else app.jobs).thread.join(20)
+    return ask("/api/job" + ("?short=1" if short else ""))[1]
 
 
 def test_undo_from_the_page_brings_files_back_into_the_timeline(site):
@@ -488,6 +488,7 @@ def test_settings_changed_in_the_other_window_count_at_once(site, tmp_path):
 def test_job_waits_its_turn_when_another_window_works(site):
     from photovault.core import joblock
     ask, app, conn, lib = site
+    app.jobs.WAIT = .2
     with joblock.hold():
         ask("/api/backup", "POST", {})
         assert "Another Photo Vault window" in _wait(app, ask)["error"]
@@ -583,9 +584,53 @@ def test_set_aside_goes_to_quarantine_and_can_be_undone(site):
     pid = _ids(ask, conn)["a.jpg"]
     path = conn.execute("SELECT path FROM files WHERE id=?", (pid,)).fetchone()[0]
     ask("/api/set_aside", "POST", {"lib": ask.lib, "ids": [pid]})
-    assert _wait(app, ask)["result"]["moved"] == 1 and not os.path.exists(path)
+    assert _wait(app, ask, True)["result"]["moved"] == 1 and not os.path.exists(path)
     ask("/api/undo", "POST", {"id": ask("/api/care")[1]["ops"][0]["id"]})
     assert _wait(app, ask)["result"]["restored"] == 1 and os.path.exists(path)
+
+
+def test_setting_aside_waits_for_a_long_job(site):
+    from photovault.core import joblock
+    ask, app, conn, lib = site
+    pid = _ids(ask, conn)["a.jpg"]
+    with joblock.hold():
+        assert ask("/api/set_aside", "POST", {"lib": ask.lib, "ids": [pid]})[0].status == 200
+        time.sleep(.3)
+        assert ask("/api/job?short=1")[1]["running"] and (lib / "a.jpg").exists()
+    r = _wait(app, ask, True)
+    assert r["result"]["moved"] == 1 and not r["error"]
+    with joblock.hold():
+        ask("/api/undo", "POST", {"id": r["result"]["op"], "short": True})
+        ask("/api/cancel", "POST", {"short": True})
+        assert _wait(app, ask, True)["error"] == "Stopped"
+
+
+def test_a_selection_is_never_lost(site):
+    ask, app, conn, lib = site
+    ids = _ids(ask, conn)
+    a, b, c = (ids[f"{x}.jpg"] for x in "abc")
+    save = lambda page, which: ask("/api/save_picks", "POST", {"page": page, "lib": ask.lib, "ids": which})[0].status
+    back = lambda page, of=app: of.picks({"page": page, "lib": next(reversed(of.seen))})["ids"]
+    assert save("tidy/documents", [a, b, c]) == save("periods/1", [a]) == 200
+    again = type(app)()  # the app was closed
+    again.timeline({})
+    assert sorted(back("tidy/documents", again)) == sorted([a, b, c]) and back("periods/1", again) == [a] and back("other", again) == []
+    # b becomes a lighter copy, c is replaced by something else
+    was = conn.execute("SELECT * FROM files WHERE id=?", (b,)).fetchone()
+    conn.execute("""INSERT INTO lightened(op_id, path, key, was, size, mtime, hash, orig_size, orig_mtime, orig_hash, stage, qpath, drive, ts, state)
+                    VALUES (1,?,'k','w',11,5.5,'h',?,?,'o','s','q','d',1,'in')""", (was["path"], was["size"], was["mtime"]))
+    conn.execute("UPDATE files SET size=11, mtime=5.5 WHERE id=?", (b,))
+    conn.execute("UPDATE files SET size=12 WHERE id=?", (c,))
+    conn.commit()
+    assert sorted(back("tidy/documents")) == sorted([a, b])
+    assert sorted(ask("/api/follow", "POST", {"lib": ask.lib, "ids": [a, b, c]})[1]["ids"]) == sorted([a, b])
+    assert ask("/api/mark", "POST", {"lib": ask.lib, "ids": [a, b, c], "favorite": True})[0].status == 200  # those that are still the same
+    ask("/api/timeline")
+    assert sorted(back("tidy/documents")) == sorted([a, b])
+    save("tidy/documents", [])
+    assert back("tidy/documents") == [] and back("periods/1", again) == [a]
+    (config.APP_DIR / "selection.json").write_text("[1", encoding="utf-8")
+    assert back("periods/1") == []
 
 
 def test_an_id_that_now_means_another_file_is_refused(site):
@@ -637,7 +682,7 @@ def test_a_file_replaced_since_the_scan_is_not_set_aside(site):
     path = conn.execute("SELECT path FROM files WHERE id=?", (pid,)).fetchone()[0]
     open(path, "ab").write(b"new content")
     ask("/api/set_aside", "POST", {"lib": ask.lib, "ids": [pid]})
-    r = _wait(app, ask)["result"]
+    r = _wait(app, ask, True)["result"]
     assert (r["moved"], r["skipped"]) == (0, 1) and os.path.exists(path)
 
 
@@ -919,3 +964,47 @@ def test_phone_page_without_a_phone(site, pixel):
     assert page["state"] == "no_phone" and page["new"] is None and page["clear"] is None
     assert ask("/api/phone_copy", "POST", {})[0].status >= 400
     assert ask("/api/phone_clear", "POST", {"days": 0, "two": False, "files": 0})[0].status >= 400
+
+
+def _series_job(series):
+    """The tidy-up request for a whole series while a long job is running: it has to wait."""
+    ask, app, conn, lib = series
+    now, s = ask("/api/timeline")[1]["version"], ask("/api/suggestions")[1]["series"][0]
+    return ask, app, conn, lib, now, s, [i for i in s["ids"] if i != s["best"]]
+
+
+def _path(conn, i):
+    return conn.execute("SELECT path FROM files WHERE id=?", (i,)).fetchone()[0]
+
+
+def test_what_should_stay_is_looked_at_again_after_waiting(series):
+    from photovault.core import joblock
+    ask, app, conn, lib, now, s, go = _series_job(series)
+    with joblock.hold():
+        assert ask("/api/set_aside", "POST", {"ids": go, "lib": now, "suggested": True})[0].status == 200
+        os.remove(_path(conn, s["best"]))
+    d = _wait(app, ask, True)
+    assert "should stay" in d["error"] and all(os.path.exists(_path(conn, i)) for i in go)
+
+
+def test_a_skipped_photo_is_not_the_one_that_stays(series):
+    ask, app, conn, lib, now, s, go = _series_job(series)
+    os.remove(_path(conn, s["best"]))
+    conn.execute("UPDATE files SET size=size+1 WHERE id=?", (go[0],))  # edited and scanned again
+    conn.commit()
+    r, d = ask("/api/set_aside", "POST", {"ids": go, "lib": now, "suggested": True})
+    assert r.status == 400 and all(os.path.exists(_path(conn, i)) for i in go)
+
+
+def test_photos_that_were_left_out_are_reported(site, tmp_path):
+    ask, app, conn, lib = site
+    ids, out = _ids(ask, conn), tmp_path / "stick"
+    out.mkdir()
+    app.pick_folder = lambda: str(out)
+    a, b = ids["a.jpg"], next(v for k, v in ids.items() if k != "a.jpg")
+    conn.execute("UPDATE files SET size=size+1 WHERE id=?", (a,))
+    conn.commit()
+    ask("/api/copy_to", "POST", {"lib": ask.lib, "ids": [a, b]})
+    r = _wait(app, ask)["result"]
+    assert (r["exported"], r["asked"]) == (1, 2)
+    assert ask("/api/mark", "POST", {"lib": ask.lib, "ids": [a, b], "hidden": True})[1] == {"count": 1, "ids": [b]}

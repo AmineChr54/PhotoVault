@@ -18,7 +18,7 @@ import shutil
 import sqlite3
 import time
 
-from . import backup, config, dates, db, hashing, journal, lighter, marks, originals, places, scanner
+from . import backup, config, dates, db, hashing, joblock, journal, lighter, marks, originals, places, scanner
 from .edits import _patient
 from .originals import key_of, stat_of, volume_of
 
@@ -326,6 +326,20 @@ def _finish(conn, settings, r) -> None:
     conn.commit()
 
 
+class _Stopper:
+    """Like `cancel`, but also set while somebody waits for this job: the file is started again after they are done."""
+
+    def __init__(self, cancel):
+        self.cancel, self.next, self.asked = cancel, 0., False
+
+    def is_set(self) -> bool:
+        if self.cancel is not None and self.cancel.is_set():
+            return True
+        if time.monotonic() >= self.next:  # asked for every piece of a file
+            self.asked, self.next = joblock.wanted(), time.monotonic() + .2
+        return self.asked
+
+
 def _swap(conn, settings, row, op, cancel) -> dict:
     """One file. Returns {"after": size} or {"why": reason it can't be made smaller}."""
     path, size = row["path"], row["size"]
@@ -455,12 +469,28 @@ def run(conn, settings, progress=_noop, cancel=None, ids=None, ai=None) -> dict:
     kept, skipped = collections.Counter(), []
     n = before = after = 0
     status, linked = "ok", None
+    paths = dict(conn.execute("SELECT id, path FROM files").fetchall())
+    stopper = _Stopper(cancel)
+    locked_before = joblock.held()
     try:
         for i, fid in enumerate(todo, 1):
-            row = conn.execute(f"SELECT files.*, {marks.KEY} AS key FROM files WHERE id=?", (fid,)).fetchone()
+            row = None
             try:
-                _check(cancel)
-                r = _swap(conn, settings, row, op, cancel)
+                while True:  # again, if the user wanted something in the middle of it
+                    _check(cancel)
+                    conn.commit()
+                    if joblock.give_way(cancel) and conn.execute(
+                            "SELECT 1 FROM ops WHERE id=?1 AND undone=1 UNION ALL SELECT 1 FROM lightened WHERE op_id=?1 AND state='undone'", (op,)).fetchone():
+                        raise _Stop("It was undone in the meantime")
+                    row = conn.execute(f"SELECT files.*, {marks.KEY} AS key FROM files WHERE id=?", (fid,)).fetchone()
+                    if row is None or row["path"] != paths[fid]:  # set aside or moved meanwhile
+                        raise _Skip("it is not there any more")
+                    stopper.next = 0.
+                    try:
+                        r = _swap(conn, settings, row, op, stopper)
+                        break
+                    except InterruptedError:
+                        conn.rollback()
                 if "why" in r:
                     kept[r["why"]] += 1
                 else:
@@ -476,14 +506,15 @@ def run(conn, settings, progress=_noop, cancel=None, ids=None, ai=None) -> dict:
                     status = "stopped: The disk is full"
                     break
                 locked = getattr(e, "winerror", None) in (32, 33)
-                skipped.append((row["path"], "another program is using it" if locked else
+                skipped.append((paths[fid], "another program is using it" if locked else
                                 "it is not there any more" if isinstance(e, FileNotFoundError) else str(e)))
             progress(i, len(todo), f"Making lighter copies {i:,}/{len(todo):,}")
     finally:
-        settle(conn, settings)
-        with contextlib.suppress(OSError):
-            os.rmdir(os.path.join(settings.quarantine_dir, STAGE, str(op)))
-            os.rmdir(os.path.join(settings.quarantine_dir, STAGE))
+        if joblock.held() or not locked_before:  # stopped while another job has the lock: nothing is half done, and theirs is none of our business
+            settle(conn, settings)
+            with contextlib.suppress(OSError):
+                os.rmdir(os.path.join(settings.quarantine_dir, STAGE, str(op)))
+                os.rmdir(os.path.join(settings.quarantine_dir, STAGE))
         if conn.execute("SELECT 1 FROM moves WHERE op_id=?", (op,)).fetchone():
             db.set_op_summary(conn, op, f"{n:,} photos and videos replaced by lighter copies, {(before - after) / 1024**3:.2f} GB "
                                         "smaller. The originals are in quarantine and on the external drive")
