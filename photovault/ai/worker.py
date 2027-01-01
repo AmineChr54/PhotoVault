@@ -12,12 +12,17 @@ def main(argv=None):
     ix.add_argument("--no-faces", action="store_true")
     ix.add_argument("--cpu", action="store_true")
     ix.add_argument("--workers", type=int, default=4)
+    sub.add_parser("sides", help="find out which known faces are seen from the side and take them out of the groups")
     sub.add_parser("retag", help="re-score auto 'thing' tags for all indexed photos")
     a = ap.parse_args(argv)
     if a.cmd == "retag":
         from . import autotag, store
         from .models import SigLIP
         print(autotag.retag_all(store.connect(), SigLIP(False).encode_text), "tags written")
+        return
+    if a.cmd == "sides":
+        from . import sides, store
+        print(sides.fill(store.connect(), tell=lambda n, of: print(f"{n} of {of}", flush=True)), "faces looked at")
         return
     if a.cmd == "index":
         from . import indexer

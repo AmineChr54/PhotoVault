@@ -31,6 +31,8 @@ CREATE INDEX IF NOT EXISTS ix_files_size ON files(size);
 CREATE INDEX IF NOT EXISTS ix_files_hash ON files(hash);
 CREATE INDEX IF NOT EXISTS ix_files_top ON files(top);
 CREATE INDEX IF NOT EXISTS ix_files_date ON files(date_taken);
+-- All that Life has to read each time it opens (core/wall.py), so that it need not go through the whole table.
+CREATE INDEX IF NOT EXISTS ix_files_life ON files(date_taken, date_src, kind, size, mtime);
 
 CREATE TABLE IF NOT EXISTS ops (
     id INTEGER PRIMARY KEY,
@@ -97,6 +99,8 @@ CREATE TABLE IF NOT EXISTS marks (
 CREATE TABLE IF NOT EXISTS rough_dates (key TEXT NOT NULL, date TEXT NOT NULL, PRIMARY KEY (key, date));
 -- Not from their childhood, the user said (ai/childhood.py).
 CREATE TABLE IF NOT EXISTS not_childhood (key TEXT PRIMARY KEY);
+-- "Don't show here" on Life (core/wall.py).
+CREATE TABLE IF NOT EXISTS not_on_wall (key TEXT PRIMARY KEY);
 
 -- Files on external drives, by content (core/lighten.py).
 CREATE TABLE IF NOT EXISTS originals (

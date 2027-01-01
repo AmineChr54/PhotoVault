@@ -8,6 +8,8 @@ from . import store
 
 GROUP_THRESHOLD = 0.45    # groups of unnamed faces are joined if they are at least this alike on average
 ASSIGN_THRESHOLD = 0.42   # cosine similarity needed to auto-assign a face to a named person
+FROM_SIDE = "side<.5"  # a face seen from the side, or NO_CLUE. NULL: not looked at yet. See sides.py
+NO_CLUE = "side=-1"  # no eyes, nose and mouth to be found: looks like anybody
 STOP = {"and", "with", "und", "et", "mit", "avec", "&", ","}
 
 
@@ -473,7 +475,8 @@ def this_is(conn, face_id: int, name=None, kind="") -> dict:
 
 
 def _alike(conn, pid, ids) -> list:
-    """Faces that look like these and that nobody named by hand, at most one in a photo."""
+    """Faces that look like these and that nobody named by hand, at most one in a photo. From the side everybody looks like
+    everybody, so such a face only brings faces from the front along."""
     try:
         import numpy as np
     except ImportError:
@@ -481,9 +484,12 @@ def _alike(conn, pid, ids) -> list:
     def unit(x):
         return x / (np.linalg.norm(x, axis=1, keepdims=True) + 1e-9)
     mine = ",".join(map(str, map(int, ids)))
-    _, ref = _load_faces(conn, f"id IN ({mine})")
+    known, ref = _load_faces(conn, f"id IN ({mine}) AND {NO_CLUE} IS NOT TRUE")
+    if not known:
+        return []
+    front = conn.execute(f"SELECT 1 FROM face WHERE id IN ({mine}) AND {FROM_SIDE} IS NOT TRUE").fetchone()
     free, x = _load_faces(conn, f"id NOT IN ({mine}) AND (person_id IS NULL OR (manual=0 AND person_id<>{int(pid)})) "
-                                f"AND id NOT IN (SELECT face_id FROM not_person WHERE person_id={int(pid)})")
+                                f"AND id NOT IN (SELECT face_id FROM not_person WHERE person_id={int(pid)}) AND {NO_CLUE if front else FROM_SIDE} IS NOT TRUE")
     if not free:
         return []
     x, near = unit(x), {}
@@ -606,10 +612,18 @@ def group_faces(x, photos, threshold=GROUP_THRESHOLD, apart=None):
 
 
 @_whole
+def sides_out(conn) -> int:
+    """Take the faces from the side out of the unnamed groups."""
+    return conn.execute(f"UPDATE face SET cluster=-1 WHERE person_id IS NULL AND cluster>=0 AND {FROM_SIDE}").rowcount
+
+
+@_whole
 def recluster(conn, min_cluster_size=4):
-    """Group all unnamed faces. Named faces are untouched, so names survive re-runs."""
+    """Group all unnamed faces. Named faces are untouched, so names survive re-runs. Faces from the side are in no group: they look
+    like those of other people, and nobody could give such a group one name. sides.py asks about them one by one."""
     import numpy as np
-    ids, x = _load_faces(conn, "person_id IS NULL")
+    sides_out(conn)
+    ids, x = _load_faces(conn, f"person_id IS NULL AND {FROM_SIDE} IS NOT TRUE")
     if len(ids) < min_cluster_size:
         return 0
     photo = {r["id"]: r["hash"] for r in conn.execute("SELECT id, hash FROM face")}

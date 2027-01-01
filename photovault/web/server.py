@@ -8,6 +8,7 @@ import functools
 import json
 import mimetypes
 import os
+import pathlib
 import re
 import secrets
 import sqlite3
@@ -22,9 +23,10 @@ from PIL import Image
 
 from .. import __version__
 from ..core import (backup, bestshot, config, db, edits, export, feedback, joblock, junk, lighten, marks, periods, phone, places,
-                    quarantine, scanner)
+                    quarantine, scanner, wall)
 from ..ai import paths as ai_paths
-from ..ai import childhood, circles, family, learn, people, pets, store
+from ..ai import childhood, circles, family, learn, people, pets, sides, store
+from ..ai import wall as ai_wall
 from ..ai import undo as people_log
 from . import speech, thumbs
 from .search import Encoder, Search
@@ -128,8 +130,9 @@ class App:
         self.finder = Search(self.encoder, places)
         self.pet_finder = pets.Finder(self.finder.vectors, self.encoder)
         self.young = childhood.Finder(self.finder.vectors, self.encoder)
+        self.taste = ai_wall.Taste(self.finder.vectors, self.encoder)
         self.redated = {}  # what Undo on the childhood page needs
-        self.watching, self.odd = threading.Lock(), {}  # see _no_memories()
+        self.watching, self.odd = threading.Lock(), {}  # see _for_life()
         self.pick_folder = lambda: None  # the window puts its folder dialog here
         self.bar = self.paint = None  # and, if the page is its title bar, the size of the buttons of Windows and how to colour them
         self.token = secrets.token_urlsafe(24)
@@ -243,38 +246,91 @@ class App:
         seen = self.seen.get(b.get("lib")) or {}
         return {"ids": [i for i in map(int, b["ids"]) if (r := self.file_row(i)) is not None and self._same(seen.get(i), r)]}
 
-    def periods(self, _q):
-        """Life as periods, plus this day in earlier years. Covers carry their file version for the preview address."""
-        def cover(x):
-            r = self.file_row(x["cover"]) if x["cover"] else None
-            more = [(i, self.file_row(i)) for i in x.get("pics") or ()]
-            return {**x, "v": file_version(r) if r else None, "pics": [{"id": i, "v": file_version(m)} for i, m in more if m]}
-        hidden = people.hidden_paths(self.ai)
-        papers = {r["path"] for r in self.ai.execute(
-            "SELECT DISTINCT s.path FROM tag t JOIN photo_tag x ON x.tag_id=t.id JOIN seen s ON s.hash=x.hash WHERE x.rejected=0 "
-            f"AND lower(t.name) IN ({','.join('?' * len(junk.DOCUMENT_TAGS))})", tuple(junk.DOCUMENT_TAGS))}
-        odd, first = self._no_memories()
+    def _with_version(self, ids) -> list:
+        return [{"id": i, "v": file_version(r)} for i in ids if (r := self.file_row(i))]
+
+    def _covered(self, x):
+        """Covers carry their file version for the preview address."""
+        r = self.file_row(x["cover"]) if x["cover"] else None
+        return {**x, "cover": r and r["id"], "v": r and file_version(r), **{k: self._with_version(x[k]) for k in ("pics", "spare") if k in x}}
+
+    def periods(self, q):
+        """Life as periods, plus this day in earlier years. keep: {period: [[id, v]]} that are shown already and stay."""
+        keep = {int(k): [int(i) for i, v in those if (r := self.file_row(i)) and file_version(r) == v] for k, those in json.loads(q.get("keep") or "{}").items()}
+        now, cover = self._for_life(), self._covered
+        odd, first, hidden, papers, pool = (now[k] for k in ("odd", "first", "hidden", "papers", "pool"))
         born = childhood.birth(self.conn)
         grown = childhood.birthday(born, childhood.AGES[-1][2]).isoformat() if born else ""
         # childhood: old prints may belong here. Before the first photo from an own camera, or while they were young.
         early = lambda p: p["first_day"] < grown if born else bool(first and p["last_day"] and p["last_day"] < first)
-        return {"periods": [{**cover(p), "childhood": early(p)} for p in periods.listing(self.conn, without=hidden | papers, odd=odd)],
-                "today": [cover(d) for d in periods.on_this_day(self.conn, without=hidden, no_cover=papers, odd=odd)]}
+        return {"periods": [{**cover(p), "childhood": early(p)} for p in periods.listing(self.conn, pool=pool, keep=keep)],
+                "today": [cover(d) for d in periods.on_this_day(self.conn, without=hidden, no_cover=papers, odd=odd, pool=pool)]}
 
-    def _no_memories(self):
-        """junk.no_memories, worked out again only when something was written to one of the two databases. SQLite tells a connection
-        only about the writes of others, so these never write."""
+    LOOK_AGAIN = 30  # seconds from one thorough look for Life to the next: a job or naming people writes all the time
+
+    def _for_life(self) -> dict:
+        """What Life chooses its pictures from: junk.no_memories ("odd" and "first"), "papers", photos of "hidden" people, and the
+        "pool" of all. Which pictures are good comes from the last thorough look, and if something was written since, the next one
+        starts in the background. What the user sees change is always from now: the files, their dates, and what is hidden."""
         with self.watching:
-            now = []
-            for name, conn in (("files", self.conn), ("ai", self.ai)):
-                path = conn.execute("PRAGMA database_list").fetchone()[2]
-                if name not in self.odd:
-                    self.odd[name] = sqlite3.connect(path, timeout=30, check_same_thread=False)
-                now.append(self.odd[name].execute("PRAGMA data_version").fetchone()[0])
-            if self.odd.get("version") != now:
-                self.odd["found"] = junk.no_memories(self.conn, childhood.faces(self.ai))
-                self.odd["version"] = now
-            return self.odd["found"]
+            self.taste.wake(self.ai)
+            now = self._written()
+            if "found" not in self.odd:
+                self.odd.update(found=self._look(self.conn, self.ai), version=now, at=time.monotonic())
+            elif self.odd["version"] != now and not (self.odd.get("thread") and self.odd["thread"].is_alive()):
+                paths = [c.execute("PRAGMA database_list").fetchone()[2] for c in (self.conn, self.ai)]
+                self.odd["thread"] = threading.Thread(target=self._look_again, args=paths, daemon=True)
+                self.odd["thread"].start()
+            found = self.odd["found"]
+            if self.odd.get("shown") != (found["pool"], now):
+                last, was = self.odd.get("now"), (self.odd.get("shown") or (None, None))[1]
+                if was and last["pool"].facts is found["pool"].facts:  # only what was written since the last answer
+                    files, names = now[1] != was[1], now[2] != was[2]
+                else:
+                    last, files, names = {"pool": found["pool"]}, True, True
+                # like people.hidden_paths, which takes too long for this
+                hidden = frozenset(r["path"] for r in self.ai.execute("SELECT path FROM seen WHERE hash IN (SELECT hash FROM face WHERE rejected=0 "
+                                   "AND person_id IN (SELECT id FROM person WHERE hidden=1))")) if names else last["hidden"]
+                pool = last["pool"].now(self.conn, hidden, files)
+                self.odd.update(now={**found, "odd": pool.odd, "hidden": hidden, "pool": pool}, shown=(found["pool"], now))
+            return self.odd["now"]
+
+    def _written(self) -> list:
+        """Changes when something was written to one of the two databases, or the AI has new scores. SQLite tells a connection only
+        about the writes of others, so these never write."""
+        now = [self.taste.stamp]
+        for name, conn in (("files", self.conn), ("ai", self.ai)):
+            if name not in self.odd:
+                self.odd[name] = sqlite3.connect(conn.execute("PRAGMA database_list").fetchone()[2], timeout=30, check_same_thread=False)
+            now.append(self.odd[name].execute("PRAGMA data_version").fetchone()[0])
+        return now
+
+    def _look(self, conn, ai) -> dict:
+        faces = childhood.faces(ai)
+        odd, first = junk.no_memories(conn, faces)
+        papers = {r["path"] for r in ai.execute(
+            "SELECT DISTINCT s.path FROM tag t JOIN photo_tag x ON x.tag_id=t.id JOIN seen s ON s.hash=x.hash WHERE x.rejected=0 "
+            f"AND lower(t.name) IN ({','.join('?' * len(junk.DOCUMENT_TAGS))})", tuple(junk.DOCUMENT_TAGS))}
+        return {"first": first, "papers": papers, "pool": periods.pool(conn, papers, odd, self.taste.of(ai), faces)}
+
+    def _look_again(self, *paths):
+        time.sleep(max(0, self.odd["at"] + self.LOOK_AGAIN - time.monotonic()))
+        conns = []
+        try:
+            for p in paths:  # only for reading
+                conns.append(sqlite3.connect(pathlib.Path(p).as_uri() + "?mode=ro", uri=True, timeout=30))
+                conns[-1].row_factory = sqlite3.Row
+            with self.watching:
+                now = [self.taste.stamp, *(self.odd[n].execute("PRAGMA data_version").fetchone()[0] for n in ("files", "ai"))]
+            found = self._look(*conns)
+            with self.watching:
+                self.odd.update(found=found, version=now)
+        except sqlite3.Error:
+            pass  # busy or gone: the next time Life opens it is tried again
+        finally:
+            self.odd["at"] = time.monotonic()
+            for c in conns:
+                c.close()
 
     def item(self, q):
         r = self.file_row(q["id"])
@@ -430,6 +486,7 @@ class App:
                 "later": people.clusters(c, limit=200, min_size=4, later=True), "top": None if show == 1 else circles.top(c),  # 1: only the names are needed
                 "scanned": c.execute("SELECT COUNT(*) FROM seen").fetchone()[0],
                 "questions": learn.count(c), "same": len(learn.same(c, 50)), "found": learn.state(c).get("found"),
+                "sides": 0 if show == 1 else len(sides.waiting(c, self._pictures())),
                 "behind": learn.named_by_hand(c) - learn.state(c).get("faces", 0),
                 "faces": c.execute("SELECT COUNT(*) FROM face WHERE rejected=0").fetchone()[0]}
 
@@ -461,16 +518,21 @@ class App:
             self.learning.release()
 
     def questions(self, q):
-        """Is this them? With the photo each face is from, if the library still has it."""
-        rows = learn.questions(self.ai, int(q["person"]) if q.get("person") else None, 40)
+        """Is this them? With the photo each face is from, if the library still has it, and where in it the face is. With side: who
+        are the faces seen from the side?"""
+        side = bool(q.get("side"))
+        rows = sides.questions(self.ai, self._pictures()) if side else learn.questions(self.ai, int(q["person"]) if q.get("person") else None, 40)
         for r in rows:
             r["photo"] = None
-            for s in self.ai.execute("SELECT s.path FROM face f JOIN seen s ON s.hash=f.hash WHERE f.id=?", (r["face"],)).fetchall():
+            for s in self.ai.execute("SELECT s.path, f.x1, f.y1, f.x2, f.y2 FROM face f JOIN seen s ON s.hash=f.hash WHERE f.id=?", (r["face"],)).fetchall():
                 f = self.conn.execute("SELECT * FROM files WHERE path=?", (s["path"],)).fetchone()
                 if f:
-                    r["photo"] = {"id": f["id"], "v": file_version(f)}
+                    r["photo"] = {"id": f["id"], "v": file_version(f), "at": [s[k] for k in ("x1", "y1", "x2", "y2")]}
                     break
-        return {"questions": rows, "same": [] if q.get("person") else learn.same(self.ai)}
+        return {"questions": rows, "same": [] if side or q.get("person") else learn.same(self.ai)}
+
+    def _pictures(self) -> set:
+        return {r["path"] for r in self.conn.execute("SELECT path FROM files WHERE kind='image'")}
 
     def answer(self, b):
         return learn.answer(self.ai, int(b["face"]), int(b["person"]), b.get("yes") is True)
@@ -753,7 +815,41 @@ class App:
         return {}
 
     def cover(self, b):
-        periods.set_cover(self.conn, int(b["period"]), None if b.get("file") is None else int(b["file"]))
+        periods.set_cover(self.conn, int(b["period"]), None if b.get("file") is None else self._pictured(b))
+        return {}
+
+    # ----- the pictures of a period on Life
+    def _pictured(self, b) -> int:
+        """The file of a picture on Life. Ids can be given out again after a scan, so the page also says which version it shows."""
+        r = self.file_row(b["file"])
+        if r is None or b.get("v") is not None and file_version(r) != b["v"]:
+            raise LookupError("The library has changed. Try again.")
+        return r["id"]
+
+    def wall(self, q):
+        """Other pictures for one period. not: the ids there are now."""
+        got = periods.listing(self.conn, pool=self._for_life()["pool"], only=int(q["id"]), avoid=[int(i) for i in q.get("not", "").split(",") if i])
+        if not got:
+            raise LookupError("That period no longer exists")
+        return {k: v for k, v in self._covered(got[0]).items() if k in ("cover", "v", "fixed", "pics", "spare")}
+
+    def wall_hide(self, b):
+        """Don't show this picture on Life. shown: what is there now without it. Returns what else could come in later."""
+        file, pid = self._pictured(b), int(b["period"])
+        key = wall.leave_out(self.conn, file)
+        fixed = self.conn.execute("SELECT 1 FROM periods WHERE id=? AND cover=?", (pid, file)).fetchone() is not None
+        if fixed:
+            periods.set_cover(self.conn, pid, None)
+        p, shown = self.conn.execute("SELECT * FROM periods WHERE id=?", (pid,)).fetchone(), [int(i) for i in b.get("shown") or []]
+        more = self._for_life()["pool"].choose(p["name"], p["first_day"], p["last_day"], n=len(shown) + wall.SPARE, keep=shown) if p else []
+        return {"undo": {"key": key, "fixed": fixed}, "spare": self._with_version(more)}
+
+    def wall_show(self, b):
+        """Takes wall_hide back. undo: what it returned."""
+        if b["undo"]["key"]:
+            wall.bring_back(self.conn, b["undo"]["key"])
+        if b["undo"]["fixed"]:
+            periods.set_cover(self.conn, int(b["period"]), self._pictured(b))
         return {}
 
     def mark(self, b):
@@ -1063,9 +1159,9 @@ class App:
         return {}
 
 
-GET = {"timeline", "pets", "pet", "periods", "item", "care", "job", "people", "person", "group", "notes", "search", "hints", "map", "suggestions", "light", "phone", "family", "friends", "circle", "questions", "picks", "childhood"}
+GET = {"timeline", "pets", "pet", "periods", "item", "care", "job", "people", "person", "group", "notes", "search", "hints", "map", "suggestions", "light", "phone", "family", "friends", "circle", "questions", "picks", "childhood", "wall"}
 POST = {"pet_add", "pet_edit", "pet_remove", "pet_restore", "pet_more", "pet_say", "pet_undo", "pet_cover",
-        "save_period", "remove_period", "cover", "reveal", "scan", "backup", "undo", "cancel", "classic",
+        "save_period", "remove_period", "cover", "wall_hide", "wall_show", "reveal", "scan", "backup", "undo", "cancel", "classic",
         "name_group", "this_is", "label_group", "ask_again", "take_out", "move_faces", "learn", "answer", "undo_answer", "same_person", "undo_same", "hide_group", "hide_person", "rename_person",
         "person_join", "ask_later", "split_group", "people_undo", "circle_make", "circle_add", "circle_out", "circle_rename", "circle_remove", "circle_merge", "circle_no", "send_note", "remove_note",
         "mark", "set_date", "set_aside", "copy_to", "caption", "find_suggestions", "keep", "auto_edit",

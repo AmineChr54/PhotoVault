@@ -592,7 +592,8 @@ class FakeFaces:
 
     def detect(self, rgb):
         h, w = rgb.shape[:2]
-        return [((2, 2, w - 2, h - 2), 0.95, None), ((0, 0, 5, 5), 0.9, None)]  # 2nd is below MIN_FACE
+        points = np.float32([[1, 1], [3, 1], [2, 2], [1, 3], [3, 3]])
+        return [((2, 2, w - 2, h - 2), 0.95, points), ((0, 0, 5, 5), 0.9, points)]  # 2nd is below MIN_FACE
 
     def embed(self, rgb, kps):
         return np.ones(512, np.float32) / np.sqrt(512)
@@ -889,7 +890,7 @@ def test_naming_people_never_waits_for_the_scan(tmp_path, monkeypatch):
     vec = np.ones(8, np.float32) / 8 ** .5
     monkeypatch.setattr(models, "SigLIP", lambda gpu: SimpleNamespace(prep=lambda im: np.zeros(3), encode_text=None,
                                                                       encode_images=lambda x: (write(), np.tile(vec, (len(x), 1)))[1]))
-    monkeypatch.setattr(models, "Faces", lambda gpu: SimpleNamespace(detect=lambda a: (write(), [((40, 40, 200, 200), .9, None), ((1, 1, 4, 4), .9, None)])[1],
+    monkeypatch.setattr(models, "Faces", lambda gpu: SimpleNamespace(detect=lambda a: (write(), [((40, 40, 200, 200), .9, np.eye(5, 2)), ((1, 1, 4, 4), .9, None)])[1],
                                                                      embed=lambda a, k: (write(), vec)[1]))
     monkeypatch.setattr(indexer.autotag, "tag_embeddings", lambda *a: 0)
     monkeypatch.setattr(indexer, "BATCH", 2)

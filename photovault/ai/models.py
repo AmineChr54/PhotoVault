@@ -17,8 +17,9 @@ def providers(prefer_gpu=True):
     return ["CPUExecutionProvider"]
 
 
-def session(path, prefer_gpu=True):
+def session(path, prefer_gpu=True, threads=0):
     so = ort.SessionOptions()
+    so.intra_op_num_threads = threads  # 0: as many as it likes
     so.log_severity_level = 3
     prov = providers(prefer_gpu)
     if prov[0] == "DmlExecutionProvider":
@@ -97,12 +98,19 @@ class Faces:
     DET = 960
     STRIDES = (8, 16, 32)
 
-    def __init__(self, prefer_gpu=True, det_thresh=0.5):
-        self.det = session(paths.FACES / "det_10g.onnx", prefer_gpu=False)  # DirectML breaks SCRFD reshapes
-        self.rec = session(paths.FACES / "w600k_r50.onnx", prefer_gpu)
+    def __init__(self, prefer_gpu=True, det_thresh=0.5, threads=0):
+        self.det = session(paths.FACES / "det_10g.onnx", False, threads)  # DirectML breaks SCRFD reshapes
+        self._rec, self.prefer_gpu, self.threads = None, prefer_gpu, threads
         self.det_name = self.det.get_inputs()[0].name
         self.thresh = det_thresh
         self._anchors = {}
+
+    @property
+    def rec(self):
+        """Loaded on first use: looking for faces does not need it."""
+        if self._rec is None:
+            self._rec = session(paths.FACES / "w600k_r50.onnx", self.prefer_gpu, self.threads)
+        return self._rec
 
     def _anchor(self, stride, n):
         key = (stride, n)

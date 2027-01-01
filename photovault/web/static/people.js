@@ -172,6 +172,7 @@ draw.people = async id => {
     d.groups.length ? h("h2", {}, "Who is this?") : null, d.groups.length ? h("div", { class: "groups" }, ...d.groups.map(group)) : null,
     d.all_groups > d.groups.length ? h("p", {}, h("button", { class: "btn", onclick: act(async () => { view.groups = (view.groups || 24) + 48; await again(); }) }, `Show more (${num(d.all_groups - d.groups.length)} left)`)) : null,
     !d.groups.length && h("p", { class: "dim" }, !d.faces ? "No faces found yet. The face scan has to run first." : d.people.length ? "Every larger group has a name." : `${count(d.faces, "face", "faces")} found. They still have to be sorted into groups.`),
+    d.sides ? h("div", { class: "teach sides" }, h("div", {}, h("b", {}, "Faces from the side"), h("p", {}, `${count(d.sides, "face", "faces")} I can't recognise by the face alone. You see each one in its whole photo${d.sides > 40 ? ", 40 at a time, the clearest first" : ""}.`)), h("button", { class: "main-btn", onclick: () => go("ask", "side") }, "Who is this?")) : null,
     missing > 50 && d.faces ? h("p", { class: "dim" }, `${count(missing, "photo is", "photos are")} not scanned for faces yet.`) : null,
     d.later.length ? h("details", {}, h("summary", {}, `${count(d.later.length, "group", "groups")} for later`), h("div", { class: "groups" }, ...d.later.map(g => group({ ...g, later: true })))) : null,
     lost.length ? h("details", {}, h("summary", {}, `${count(lost.length, "person", "people")} whose name you forgot`), cards(lost)) : null,

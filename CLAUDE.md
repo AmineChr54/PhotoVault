@@ -27,7 +27,7 @@ Any change to `photovault/core/` needs a test and a `safety-reviewer` pass. Neve
 
 ## Workflow (AI-autonomous)
 - Work is tracked in GitHub Issues. Priorities: **P0** can lose/corrupt photos or break undo; **P1** crash / main flow broken; **P2** degraded UX; **P3** polish/ideas. Labels: `P0-critical`..`P3-low`, `bug`, `feature`, `needs-human-test`, `ai-ready`, `area:core|ui|ai|build`.
-- Never push to `main`. Branch `claude/<issue#>-<slug>` -> PR (`Closes #n`) -> CI green -> auto-squash-merge.
+- One user, so no PRs and no waiting for CI. Branch `claude/<issue#>-<slug>` -> full test suite green locally (read its result first) -> `safety-reviewer` if `photovault/core/` changed -> fast-forward `main` and push (never force) -> install.
 - Everything the AI cannot verify (real libraries, external disks, visual feel, model downloads, clean-machine exe) goes in `docs/HUMAN_TEST_CHECKLIST.md` and gets a `needs-human-test` issue.
 - Releases: `/release` bumps the version, updates `CHANGELOG.md`, tags `vX.Y.Z`; GitHub Actions builds and publishes the exe zip.
 - User feedback: the app's Feedback button stores notes only on this PC. When the user says they left feedback, run `python tools/feedback.py` (it also transcribes voice messages, offline), do each task, then `python tools/feedback.py done <id>`. The repo is public: never commit a note, screenshot or voice file, and keep personal details out of issues.

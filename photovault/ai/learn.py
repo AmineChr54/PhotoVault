@@ -4,8 +4,12 @@ The face model itself stays as it is. On top of it, this learns from the faces n
     - in which ways one and the same person looks different in this library (age, light, angle), and looks less at those
     - from every "no", and from what is no real person, whom a face must not be given to
     - how alike is alike enough. To find out, it hides whole days, names them by itself and compares with the user's names
-Faces above that limit are named, those below are forgotten again, and those in between become questions: see questions()."""
+Faces above that limit are named, those below are forgotten again, and those in between become questions: see questions().
+A face without eyes, nose and mouth to go by (people.NO_CLUE) never gets a name by itself: half of those were wrong."""
+import bisect
 import json
+import math
+from datetime import datetime
 
 from . import people
 from .people import ASSIGN_THRESHOLD, _load_faces, _whole, _write
@@ -87,7 +91,7 @@ class Model:
 
 
 def _named(conn):
-    """(vectors, owners, day and photo of each) of what was named by hand, and the vectors and owners of every "no"."""
+    """(vectors, owners, day and photo of each, which are NO_CLUE) of what was named by hand, and the vectors and owners of every "no"."""
     import numpy as np
     day = {r["hash"]: (r["date_taken"] or "")[:10] for r in conn.execute("SELECT hash, date_taken FROM photo")}
     info = {r["id"]: r for r in conn.execute("SELECT f.id, f.hash, f.person_id, p.kind FROM face f JOIN person p ON p.id=f.person_id")}
@@ -100,10 +104,15 @@ def _named(conn):
     no_ids, no_x = _load_faces(conn, "id IN (SELECT face_id FROM not_person WHERE person_id>0)")
     at = {i: k for k, i in enumerate(no_ids)}
     no = [(at[f], p) for f, p in no if f in at]
-    return (_unit(x[keep]), own, days, photos, _unit(no_x[[k for k, _ in no]]) if no else no_x[:0], np.array([p for _, p in no], np.int64))
+    blank = _no_clue(conn)
+    return (_unit(x[keep]), own, days, photos, np.array([ids[k] in blank for k in keep], bool), _unit(no_x[[k for k, _ in no]]) if no else no_x[:0], np.array([p for _, p in no], np.int64))
 
 
-def _limits(x, own, days, no_x, no_own) -> dict:
+def _no_clue(conn) -> set:
+    return {r["id"] for r in conn.execute(f"SELECT id FROM face WHERE {people.NO_CLUE}")}
+
+
+def _limits(x, own, days, blank, no_x, no_own) -> dict:
     """How sure is sure enough, found by naming hidden days. "found": of 100 such faces, how many it names right by itself."""
     import numpy as np
     sure, right, can = [], [], []
@@ -117,7 +126,7 @@ def _limits(x, own, days, no_x, no_own) -> dict:
                 continue
             m = Model(x[~new], own[~new], no_x, no_own)
             who, s = m.guess(x[new])
-            sure.append(np.where(who == NOBODY, -1, s))
+            sure.append(np.where((who == NOBODY) | blank[new], -1, s))
             right.append((who == own[new]) & (who != NOBODY))
             can.append(np.isin(own[new], m.people) & (own[new] != NOBODY))
     sure, right, can = map(np.concatenate, (sure, right, can))
@@ -172,17 +181,19 @@ def learn(conn) -> dict | None:
         ready(conn)
     n = named_by_hand(conn)
     then = dict(conn.execute("SELECT id, name FROM person").fetchall()), dict(conn.execute("SELECT id, person_id FROM face").fetchall())
-    x, own, days, photos, no_x, no_own = _named(conn)
+    x, own, days, photos, blank, no_x, no_own = _named(conn)
     _, each = np.unique(own[own != NOBODY], return_counts=True)
     if len(x) < ENOUGH[0] or (each >= 4).sum() < ENOUGH[1]:
         return None
     was = state(conn)
     if not was.get("sure") or abs(n - was["faces"]) > .02 * was["faces"]:
-        was = _limits(x, own, days, no_x, no_own)
+        was = _limits(x, own, days, blank, no_x, no_own)
     limits = {**was, "faces": n}
     model = Model(x, own, no_x, no_own)
     ids, q = _load_faces(conn, "(person_id IS NULL OR manual=0)")
     who, sure = model.guess(_unit(q)) if ids else ([], [])
+    blank = _no_clue(conn)
+    sure = [-1 if i in blank else s for i, s in zip(ids, sure)]
     return _save(conn, limits, then, list(map(int, ids)), [int(p) for p in who], [float(s) for s in sure], _alike_people(x, own, photos))
 
 
@@ -244,11 +255,31 @@ def questions(conn, pid=None, limit=30) -> list:
     return [{"face": r["face_id"], "person": r["person_id"], "name": r["name"], "like": like[r["person_id"]], "else": other.get(r["face_id"], [])} for r in rows]
 
 
+def around(conn, photos) -> dict:
+    """{photo: {person: (in how many photos of the same hour, and of the same half day, they were named by hand)}}"""
+    def when(text):
+        try:
+            return datetime.fromisoformat((text or "")[:19]).timestamp()
+        except (ValueError, OSError):
+            return None
+    at = {r["hash"]: t for r in conn.execute("SELECT hash, date_taken FROM photo WHERE date_taken IS NOT NULL") if (t := when(r["date_taken"]))}
+    known = sorted({(at[r["hash"]], r["person_id"], r["hash"]) for r in conn.execute(
+        "SELECT hash, person_id FROM face WHERE manual=1 AND rejected=0 AND person_id IS NOT NULL") if r["hash"] in at})
+    out = {}
+    for h in photos:
+        t, near = at.get(h), {}
+        for s, p, o in known[bisect.bisect_left(known, (t - 43200,)):bisect.bisect_left(known, (t + 43201,))] if t else ():
+            if o != h:
+                hour, day = near.get(p, (0, 0))
+                near[p] = hour + (abs(s - t) <= 3600), day + 1
+        out[h] = near
+    return out
+
+
 def _others(conn, asked, n=3) -> dict:
-    """asked: {face: the person it is asked about}. {face: [{"person", "name", "face": theirs that looks most like it}]}: who
-    else looks like it, without those who were ruled out or are in that photo already."""
-    if not asked:
-        return {}
+    """asked: {face: the person it is asked about, or None}. {face: [{"person", "name", "face": theirs that looks most like it}]}:
+    who else it may be, by likeness and by who was there at that time, without those who were ruled out or are in that photo
+    already. Tried on faces with a known name: for those hard to recognise, the right one is among three in 84 instead of 37 of 100."""
     try:
         import numpy as np
     except ImportError:
@@ -263,13 +294,21 @@ def _others(conn, asked, n=3) -> dict:
     have, x = np.array(have)[keep], _unit(x[keep])
     own = np.array([face[i]["person_id"] for i in have.tolist()])
     never = {(r["face_id"], r["person_id"]) for r in conn.execute("SELECT face_id, person_id FROM not_person")}
-    there = {(r["hash"], r["person_id"]) for r in conn.execute("SELECT hash, person_id FROM face WHERE manual=1 AND rejected=0")}
+    there = {(r["hash"], r["person_id"]) for r in conn.execute(
+        f"SELECT hash, person_id FROM face WHERE rejected=0 AND person_id IS NOT NULL AND (manual=1 OR id NOT IN ({','.join(map(str, asked)) or 0}))")}
+    near_by = around(conn, {face[i]["hash"] for i in ids})
     rows, out = {int(p): np.flatnonzero(own == p) for p in np.unique(own)}, {}
     for i, near in zip(map(int, ids), _unit(q) @ x.T):
-        fits = [(float(np.sort(near[r])[-3:].mean()), p, int(have[r[near[r].argmax()]])) for p, r in rows.items()
+        then = near_by[face[i]["hash"]]
+        fits = [(float(np.sort(near[r])[-3:].mean()) + _there(*then.get(p, (0, 0))), p, int(have[r[near[r].argmax()]])) for p, r in rows.items()
                 if p != asked[i] and (i, p) not in never and (face[i]["hash"], p) not in there]
         out[i] = [{"person": p, "name": name[p], "face": f} for _, p, f in sorted(fits, reverse=True)[:n]]
     return out
+
+
+def _there(hour, day) -> float:
+    """What it adds to the likeness that somebody was in photos of that hour or day."""
+    return .2 * bool(hour) + .1 * bool(day) + .1 * math.log1p(hour)
 
 
 def count(conn, pid=None) -> int:

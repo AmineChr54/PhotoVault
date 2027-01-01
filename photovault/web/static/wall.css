@@ -1,0 +1,5 @@
+/* The pictures of a period on Life (wall.js) */
+.pic .open { position: absolute; inset: 0; width: 100%; height: 100%; } .pic .open:active { scale: none; } .pic .open:focus-visible { outline-offset: -3px; } .pic img { position: absolute; inset: 0; }
+.pic .more { position: absolute; top: 8px; right: 8px; width: 34px; height: 34px; background: var(--glass); opacity: 0; transition: opacity .2s, background .2s, scale .3s var(--spring); } .pic .more:hover { background: rgb(50 60 31 / .92); }
+.pic:hover .more, .pic .more:focus-visible { opacity: 1; } @media (hover: none) { .pic .more { opacity: .85; } }
+@media (max-width: 760px) { .mosaic.n2 { grid-template-columns: 1fr 1fr 1fr; } .mosaic.n0 { grid-template-rows: 1fr; } }

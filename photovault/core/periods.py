@@ -1,14 +1,15 @@
 """Periods: life chapters and trips. A period is a name plus a date range; photos belong to it by date,
 so nothing is moved or written to the files. Periods may overlap (a trip inside a chapter)."""
-import bisect
 import datetime as dt
 import random
 
+from . import wall
 from .marks import HIDDEN, ROUGH
 
 KINDS = ("chapter", "trip")
 # Only photos and videos with a real date (a file's modified time says nothing about when it was taken).
-DATED = f"kind IN ('image','video') AND date_src IS NOT NULL AND date_src<>'mtime' AND NOT {HIDDEN}"
+REAL = "kind IN ('image','video') AND date_src IS NOT NULL AND date_src<>'mtime'"
+DATED = f"{REAL} AND NOT {HIDDEN}"
 
 
 def _day(value, name):
@@ -51,10 +52,11 @@ def set_cover(conn, period_id, file_id) -> None:
     conn.commit()
 
 
-def on_this_day(conn, today=None, without=frozenset(), no_cover=frozenset(), odd=frozenset()) -> list:
+def on_this_day(conn, today=None, without=frozenset(), no_cover=frozenset(), odd=frozenset(), pool=None) -> list:
     """Photos taken on this day of the year in earlier years, newest year first: day, years ago, count and a cover, any of its photos.
     `without` are paths to leave out, for example photos of people the user has hidden. `no_cover` are paths
-    that only are the cover if there is nothing else. `odd` are ids (junk.no_memories): a day with nothing else is no memory."""
+    that only are the cover if there is nothing else. `odd` are ids (junk.no_memories): a day with nothing else is no memory.
+    pool: a wall.Pool that knows which ones are good."""
     today = today or dt.date.today()
     days = {}
     for r in conn.execute(f"SELECT id, path, kind, camera, date_taken FROM files WHERE {DATED} AND NOT {ROUGH} AND substr(date_taken,6,5)=? "
@@ -68,7 +70,7 @@ def on_this_day(conn, today=None, without=frozenset(), no_cover=frozenset(), odd
         # A photo from a camera says more about the day than a screenshot or a forwarded picture.
         good = [r for r in rows if r["path"] not in no_cover and r["id"] not in odd] or rows
         best = [r for r in good if r["kind"] == "image" and r["camera"]] or [r for r in good if r["kind"] == "image"] or good
-        out.append({"day": day, "years": today.year - int(day[:4]), "count": len(rows), "cover": random.choice(best)["id"]})
+        out.append({"day": day, "years": today.year - int(day[:4]), "count": len(rows), "cover": pool and pool.pick([r["id"] for r in good]) or random.choice(best)["id"]})
     return out
 
 
@@ -79,24 +81,28 @@ def at(conn, day) -> int | None:
     return r["id"] if r else None
 
 
-def listing(conn, without=frozenset(), odd=frozenset()) -> list:
+def pool(conn, without=frozenset(), odd=frozenset(), taste=None, faces=None) -> wall.Pool:
+    """What listing() chooses from. Takes a moment for a large library, so keep it while nothing changes."""
+    return wall.Pool(conn, REAL, without, odd, taste, faces)
+
+
+def listing(conn, without=frozenset(), odd=frozenset(), pool=None, only=None, avoid=(), keep=None) -> list:
     """All periods, newest first, with photo count and a cover: the photo the user chose ("fixed"), else a different one each
-    time, and up to six more to show beside it ("pics"). `without` are paths that are not shown by chance. They count all the same.
+    time, up to six more to show beside it ("pics"), and a few to put in their place ("spare"). `without` are paths that are not shown by chance. They count all the same.
     `odd` are ids of pictures that are no memories (junk.no_memories): neither shown nor counted, but listed in "others".
-    "photos": how many of those counted are pictures, not videos."""
-    rows = conn.execute(f"SELECT id, path, kind, camera, date_taken FROM files WHERE {DATED} AND date_taken IS NOT NULL "
-                        "ORDER BY date_taken").fetchall()
-    days = [r["date_taken"] for r in rows]
+    "photos": how many of those counted are pictures, not videos. pool: made by pool() with the same without and odd.
+    only: just this period. avoid: ids that were just there. keep: {period: ids} that stay as far as they still can."""
+    all_ = pool or wall.Pool(conn, REAL, without, odd)
     out = []
-    for p in conn.execute("SELECT * FROM periods ORDER BY first_day DESC, id DESC").fetchall():
-        mine = rows[bisect.bisect_left(days, p["first_day"]):bisect.bisect_left(days, (p["last_day"] or "9999-12-31") + " 99")]
-        others, mine = [r["id"] for r in mine if r["id"] in odd], [r for r in mine if r["id"] not in odd]
+    for p in conn.execute("SELECT * FROM periods WHERE ? IS NULL OR id=? ORDER BY first_day DESC, id DESC", (only, only)).fetchall():
+        n, videos, others = all_.count(p["first_day"], p["last_day"])
         fixed = bool(p["cover"] and conn.execute(f"SELECT 1 FROM files WHERE id=? AND NOT {HIDDEN}", (p["cover"],)).fetchone())
-        free = [r for r in mine if r["kind"] == "image" and r["path"] not in without]
-        free = [r["id"] for r in free if r["camera"]] or [r["id"] for r in free]  # rather no screenshots and forwarded pictures
-        cover = p["cover"] if fixed else random.choice(free) if free else None
-        pics = [i for i in random.sample(free, min(7, len(free))) if i != cover][:6]
+        there = set(all_.between(p["first_day"], p["last_day"])) if keep else ()
+        stay = [i for i in (keep or {}).get(p["id"], ()) if i in there and all_.score[i] is not None]
+        if fixed:
+            stay = [p["cover"], *(i for i in stay if i != p["cover"])]
+        shown = [*stay, *all_.choose(p["name"], p["first_day"], p["last_day"], keep=stay, avoid=avoid)]
         out.append({"id": p["id"], "name": p["name"], "first_day": p["first_day"], "last_day": p["last_day"],
-                    "kind": p["kind"], "count": len(mine), "cover": cover, "fixed": fixed, "pics": pics,
-                    "photos": sum(r["kind"] == "image" for r in mine), "others": others})
+                    "kind": p["kind"], "count": n, "cover": shown[0] if shown else None, "fixed": fixed, "pics": shown[1:wall.SHOW], "spare": shown[wall.SHOW:],
+                    "photos": n - videos, "others": others})
     return out

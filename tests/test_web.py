@@ -3,7 +3,6 @@ import gzip
 import http.client
 import json
 import os
-import struct
 import sys
 import time
 
@@ -206,7 +205,7 @@ def faces(site):
     ai = store.connect()
     for name, h, cl in (("a.jpg", "ha", 1), ("b.jpg", "hb", 1), ("c.jpg", "hc", 2)):
         ai.execute("INSERT INTO seen(path,size,mtime,hash) VALUES (?,1,1,?)", (str(lib / name), h))
-        ai.executemany("INSERT INTO face(hash,score,emb,cluster) VALUES (?,?,x'00',?)", [(h, .9, cl)] * 4)
+        ai.executemany("INSERT INTO face(hash,score,emb,cluster) VALUES (?,?,x'0000803f',?)", [(h, .9, cl)] * 4)
     ai.commit()
     return ask, ai, conn
 
@@ -415,7 +414,6 @@ def test_questions_and_moving_faces(faces):
     ben = d["people"][0]["id"]
     assert d["questions"] == d["same"] == 0 and d["behind"] > 0 and d["unclear"] == []
     face, path = ai.execute("SELECT f.id, s.path FROM face f JOIN seen s ON s.hash=f.hash WHERE f.person_id IS NULL AND f.rejected=0").fetchone()
-    ai.execute("UPDATE face SET emb=?", (struct.pack("<4f", 1, 0, 0, 0),))
     learn.questions(ai)
     ai.execute("INSERT INTO question VALUES (?,?,.4)", (face, ben))
     ai.commit()
@@ -437,6 +435,21 @@ def test_questions_and_moving_faces(faces):
         assert r["faces"] >= 1 and files[0] not in ask(f"/api/person?id={ben}")[1]["files"]
         assert ask("/api/move_faces", "POST", {"id": ben, "ids": files[:1], "lib": "old", "name": "Nora"})[0].status == 400
     assert ask("/api/move_faces", "POST", {"id": ben, "faces": mine[:1], "name": "Nora"})[0].status == 400
+
+
+def test_faces_from_the_side_are_asked_about(faces):
+    ask, ai, conn = faces
+    face = ai.execute("SELECT id FROM face WHERE hash='hc'").fetchone()[0]
+    ai.execute("UPDATE face SET side=.2, cluster=-1, x1=.1, y1=.2, x2=.3, y2=.4 WHERE id=?", (face,))
+    ai.execute("INSERT INTO face(hash,score,emb,cluster,side) VALUES ('gone',.9,x'0000803f',-1,.2)")  # its photo is not in the library
+    ai.commit()
+    assert ask("/api/people")[1]["sides"] == 1
+    d = ask("/api/questions?side=1")[1]
+    assert d["same"] == [] and [(q["face"], q["else"]) for q in d["questions"]] == [(face, [])] and d["questions"][0]["photo"]["at"] == [.1, .2, .3, .4]
+    r = ask("/api/this_is", "POST", {"face": face, "label": "unclear"})[1]
+    assert ask("/api/questions?side=1")[1]["questions"] == []
+    ask("/api/people_undo", "POST", {"n": r["undo"]})
+    assert ask("/api/people")[1]["sides"] == 1
 
 
 def test_an_old_page_changes_nothing(faces):

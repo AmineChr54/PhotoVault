@@ -27,6 +27,28 @@ AGES = (("Baby", 0, 1), ("1–2", 1, 3), ("3–5", 3, 6), ("6–10, elementary s
 
 
 # ---------- finding them
+def vectors_of(ai, encoder, key, texts) -> list | None:
+    """The vectors of these texts, kept in the meta table under this key, or None if there is no model to ask. Waits for it."""
+    row = ai.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    try:
+        got = json.loads(row["value"]) if row else {}
+        if got.get("texts") == texts and len(got["vecs"]) == len(texts):
+            return got["vecs"]
+    except (ValueError, AttributeError, LookupError, TypeError):
+        pass
+    vecs = []
+    for text in texts:
+        while (vec := encoder(text)) is None:
+            if encoder.status not in ("loading", "ready"):
+                return None
+            while encoder.status == "loading":  # mine, or what somebody is searching for: that goes first
+                time.sleep(0.05)
+        vecs.append([round(float(x), 6) for x in vec])
+    ai.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?,?)", (key, json.dumps({"texts": texts, "vecs": vecs})))
+    ai.commit()
+    return vecs
+
+
 class Finder:
     """vectors and encoder: those of the search. Works on its own thread, so asking never waits."""
 
@@ -98,25 +120,7 @@ class Finder:
             self.problem = problem
 
     def _words(self, ai):
-        """The vectors of OLD and NEW, or None if there is no model to ask."""
-        row = ai.execute("SELECT value FROM meta WHERE key=?", (WORDS,)).fetchone()
-        try:
-            got = json.loads(row["value"]) if row else {}
-            if got.get("texts") == [*OLD, *NEW] and len(got["vecs"]) == len(OLD) + len(NEW):
-                return got["vecs"]
-        except (ValueError, AttributeError, LookupError, TypeError):
-            pass
-        vecs = []
-        for text in (*OLD, *NEW):
-            while (vec := self.encoder(text)) is None:
-                if self.encoder.status not in ("loading", "ready"):
-                    return None
-                while self.encoder.status == "loading":  # mine, or what somebody is searching for: that goes first
-                    time.sleep(0.05)
-            vecs.append([round(float(x), 6) for x in vec])
-        ai.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?,?)", (WORDS, json.dumps({"texts": [*OLD, *NEW], "vecs": vecs})))
-        ai.commit()
-        return vecs
+        return vectors_of(ai, self.encoder, WORDS, [*OLD, *NEW])
 
     def _score(self, words):
         now = copy.copy(self.vectors)  # a search may load more in the meantime

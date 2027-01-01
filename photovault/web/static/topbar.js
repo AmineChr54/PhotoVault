@@ -1,7 +1,7 @@
 "use strict";
 /* The bar at the top: menu, where you are, search from every page, what is running, feedback. In the window it is also the title bar
    (see titlebar.py): Windows draws its three buttons at the right end, and the free parts of the bar move the window. */
-const NAMES = { spot: "Map", tidy: "Tidy up", light: "Lighter copies", phone: "Phone", family: "Family tree", ask: "Is this them?" };
+const NAMES = { spot: "Map", tidy: "Tidy up", light: "Lighter copies", phone: "Phone", family: "Family tree", ask: "Who is this?" };
 function pageName() {
   const p = view?.page || "periods", part = view?.person?.name || (view?.period && periodList.find(x => x.id === view.period)?.name);
   return part || PAGES[p]?.[0] || NAMES[p] || p[0].toUpperCase() + p.slice(1);

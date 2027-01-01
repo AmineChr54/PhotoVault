@@ -520,9 +520,9 @@ function showTimeline(from, title, sub, cover, opts = {}) {  // from: gives the 
 }
 const draw = {
   async periods(id) {
-    const home = view, d = await api("periods"); if (view !== home) return;
+    const shown = !id && reloading && JSON.stringify(Object.fromEntries(Object.entries(covers).map(([k, c]) => [k, [[c.cover, c.v], ...(c.pics || []).map(x => [x.id, x.v])].filter(x => x[0])])));  // only a job ended, nobody came back
+    const home = view, d = await api("periods" + (shown ? "?keep=" + encodeURIComponent(shown) : "")); if (view !== home) return;
     const today = d.today.slice(0, 12); periodList = d.periods;
-    if (!id && reloading) periodList.forEach(p => { const was = covers[p.id]; if (was && !p.fixed) { p.cover = was.cover; p.v = was.v; } });  // only a job ended, nobody came back
     if (!id) covers = Object.fromEntries(periodList.map(p => [p.id, p]));
     if (id) {
       const p = periodList.find(p => p.id === +id); if (!p) return go("periods");
@@ -536,9 +536,8 @@ const draw = {
       if (more) tools.prepend(more); return;
     }
     const over = (name, sub) => h("div", { class: "over" }, h("b", {}, name), h("span", {}, sub));
-    const pic = (p, x, size) => h("button", { class: "pic", "aria-label": p.name, onclick: () => { if (!p.fixed) covers[p.id] = { cover: x.id, v: x.v }; go("periods", p.id); } }, h("img", { src: thumb(x.id, x.v, size), alt: "", loading: "lazy" }));  // it opens with the picture that was clicked
-    const chapter = p => [h("div", { class: "head" }, h("button", { onclick: () => go("periods", p.id) }, h("h2", {}, p.name), h("span", { class: "dim" }, `${span(p)}  ·  ${count(p.count, "item", "items")}`)), p.childhood && p.photos ? h("button", { class: "btn", onclick: () => go("childhood") }, "Find more from your childhood") : "", ico("edit", `Edit ${p.name}`, () => editPeriod(p))),
-      p.cover ? h("div", { class: `mosaic n${p.pics.length >= 6 ? 6 : p.pics.length >= 4 ? 4 : p.pics.length >= 2 ? 2 : 0}` }, pic(p, { id: p.cover, v: p.v }, "l"), ...p.pics.slice(0, p.pics.length >= 6 ? 6 : p.pics.length >= 4 ? 4 : p.pics.length >= 2 ? 2 : 0).map(x => pic(p, x, "m"))) : p.photos ? "" : noPhotos(p)];
+    const chapter = p => [h("div", { class: "head" }, h("button", { onclick: () => go("periods", p.id) }, h("h2", {}, p.name), h("span", { class: "dim" }, `${span(p)}  ·  ${count(p.count, "item", "items")}`)), p.childhood && p.photos ? h("button", { class: "btn", onclick: () => go("childhood") }, "Find more from your childhood") : "", ico("edit", `Edit ${p.name}`, () => editPeriod(p)), p.cover && p.photos > 1 ? otherPictures(p) : ""),
+      p.cover ? wall(p) : p.photos ? "" : noPhotos(p)];
     const card = p => h("div", { class: "card" }, h("button", { onclick: () => go("periods", p.id) },
       p.cover && h("img", { src: thumb(p.cover, p.v, "m"), alt: "", loading: "lazy" }), over(p.name, `${span(p)}  ·  ${num(p.count)}`)),
       ico("edit", `Edit ${p.name}`, () => editPeriod(p), { class: "ico edit" }));

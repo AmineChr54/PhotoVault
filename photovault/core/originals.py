@@ -21,7 +21,7 @@ from . import db, hashing, marks, places
 MTIME_SLACK = 2.0  # FAT/exFAT store times with 2 s resolution
 STORE = "Phone"  # folder for the originals from the phone, inside each folder of settings.phone_targets
 KINDS = {".jpg", ".jpeg", ".mp4", ".mov", ".m4v"}  # what core/lighter.py can make smaller
-NOTES = ("marks", "geo", "quality", "kept_series", "kept_suggestions", "rough_dates", "not_childhood")  # tables with a marks.KEY in the column `key`
+NOTES = ("marks", "geo", "quality", "kept_series", "kept_suggestions", "rough_dates", "not_childhood", "not_on_wall")  # tables with a marks.KEY in the column `key`
 _TEXT = "PhotoVault lighter copy. Original: xxh3-128 {}, {:015d} bytes. This file: {:015d} bytes."
 _MARKER = re.compile(rb"PhotoVault lighter copy\. Original: xxh3-128 ([0-9a-f]{32}), (\d{15}) bytes\. This file: (\d{15}) bytes\.")
 Marker = collections.namedtuple("Marker", "hash size intact")  # of the original; intact: the file was not changed since

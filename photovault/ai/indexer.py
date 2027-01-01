@@ -13,7 +13,7 @@ import xxhash
 from PIL import Image, ImageOps
 
 from ..core import config
-from . import autotag, paths, store
+from . import autotag, paths, sides, store
 
 DECODE_MAX = 1600
 MIN_FACE = 28  # px on the decoded image; smaller faces are unreliable
@@ -160,10 +160,18 @@ def run(limit=None, use_faces=True, prefer_gpu=True, cancel=None, workers=4, sam
     if limit:
         todo = todo[:limit]
     total = len(todo)
+
+    def look_back():  # faces found before the app knew about views from the side
+        try:
+            n = sides.fill(conn, cancel) if use_faces else 0
+            if n:
+                emit(event="sides", faces=n)
+        except Exception as ex:  # no reason to call the indexing failed
+            emit(event="warning", message=f"views from the side skipped: {ex}")
     emit(event="start", total=total, library=len(items))
     if not total:
         emit(event="done", processed=0, seconds=0)
-        return
+        return look_back()
     sig = SigLIP(prefer_gpu)
     faces = Faces(prefer_gpu) if use_faces else None
     n = nfaces = 0
@@ -186,7 +194,7 @@ def run(limit=None, use_faces=True, prefer_gpu=True, cancel=None, workers=4, sam
         found = {}
         for b in ok if faces else []:
             rgb = np.asarray(b["img"])
-            found[b["hash"]] = [(box, score, faces.embed(rgb, kps)) for box, score, kps in faces.detect(rgb)
+            found[b["hash"]] = [(box, score, faces.embed(rgb, kps), sides.number(kps)) for box, score, kps in faces.detect(rgb)
                                 if min(box[2] - box[0], box[3] - box[1]) >= MIN_FACE]
         for b in known:  # identical content already indexed (duplicate copy): just remember this path
             conn.execute("INSERT OR REPLACE INTO seen(path,size,mtime,hash) VALUES (?,?,?,?)", (b["path"], b["size"], b["mtime"], b["hash"]))
@@ -200,10 +208,10 @@ def run(limit=None, use_faces=True, prefer_gpu=True, cancel=None, workers=4, sam
             for b, e in zip(ok, emb):
                 nf = 0
                 ww, hh = b["img"].size
-                for box, score, fe in found.get(b["hash"], []):
-                    cur = conn.execute("INSERT INTO face(hash,x1,y1,x2,y2,score,emb) VALUES (?,?,?,?,?,?,?)",
+                for box, score, fe, side in found.get(b["hash"], []):
+                    cur = conn.execute("INSERT INTO face(hash,x1,y1,x2,y2,score,emb,side) VALUES (?,?,?,?,?,?,?,?)",
                                        (b["hash"], float(box[0] / ww), float(box[1] / hh), float(box[2] / ww), float(box[3] / hh), score,
-                                        store.vec_to_blob(fe, np.float32)))
+                                        store.vec_to_blob(fe, np.float32), side))
                     save_face_crop(b["img"], box, cur.lastrowid)
                     nf += 1
                 conn.execute("INSERT OR REPLACE INTO embedding(hash,vec) VALUES (?,?)", (b["hash"], store.vec_to_blob(e)))
@@ -249,3 +257,4 @@ def run(limit=None, use_faces=True, prefer_gpu=True, cancel=None, workers=4, sam
         if batch:
             flush()
     emit(event="done", processed=n, faces=nfaces, seconds=round(time.time() - t0, 1))
+    look_back()
