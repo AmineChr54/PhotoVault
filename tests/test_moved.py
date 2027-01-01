@@ -50,7 +50,7 @@ class Env:
 
     def organize(self, *pairs):
         pairs = [(str(a), str(self.lib / b)) for a, b in pairs]
-        return organize.apply(self.conn, self.s, {"items": [{"src": a, "dst": b, "size": 1} for a, b in pairs]})["op"]
+        return organize.apply(self.conn, self.s, {"items": [{"src": a, "dst": b, "size": os.path.getsize(a) if os.path.exists(a) else None} for a, b in pairs]})["op"]
 
     def undo(self, op):
         return journal.undo(self.conn, op, self.s.library_roots, [self.s.quarantine_dir])
@@ -191,7 +191,10 @@ def test_twins_and_one_of_them_moved_or_set_aside(env):
     ids = [r[0] for r in env.conn.execute("SELECT id FROM quarantine WHERE state='in'")]
     assert quarantine.restore(env.conn, env.s, ids)["restored"] == 1
     f.catch_up()
-    assert env.seen()["a_1.jpg"] == "h1" == env.seen()["d.jpg"] and env.who("a_1.jpg") == ["Ann"] and env.who("a.jpg") == []
+    assert env.seen()["d.jpg"] == "h1" and env.who("d.jpg") == ["Ann"] and env.who("a.jpg") == []
+    assert "a_1.jpg" not in env.seen()  # it has the size and time of d.jpg, but a name nobody knows: the AI looks
+    env.hide("Ann")
+    assert env.today() == 1  # only the other one, also until then
 
 
 def test_back_from_quarantine_while_the_ai_looked_at_another_file_there(env):
@@ -216,10 +219,101 @@ def test_different_photos_with_the_same_size_and_time(env):
     env.ai.execute("DELETE FROM seen_before")
     env.ai.commit()
     env.organize((a, "x/a.jpg"), (b, "x/other.jpg"))
-    assert moved.Follower().catch_up() == 1 and env.who(os.path.join("x", "a.jpg")) == ["Ann"]  # the name tells it
-    assert env.who(os.path.join("x", "other.jpg")) == []  # rather nothing than somebody else
+    assert moved.Follower().catch_up() == 2 and env.who(os.path.join("x", "a.jpg")) == ["Ann"] and env.who(os.path.join("x", "other.jpg")) == ["Bob"]
     env.hide("Ann")
     assert env.today() == 0  # in doubt both are left out
+
+
+def _same_time(env, a, b):
+    os.utime(b, (os.stat(a).st_atime, os.stat(a).st_mtime))
+    env.scan()
+
+
+def test_a_photo_the_ai_has_not_read_gets_nothing_from_one_with_the_same_size_and_time(env):
+    a, b = env.add("one/a.jpg", "Ann", b"1" * 500), env.add("two/b.jpg", looked=False, data=b"2" * 500)
+    _same_time(env, a, b)
+    f, name = moved.Follower(), lambda *x: os.path.join(*x)
+    assert f.catch_up() == 0 and env.seen() == {name("one", "a.jpg"): "h1"}  # so the AI reads the other one
+    op = env.organize((a, "x/new name.jpg"), (b, "x/a.jpg"))  # the list of moves knows better than the name
+    assert f.catch_up() == 1 and env.seen() == {name("x", "new name.jpg"): "h1"}
+    env.undo(op)
+    assert f.catch_up() == 1 and env.seen() == {name("one", "a.jpg"): "h1"}
+    os.makedirs(env.lib / "y")
+    os.rename(a, env.lib / "y" / "A.JPG")  # by hand: then the name has to do
+    os.rename(b, env.lib / "y" / "c.jpg")
+    env.scan()
+    assert f.catch_up() == 1 and env.seen() == {name("y", "A.JPG"): "h1"}
+
+
+def _change(env, p):
+    with open(p, "ab") as fh:
+        fh.write(b"turned")
+    env.scan()
+
+
+@pytest.mark.parametrize("told", [True, False])
+def test_changed_and_then_moved_before_the_ai_looked_again(env, told):
+    """told: the AI hears of each step, or only of all together."""
+    a, f = env.add("a.jpg", "Ann"), moved.Follower()
+    env.hide("Ann")
+    _change(env, a)
+
+    def check(name):
+        if told:
+            f.catch_up()
+            assert env.seen() == {name: "h1"} and env.today() == 0
+    check("a.jpg")
+    ops = [env.organize((a, "b.jpg"))]
+    check("b.jpg")
+    ops += [env.organize((env.lib / "b.jpg", "c.jpg"))]
+    check("c.jpg")
+    _change(env, env.lib / "c.jpg")
+    check("c.jpg")
+    f.catch_up()
+    assert env.seen() == {"c.jpg": "h1"} and env.today() == 0
+    st = os.stat(env.lib / "c.jpg")
+    assert env.ai.execute("SELECT size FROM seen").fetchone()[0] != st.st_size  # the AI still has to look at it
+    for op, name in zip(reversed(ops), ("b.jpg", "a.jpg")):
+        env.undo(op)
+        check(name)
+    f.catch_up()
+    assert env.seen() == {"a.jpg": "h1"} and env.today() == 0
+
+
+def test_changed_and_moved_while_an_unchanged_copy_is_still_there(env):
+    a, c = env.add("a.jpg", "Ann"), str(env.lib / "c.jpg")
+    shutil.copy2(a, c)
+    env.scan()
+    env.look(c, "h1")
+    _change(env, a)
+    env.organize((a, "b.jpg"))
+    env.hide("Ann")
+    assert moved.Follower().catch_up() == 1 and env.seen() == {"b.jpg": "h1", "c.jpg": "h1"} and env.today() == 0
+
+
+def test_changed_moved_and_another_file_took_its_place(env):
+    a, c = env.add("a.jpg", "Ann"), env.add("c.jpg", "Bob")
+    _change(env, a)
+    env.organize((a, "b.jpg"), (c, "a.jpg"))
+    env.add("c.jpg", looked=False)
+    f = moved.Follower()
+    assert f.catch_up() == 2 and env.seen() == {"a.jpg": "h2", "b.jpg": "h1"}
+    os.remove(env.lib / "a.jpg")
+    env.scan()
+    f.catch_up()
+    assert env.who("c.jpg") == []  # a new one, although the list of moves knows its path and Bob's photo is gone
+
+
+def test_changed_moved_and_an_undo_that_left_a_file_behind(env):
+    a, b = env.add("a.jpg", "Ann"), env.add("b.jpg", "Bob")
+    _change(env, a)
+    op, f = env.organize((a, "x/a.jpg"), (b, "x/b.jpg")), moved.Follower()
+    f.catch_up()
+    (env.lib / "b.jpg").write_bytes(b"in the way")
+    assert env.undo(op)["left"] == 1
+    f.catch_up()
+    env.hide("Ann")
+    assert env.seen()["a.jpg"] == "h1" and env.today() == 1
 
 
 def test_a_crash_between_the_two_databases(env, monkeypatch):

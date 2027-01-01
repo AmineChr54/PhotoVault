@@ -207,7 +207,7 @@ def test_trips_get_their_own_folder(env):
         make_jpg(str(lib / "Phone" / f"{name}.jpg"), exif_date=day, color=(len(name), 9, day.count("0")))
     make_jpg(str(lib / "Phone" / "Screenshots" / "Screenshot_2026-04-15-10-00-00.jpg"), color=(77, 1, 1))
     make_jpg(str(lib / "sif 2026" / "mine.jpg"), exif_date="2026:04:15 10:00:00", color=(78, 1, 1))  # the user's own folder stays together
-    for z in (lib / "album.zip", lib / "sif 2026" / "more.RAR"):
+    for z in (lib / "album.zip", lib / "sif 2026" / "more.RAR", lib / "sif 2026" / "more.r00", lib / "big.zip.001"):
         write(str(z), b"packed")
     for name, first, last in (("Lisbon", "2026-04-14", "2026-04-16"), ("Porto: early, summer", "2026-05-30", "2026-06-03"), ("Rome, by train", "2026-08-01", "2026-08-03"), ("Rome, by bus", "2026-08-08", "2026-08-10")):
         periods.save(conn, name, first, last, "trip")
@@ -224,6 +224,32 @@ def test_trips_get_their_own_folder(env):
                    J("sif 2026", "mine.jpg"): J("2026", "2026-04 sif 2026", "mine.jpg")}
     organize.apply(conn, s, plan)
     assert (lib / "album.zip").exists() and (lib / "sif 2026" / "more.RAR").exists() and organize.build_plan(conn, s)["items"] == []
+
+
+def test_sorted_by_year_does_not_make_a_copied_time_a_real_date(env):
+    """All camera photos of the year have a true file time, a scan among the user's own pictures has the one of its copy."""
+    s, conn, lib, org, tmp = env
+
+    def add(path, day, copied=None):
+        make_jpg(str(path), exif_date=day and day.strftime("%Y:%m:%d %H:%M:%S"), color=(len(path.name), 5, 5), size=(64, 48))
+        t = (copied or day).timestamp()
+        os.utime(path, (t, t))
+    for i in range(120):
+        add(lib / "Camera" / f"c{i}.jpg", dt.datetime(2021, 3, 1, 12) + dt.timedelta(days=i))
+    for i in range(5):
+        add(lib / "Summer" / f"s{i}.jpg", dt.datetime(2021, 8, 1, 12 + i))
+    add(lib / "Summer" / "scan.jpg", None, dt.datetime(2023, 5, 5, 9))
+    add(lib / "Camera" / "lost.jpg", None, dt.datetime(2021, 3, 7, 9))
+    s.folder_rules = [["Summer", "curated"], ["Camera", "raw"]]
+
+    def src(name):
+        return conn.execute("SELECT date_src FROM files WHERE name=?", (name,)).fetchone()[0]
+    scanner.scan(s, conn=conn)
+    good = src("lost.jpg")
+    assert good != "mtime" and src("scan.jpg") == "mtime"  # the first one lies among photos with true times
+    organize.apply(conn, s, organize.build_plan(conn, s))
+    scanner.scan(s, conn=conn)
+    assert src("lost.jpg") == good and src("scan.jpg") == "mtime"
 
 
 # ---------- backup ----------

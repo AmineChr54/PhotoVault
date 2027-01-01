@@ -910,6 +910,23 @@ def _list_again(conn, settings, q, out) -> None:
     out["listed"] += 1
 
 
+def _follow_moved(conn, op_id) -> None:
+    """Lighter copies that were sorted into another folder since (or back): the swap is undone where they are now. So the original
+    takes exactly their place, and undoing the sorting, before or after, brings it home."""
+    for r in conn.execute("SELECT * FROM lightened WHERE op_id=? AND state='in'", (op_id,)).fetchall():
+        st = stat_of(r["path"])
+        if st and key_of(st) == r["key"]:
+            continue
+        for f in conn.execute(f"SELECT path FROM files WHERE size=? AND {marks.KEY}=?", (r["size"], r["key"])).fetchall():
+            st = stat_of(f["path"])
+            if st and key_of(st) == r["key"] and hashing.full_hash(f["path"]) == r["hash"]:
+                conn.execute("UPDATE moves SET src=? WHERE op_id=? AND dst=?", (f["path"], op_id, r["qpath"]))
+                conn.execute("UPDATE moves SET dst=? WHERE op_id=? AND src=?", (f["path"], op_id, r["stage"]))
+                conn.execute("UPDATE lightened SET path=? WHERE id=?", (f["path"], r["id"]))
+                break
+    conn.commit()
+
+
 def undo(conn, settings, op_id, progress=_noop, cancel=None) -> dict:
     """journal.undo for any operation; use it instead. For lighter copies it first makes sure the originals are still
     there, and afterwards no photo is left out if one of the two moves failed. Photos keep their id, and `paths` only has
@@ -928,6 +945,7 @@ def undo(conn, settings, op_id, progress=_noop, cancel=None) -> dict:
                          [tuple(r["was"] if c == "key" else r[c] for c in cols)
                           for r in conn.execute(f"SELECT l.was, t.* FROM lightened l JOIN {t} t ON t.key=l.key "
                                                 "WHERE l.op_id=?", (op_id,)).fetchall()])
+    _follow_moved(conn, op_id)
     rows = conn.execute("""SELECT l.*, files.id AS file_id FROM lightened l LEFT JOIN files ON files.path=l.path
                            WHERE op_id=? AND state='in'""", (op_id,)).fetchall()
     try:

@@ -9,7 +9,7 @@ import collections
 import os
 import re
 
-from . import db, journal, marks
+from . import db, journal, lighten, marks
 
 JUNK_DIRS = {".thumbnails", ".globaltrash", ".trash", ".trashed", ".cache", ".tmp", "cache"}
 JUNK_FILES = {".nomedia"}
@@ -28,7 +28,8 @@ CHAT_APPS = [
 SCREEN = re.compile(r"screenshot|screen[ _-]?record|screen[ _-]?capture|capture d", re.I)
 
 CHATS = "Chats"
-PACKED = {".zip", ".rar", ".7z"}  # somebody put these together and knows where they are: never moved
+# Somebody put these together and knows where they are: never moved, nor are the parts of a split one
+PACKED = re.compile(r"\.(zip|rar|7z|[rz]\d\d|\d{3})$", re.I)
 NO_DATE = "_No date"
 EVENT_YEAR_SHARE = 0.8  # a hand-picked folder is an event of year X if >= 80% of its photos are from X
 
@@ -108,7 +109,7 @@ def build_plan(conn, settings, progress=_noop, cancel=None) -> dict:
         if is_junk(r["rel"]):
             skipped_junk += 1
             continue
-        if os.path.splitext(r["name"])[1].lower() in PACKED:
+        if PACKED.search(r["name"]):
             continue
         candidates.append(r)
 
@@ -184,6 +185,9 @@ def _group_label(rel_dest: str) -> str:
 
 
 def apply(conn, settings, plan: dict, progress=_noop, cancel=None) -> dict:
+    """Run it as a job (core/joblock.py)."""
+    lighten.settle(conn, settings)  # swaps a crash left half done; from here on every commit reaches the disk before a file moves
+    half = {os.path.normcase(r[0]) for r in conn.execute("SELECT path FROM lightened WHERE state='moving'")}  # not even now
     items = plan["items"]
     roots = settings.library_roots
     op = db.new_op(conn, "organize", "Organize", True)
@@ -193,7 +197,7 @@ def apply(conn, settings, plan: dict, progress=_noop, cancel=None) -> dict:
         if cancel is not None and cancel.is_set():
             break
         src, dst = it["src"], it["dst"]
-        if not os.path.isfile(src):
+        if not os.path.isfile(src) or os.path.normcase(src) in half:
             skipped += 1
             continue
         if os.path.exists(dst):

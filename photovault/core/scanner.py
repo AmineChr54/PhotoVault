@@ -112,13 +112,15 @@ def scan(settings, progress=_noop, cancel=None, conn=None) -> dict:
 
 def trust_file_times(conn) -> None:
     """A file's modified time usually says nothing, because copying changes it. But in a folder where it matches the
-    camera date of (nearly) every photo that has one, it survived, and is a good date for the others there."""
-    tops = conn.execute("""SELECT root, top FROM files WHERE date_src IN ('exif','video') GROUP BY root, top
+    camera date of (nearly) every photo that has one, it survived, and is a good date for the others there.
+    Only the very same folder counts: below the folder of a year, photos from everywhere come together."""
+    folder = r"rtrim(path, replace(path, '\', ''))"  # everything up to the last backslash
+    folders = conn.execute(f"""SELECT {folder} FROM files WHERE date_src IN ('exif','video') GROUP BY 1
         HAVING COUNT(*)>=20 AND AVG(abs(mtime - CAST(strftime('%s', date_taken, 'utc') AS REAL)) < 86400)>=0.95""").fetchall()
     # Remembered per file, so it still counts after the file was sorted into another folder.
     conn.executemany(f"""INSERT INTO marks(key, trusted) SELECT DISTINCT {marks.KEY}, 1 FROM files
-                         WHERE root=? AND top=? AND date_src='mtime' ON CONFLICT(key) DO UPDATE SET trusted=1""",
-                     [tuple(t) for t in tops])
+                         WHERE {folder}=? AND date_src='mtime' ON CONFLICT(key) DO UPDATE SET trusted=1""",
+                     [tuple(t) for t in folders])
     marks.apply_dates(conn)
 
 

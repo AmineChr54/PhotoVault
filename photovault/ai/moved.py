@@ -3,8 +3,10 @@ moved (sorted into folders, undo, out of quarantine, by hand in Explorer), only 
 
 Nobody has to report a move. A file keeps its size and modified time when it is moved, the same that favourites and captions
 go by (marks.KEY). So the two databases are compared, and every path the AI does not know gets the content of the file that
-had this size and time before. That also works after a crash between the two, for an ai.db from a backup, and for moves
+had this size and time before. Only if that says nothing or not enough, the list of moves is asked: for a file that was changed
+before it was moved, and for files with the same size and time. That also works after a crash between the two, for an ai.db from a backup, and for moves
 by an older version. Until it has happened, photos of hidden people are left out by size and time: people.hidden_files()."""
+import collections
 import contextlib
 import os
 import pathlib
@@ -13,7 +15,7 @@ import threading
 import time
 
 from ..core import config
-from . import paths, store
+from . import store
 
 PAUSE = 2  # seconds from one look to the next while a job moves files all the time, or if ai.db was busy. Ten times as long as a look took if that is more
 WAIT = .5  # seconds for somebody who writes to ai.db. Pages are waiting for this
@@ -53,6 +55,28 @@ def follow(lib, ai, left=None) -> tuple:
     return out
 
 
+def _came_from(lib):
+    """A function: path -> the paths this file may have had before, the last one first, as the app itself moved it."""
+    undone, back = {i for i, in _all(lib, "SELECT id FROM ops WHERE undone=1")}, {}
+    for op, src, dst, size in _all(lib, "SELECT op_id, src, dst, size FROM moves ORDER BY id DESC"):
+        if op in undone:
+            back.setdefault(src, []).append((dst, None))
+        else:
+            back.setdefault(dst, []).append((src, None))
+            if size is not None:  # an undo that left some files behind doesn't count as one. The size tells it from a new file there
+                back.setdefault(src, []).append((dst, size))
+
+    def before(p, size):
+        out, todo = {p: None}, [p]
+        for x in todo:
+            for y, only in back.get(x, ()):
+                if y not in out and only in (None, size):
+                    out[y] = None
+                    todo.append(y)
+        return list(out)[1:]
+    return before
+
+
 def _follow(lib, ai) -> tuple:
     here, seen, new = _read(lib, ai)
     light = {k: (h, was) for k, h, was in _all(lib, "SELECT key, orig_hash, was FROM lightened ORDER BY id")}
@@ -61,18 +85,35 @@ def _follow(lib, ai) -> tuple:
     for size, mtime, h, p in [*((*s, p) for p, s in seen.items()), *photo, *_all(ai, "SELECT size, mtime, hash, '' FROM seen_before")]:
         if h and size is not None and mtime is not None:
             known.setdefault(_key(size, mtime), {}).setdefault(h, set()).add(p)
+    came_from, many, taken = _came_from(lib), collections.Counter(_key(*at) for at in here.values()), set()
+
+    def left_behind(p, size):
+        """The path this file had when the AI looked at it, if what the AI knows about that path fits no file there now."""
+        return next((o for o in came_from(p, size) if o in seen and seen[o][2] and o not in taken and (o not in here or o in new)), None)
     found, came = {}, set()
     for p, at in new.items():
         k = _key(*at)
         h, was = light.get(k, (None, k))  # a lighter copy counts as its original, as in lighten.link_ai
         if not h or not ai.execute("SELECT 1 FROM embedding WHERE hash=?", (h,)).fetchone():
             those = known.get(k, {})
-            if len(those) > 1:  # different photos with the same size and time: only if the name tells which one it is
-                those = [x for x, old in those.items() if os.path.basename(p).lower() in {os.path.basename(o).lower() for o in old}]
+            if those and (len(those) > 1 or many[k] > 1):  # more files with this size and time: where it was has to tell which one it is, or all its names
+                o = left_behind(p, at[0])
+                if o and seen[o][0] is not None and seen[o][1] is not None and _key(*seen[o][:2]) == k:
+                    those = [seen[o][2]]
+                    taken.add(o)
+                else:
+                    had = {os.path.basename(x).lower() for x in (p, *came_from(p, at[0]))}
+                    those = [x for x, old in those.items() if had <= {os.path.basename(o).lower() for o in old}]
             h = next(iter(those)) if len(those) == 1 else None
         if h:
             found[p] = h
             came |= {k, was}
+    # Changed, and moved before the AI looked again: what it knew about the file goes with it, with the old size and time. So it is looked at again.
+    along = {}
+    for p in new:
+        if p not in found and p not in seen and (o := left_behind(p, new[p][0])) and not (seen[o][0] is not None and seen[o][1] is not None and _key(*seen[o][:2]) in came):  # that one was just found
+            along[p] = seen[o]
+            taken.add(o)
     # An old path is forgotten if its photo is somewhere else now. If it is nowhere, it may be in quarantine and come back.
     there, gone, lost = {*found.values(), *(s[2] for p, s in seen.items() if p in here and p not in new)}, set(), set()
     for p, (size, mtime, h) in seen.items():
@@ -82,12 +123,13 @@ def _follow(lib, ai) -> tuple:
                 gone.add(p)
     # Another file has taken its place. Not if the photo may only have been changed, and what came is a copy from elsewhere.
     gone |= {p for p in new if p in seen and p not in found and seen[p][2] and (k := _key(*seen[p][:2])) in came and k not in lost}
-    if found:
+    gone |= taken - found.keys()
+    if found or along:
         ai.executemany("DELETE FROM seen WHERE path=?", [(p,) for p in gone])
-        ai.executemany("INSERT OR REPLACE INTO seen(path, size, mtime, hash) VALUES (?,?,?,?)", [(p, *here[p], h) for p, h in found.items()])
-        at = {h: p for _, _, h, p in photo}
-        ai.executemany("UPDATE photo SET path=? WHERE hash=?", [(p, h) for p, h in found.items() if h in at and (at[h] not in here or at[h] in gone or found.get(at[h], h) != h)])
-    return len(found), {p: at for p, at in new.items() if p not in found}
+        ai.executemany("INSERT OR REPLACE INTO seen(path, size, mtime, hash) VALUES (?,?,?,?)", [*((p, *here[p], h) for p, h in found.items()), *((p, *s) for p, s in along.items())])
+        at, now = {h: p for _, _, h, p in photo}, found | {p: s[2] for p, s in along.items()}
+        ai.executemany("UPDATE photo SET path=? WHERE hash=?", [(p, h) for p, h in now.items() if h in at and (at[h] not in here or at[h] in gone or now.get(at[h], h) != h)])
+    return len(found) + len(along), {p: at for p, at in new.items() if p not in found}
 
 
 class Follower:

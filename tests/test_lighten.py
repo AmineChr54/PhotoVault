@@ -634,8 +634,9 @@ def test_undo_never_takes_another_file_for_the_lighter_copy(env, raw):
     if raw:
         assert read(a) == read(env.drive / "a.jpg") and read(env.lib / "a_1.jpg") == mine
     else:
-        assert read(a) == mine and u["left"] == 1 and lighten.summary(env.conn)["waiting_files"] == 1
-    assert env.staged() == [] and len(env.visible()) == (3 if raw else 2)
+        assert read(a) == mine and read(env.lib / "x" / "a.jpg") == read(env.drive / "a.jpg")  # found where it is now
+        assert u["left"] == 0 and lighten.summary(env.conn)["waiting_files"] == 0
+    assert env.staged() == ([] if raw else ["1.jpg"]) and len(env.visible()) == (3 if raw else 2)  # aside, as after any undo
 
 
 def test_quarantine_on_another_drive(env, monkeypatch):
@@ -1089,6 +1090,72 @@ def test_commits_reach_the_disk_before_files_move(env, monkeypatch):
     env.conn.execute("PRAGMA synchronous=NORMAL")
     env.undo(r["op"])
     assert levels == [2] * 4
+
+
+def _sort(e):
+    e.s.library_roots = [str(e.lib), e.s.organized_root]
+    os.makedirs(e.s.organized_root, exist_ok=True)
+    r = organize.apply(e.conn, e.s, organize.build_plan(e.conn, e.s))
+    assert r["moved"] and not r["skipped"]
+    return r["op"]
+
+
+@pytest.mark.parametrize("first", ["lighter", "sort"])
+@pytest.mark.parametrize("back", ["lighter", "sort"])
+def test_lighter_copy_and_sorting_can_be_undone_in_any_order(env, first, back):
+    a = env.add("Camera/a.jpg")
+    raw, ids = read(a), env.row(a)["id"]
+    ops = {}
+    for what in (first, "sort" if first == "lighter" else "lighter"):
+        ops[what] = env.run()["op"] if what == "lighter" else _sort(env)
+    env.index()
+    for what in (back, "sort" if back == "lighter" else "lighter"):
+        r = env.undo(ops[what])
+        assert (r["restored"], r["skipped"], r["left"]) == (1, 0, 0)
+        files = [os.path.join(d, n) for top in (env.lib, env.s.organized_root) for d, _, fs in os.walk(top) for n in fs]
+        assert len(files) == 1 and [x[0] for x in env.conn.execute("SELECT path FROM files")] == files  # never both
+    assert read(a) == raw and env.row(a)["id"] == ids
+    assert [x[0] for x in env.conn.execute("SELECT undone FROM ops WHERE id IN (?, ?)", tuple(ops.values()))] == [1, 1]
+
+
+def test_undo_follows_only_the_lighter_copy_itself(env):
+    """Another file with the same size and time is not it."""
+    a = env.add("Camera/a.jpg")
+    op = env.run()["op"]
+    st = os.stat(a)
+    fake = env.lib / "A" / "fake.jpg"
+    fake.parent.mkdir()
+    fake.write_bytes(b"x" * st.st_size)
+    os.utime(fake, ns=(st.st_mtime_ns, st.st_mtime_ns))
+    os.remove(a)  # by somebody else, and it is nowhere
+    env.index()
+    env.undo(op)
+    assert fake.read_bytes() == b"x" * st.st_size
+
+
+def test_sorting_repairs_half_a_swap_first_and_commits_to_the_disk(env, monkeypatch):
+    a = env.add("Camera/a.jpg")
+    raw, real, settle, calls = read(a), journal.safe_move, lighten.settle, []
+
+    def stop(*x):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(lighten, "_finish", stop)
+    monkeypatch.setattr(lighten, "settle", lambda *x: {} if calls else calls.append(1) or settle(*x))  # as in a crash: no repair
+    with pytest.raises(KeyboardInterrupt):
+        env.run()
+    monkeypatch.undo()
+    monkeypatch.setattr(originals, "disk_of", env.disk)
+    assert env.conn.execute("SELECT state FROM lightened").fetchone()[0] == "moving"
+    env.conn.execute("PRAGMA synchronous=NORMAL")
+    levels = []
+    monkeypatch.setattr(journal, "safe_move", lambda *x, **k: (levels.append(
+        env.conn.execute("PRAGMA synchronous").fetchone()[0]), real(*x, **k))[1])
+    op = _sort(env)
+    assert levels and set(levels) == {2}
+    assert env.conn.execute("SELECT state FROM lightened").fetchone()[0] == "in"
+    env.undo(op)
+    env.undo(env.conn.execute("SELECT op_id FROM lightened").fetchone()[0])
+    assert read(a) == raw
 
 
 def test_marks_set_during_the_swap(env, monkeypatch):
