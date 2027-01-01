@@ -47,6 +47,7 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 - Added docs/USER_GUIDE.md (linked from the README).
 
 ### Fixed
+- Family tree: when two people become partners, one click makes the children of one the children of both, and the line starts in the middle of them. A new child asks with which partner. Somebody unknown can be deleted, and the father's and the mother's families stand side by side instead of running into each other (#68).
 - A selection is never lost any more (#67): not by an error, Escape, a filter or another page, and not by closing Photo Vault. While lighter copies are made, what you do goes first.
 - Pressing Delete right after a photo was opened while the list was reloading could set aside a neighbouring photo (it could be brought back). Such a click now does nothing (#47).
 - Similar photos: an edited copy is no longer preferred over its original (#47).

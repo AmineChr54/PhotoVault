@@ -510,18 +510,22 @@ def run(conn, settings, progress=_noop, cancel=None, ids=None, ai=None) -> dict:
                                 "it is not there any more" if isinstance(e, FileNotFoundError) else str(e)))
             progress(i, len(todo), f"Making lighter copies {i:,}/{len(todo):,}")
     finally:
-        if joblock.held() or not locked_before:  # stopped while another job has the lock: nothing is half done, and theirs is none of our business
+        mine = joblock.held() or not locked_before  # else stopped while another job has the lock: nothing is half done, and theirs is none of our business
+        if mine:
             settle(conn, settings)
             with contextlib.suppress(OSError):
                 os.rmdir(os.path.join(settings.quarantine_dir, STAGE, str(op)))
                 os.rmdir(os.path.join(settings.quarantine_dir, STAGE))
-        if conn.execute("SELECT 1 FROM moves WHERE op_id=?", (op,)).fetchone():
-            db.set_op_summary(conn, op, f"{n:,} photos and videos replaced by lighter copies, {(before - after) / 1024**3:.2f} GB "
-                                        "smaller. The originals are in quarantine and on the external drive")
         else:
-            conn.execute("DELETE FROM ops WHERE id=?", (op,))
-            op = None
-        conn.commit()
+            conn.execute("PRAGMA busy_timeout=1000")  # closing the app must not wait for theirs
+        with contextlib.suppress(*(() if mine else (sqlite3.OperationalError,))):
+            if conn.execute("SELECT 1 FROM moves WHERE op_id=?", (op,)).fetchone():
+                db.set_op_summary(conn, op, f"{n:,} photos and videos replaced by lighter copies, {(before - after) / 1024**3:.2f} GB "
+                                            "smaller. The originals are in quarantine and on the external drive")
+            elif mine:
+                conn.execute("DELETE FROM ops WHERE id=?", (op,))
+                op = None
+            conn.commit()
     if ai is not None:
         with contextlib.suppress(sqlite3.Error):  # it can be linked later, the photos are what counts
             linked = link_ai(conn, ai)
