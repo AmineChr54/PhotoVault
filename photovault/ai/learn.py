@@ -229,17 +229,45 @@ def _save(conn, limits, then, ids, who, sure, alike) -> dict:
 # Nobody is asked about hidden people or strangers, or about what they said no to somewhere else
 OPEN = ("FROM question q JOIN face f ON f.id=q.face_id JOIN person p ON p.id=q.person_id WHERE f.manual=0 AND f.rejected=0 AND p.hidden=0 AND p.kind='' "
         "AND NOT EXISTS (SELECT 1 FROM person h WHERE h.id=f.person_id AND h.hidden=1) "
-        "AND NOT EXISTS (SELECT 1 FROM not_person n WHERE n.face_id=q.face_id AND n.person_id=q.person_id) AND (?1 IS NULL OR q.person_id=?1)")
+        "AND NOT EXISTS (SELECT 1 FROM not_person n WHERE n.face_id=q.face_id AND n.person_id=q.person_id) "
+        f"AND q.face_id NOT IN ({people.LATER}) AND (?1 IS NULL OR q.person_id=?1)")
 
 
 def questions(conn, pid=None, limit=30) -> list:
-    """Is this them? [{"face", "person", "name", "like": faces of them}], the most likely first, people with a real name before
-    those whose name was forgotten."""
+    """Is this them? [{"face", "person", "name", "like": faces of them, "else": who it could be instead}], the most likely first,
+    people with a real name before those whose name was forgotten."""
     ready(conn)
     rows = conn.execute(f"SELECT q.face_id, q.person_id, p.name {OPEN} "
                         "ORDER BY p.name GLOB 'Forgot [0-9]*', q.score DESC LIMIT ?2", (pid, limit)).fetchall()
     like = {p: people.person_faces(conn, p, 3) for p in {r["person_id"] for r in rows}}
-    return [{"face": r["face_id"], "person": r["person_id"], "name": r["name"], "like": like[r["person_id"]]} for r in rows]
+    other = _others(conn, {r["face_id"]: r["person_id"] for r in rows})
+    return [{"face": r["face_id"], "person": r["person_id"], "name": r["name"], "like": like[r["person_id"]], "else": other.get(r["face_id"], [])} for r in rows]
+
+
+def _others(conn, asked, n=3) -> dict:
+    """asked: {face: the person it is asked about}. {face: [{"person", "name", "face": theirs that looks most like it}]}: who
+    else looks like it, without those who were ruled out or are in that photo already."""
+    try:
+        import numpy as np
+    except ImportError:
+        return {}
+    name = dict(conn.execute("SELECT id, name FROM person WHERE hidden=0 AND kind='' AND name NOT GLOB 'Forgot [0-9]*'").fetchall())
+    ids, q = _load_faces(conn, f"id IN ({','.join(map(str, asked)) or 0})")
+    have, x = _load_faces(conn, "manual=1 AND person_id IS NOT NULL")
+    face = {r["id"]: r for r in conn.execute("SELECT id, hash, person_id FROM face")}
+    keep = [k for k, i in enumerate(have) if i in face and face[i]["person_id"] in name]
+    if not ids or not keep:
+        return {}
+    have, x = np.array(have)[keep], _unit(x[keep])
+    own = np.array([face[i]["person_id"] for i in have.tolist()])
+    never = {(r["face_id"], r["person_id"]) for r in conn.execute("SELECT face_id, person_id FROM not_person")}
+    there = {(r["hash"], r["person_id"]) for r in conn.execute("SELECT hash, person_id FROM face WHERE manual=1 AND rejected=0")}
+    rows, out = {int(p): np.flatnonzero(own == p) for p in np.unique(own)}, {}
+    for i, near in zip(map(int, ids), _unit(q) @ x.T):
+        fits = [(float(np.sort(near[r])[-3:].mean()), p, int(have[r[near[r].argmax()]])) for p, r in rows.items()
+                if p != asked[i] and (i, p) not in never and (face[i]["hash"], p) not in there]
+        out[i] = [{"person": p, "name": name[p], "face": f} for _, p, f in sorted(fits, reverse=True)[:n]]
+    return out
 
 
 def count(conn, pid=None) -> int:
@@ -352,7 +380,7 @@ def _around(conn, a) -> list:
 @_whole
 def join(conn, a: int, b: int) -> int:
     """a and b are one person: b becomes a. Returns a number for undo_join()."""
-    from . import family
+    from . import circles, family
     _write(conn)
     ready(conn)
     family.ready(conn)
@@ -363,7 +391,8 @@ def join(conn, a: int, b: int) -> int:
            "faces": [i for i, in _rows(conn, "SELECT id FROM face WHERE person_id=?", b)],
            "no": [[i for i, in _rows(conn, "SELECT face_id FROM not_person WHERE person_id=?", p)] for p in (a, b)],
            "asked": [i for i, in _rows(conn, "SELECT face_id FROM question WHERE person_id=?", b)],
-           "alike": _rows(conn, "SELECT a, b, score FROM same_person WHERE ? IN (a, b) OR ? IN (a, b)", a, b), "not": _rows(conn, "SELECT a, b FROM not_same WHERE ? IN (a, b)", b)}
+           "alike": _rows(conn, "SELECT a, b, score FROM same_person WHERE ? IN (a, b) OR ? IN (a, b)", a, b), "not": _rows(conn, "SELECT a, b FROM not_same WHERE ? IN (a, b)", b),
+           "circles": circles.places(conn, a, b)}
     others = [x + y - b for x, y in was["not"]]  # who is not b is not a either
     was["new_not"] = [p for p in map(sorted, ([a, i] for i in others)) if conn.execute("INSERT OR IGNORE INTO not_same(a, b) VALUES (?,?)", p).rowcount]
     conn.executemany("DELETE FROM same_person WHERE a=? AND b=?", was["new_not"])
@@ -380,7 +409,7 @@ def join(conn, a: int, b: int) -> int:
 @_whole
 def undo_join(conn, n: int) -> None:
     """Take the last join() back. Faces that were given to somebody else since then stay there."""
-    from . import family
+    from . import circles, family
     _write(conn)
     ready(conn)
     family.ready(conn)
@@ -407,6 +436,7 @@ def undo_join(conn, n: int) -> None:
     conn.executemany("INSERT INTO meta(key, value) VALUES ('family_me', ?)", me)
     if was["made"]:
         conn.execute("INSERT OR IGNORE INTO family_new(id) VALUES (?)", (b,))
+    circles.part(conn, a, b, was.get("circles", {}))
     conn.executemany("DELETE FROM not_same WHERE a=? AND b=?", was["new_not"])
     alive = "WHERE ?1 IN (SELECT id FROM person) AND ?2 IN (SELECT id FROM person)"
     conn.executemany(f"INSERT OR IGNORE INTO same_person(a, b, score) SELECT ?1, ?2, ?3 {alive} AND NOT EXISTS (SELECT 1 FROM not_same WHERE a=?1 AND b=?2)", was["alike"])

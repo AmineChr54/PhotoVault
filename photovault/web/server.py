@@ -4,6 +4,7 @@ Safety: binds to 127.0.0.1 only, needs a random per-launch token, checks the Hos
 cannot reach it), and only ever serves files that are in the library index, addressed by id and never by path."""
 import base64
 import contextlib
+import functools
 import json
 import mimetypes
 import os
@@ -23,7 +24,8 @@ from .. import __version__
 from ..core import (backup, bestshot, config, db, edits, export, feedback, joblock, junk, lighten, marks, periods, phone, places,
                     quarantine, scanner)
 from ..ai import paths as ai_paths
-from ..ai import family, learn, people, store
+from ..ai import childhood, circles, family, learn, people, pets, store
+from ..ai import undo as people_log
 from . import speech, thumbs
 from .search import Encoder, Search
 
@@ -103,6 +105,15 @@ class Jobs:
         self.state = {**self.state, "running": False, "error": error, "result": result}
 
 
+def undoable(fn):
+    """Something said about people. The page also gets "undo", the number for people_undo(), or None if nothing changed."""
+    @functools.wraps(fn)
+    def run(self, b):
+        out, n = self.said.run(self.ai, lambda: fn(self, b))
+        return {**out, "undo": n}
+    return run
+
+
 class App:
     """What the pages can ask for. Every method gets its own connection for the current thread."""
 
@@ -112,9 +123,15 @@ class App:
         self.on_phone = self.off_phone = None  # what is new on the phone, and what could be cleared from it
         self.originals = None  # what the last look at a drive with originals said
         self.learning = threading.Lock()
+        self.said = people_log.Log()  # the last changes to people, to take them back
         self.encoder = Encoder()
         self.finder = Search(self.encoder, places)
+        self.pet_finder = pets.Finder(self.finder.vectors, self.encoder)
+        self.young = childhood.Finder(self.finder.vectors, self.encoder)
+        self.redated = {}  # what Undo on the childhood page needs
+        self.watching, self.odd = threading.Lock(), {}  # see _no_memories()
         self.pick_folder = lambda: None  # the window puts its folder dialog here
+        self.bar = self.paint = None  # and, if the page is its title bar, the size of the buttons of Windows and how to colour them
         self.token = secrets.token_urlsafe(24)
         self.jobs = Jobs()
         self.short = Jobs()  # what the user does, while a long job goes on in self.jobs
@@ -139,15 +156,16 @@ class App:
     def timeline(self, _q):
         """The whole library as compact columns, newest first; undated files last."""
         cams, cam_ids = [], {}
-        ids, days, kinds, cam, fav, hid, ver, seen = [], [], [], [], [], [], [], {}
-        for r in self.conn.execute("SELECT files.id, path, date_taken, date_src, kind, camera, size, mtime, m.favorite, m.hidden "
-                                   f"FROM files LEFT JOIN marks m ON m.key={marks.KEY} WHERE kind IN ('image','video') "
+        ids, days, kinds, cam, fav, hid, rough, ver, seen = [], [], [], [], [], [], [], [], {}
+        for r in self.conn.execute("SELECT files.id, path, date_taken, date_src, kind, camera, size, mtime, m.favorite, m.hidden, "
+                                   f"{marks.ROUGH} AS rough FROM files LEFT JOIN marks m ON m.key={marks.KEY} WHERE kind IN ('image','video') "
                                    "ORDER BY (date_src IS NULL OR date_src='mtime'), date_taken DESC, files.id DESC"):
             ids.append(r["id"])
             seen[r["id"]] = (r["path"], r["size"], r["mtime"])
             ver.append(file_version(r))
             fav.append(r["favorite"] or 0)
             hid.append(r["hidden"] or 0)
+            rough.append(r["rough"])
             days.append(r["date_taken"][:10] if r["date_taken"] and r["date_src"] not in (None, "mtime") else "")
             kinds.append(1 if r["kind"] == "video" else 0)
             c = r["camera"] or ""
@@ -157,7 +175,7 @@ class App:
             cam.append(cam_ids[c])
         version = secrets.token_hex(8)
         self.seen = {**dict(list(self.seen.items())[-3:]), version: seen}  # a page may still be asking with the one before
-        return {"id": ids, "day": days, "video": kinds, "camera": cam, "cameras": cams, "favorite": fav, "hidden": hid,
+        return {"id": ids, "day": days, "video": kinds, "camera": cam, "cameras": cams, "favorite": fav, "hidden": hid, "rough": rough,
                 "v": ver, "version": version}
 
     def _chosen(self, b):
@@ -235,15 +253,36 @@ class App:
         papers = {r["path"] for r in self.ai.execute(
             "SELECT DISTINCT s.path FROM tag t JOIN photo_tag x ON x.tag_id=t.id JOIN seen s ON s.hash=x.hash WHERE x.rejected=0 "
             f"AND lower(t.name) IN ({','.join('?' * len(junk.DOCUMENT_TAGS))})", tuple(junk.DOCUMENT_TAGS))}
-        return {"periods": [cover(p) for p in periods.listing(self.conn, without=hidden | papers)],
-                "today": [cover(d) for d in periods.on_this_day(self.conn, without=hidden, no_cover=papers)]}
+        odd, first = self._no_memories()
+        born = childhood.birth(self.conn)
+        grown = childhood.birthday(born, childhood.AGES[-1][2]).isoformat() if born else ""
+        # childhood: old prints may belong here. Before the first photo from an own camera, or while they were young.
+        early = lambda p: p["first_day"] < grown if born else bool(first and p["last_day"] and p["last_day"] < first)
+        return {"periods": [{**cover(p), "childhood": early(p)} for p in periods.listing(self.conn, without=hidden | papers, odd=odd)],
+                "today": [cover(d) for d in periods.on_this_day(self.conn, without=hidden, no_cover=papers, odd=odd)]}
+
+    def _no_memories(self):
+        """junk.no_memories, worked out again only when something was written to one of the two databases. SQLite tells a connection
+        only about the writes of others, so these never write."""
+        with self.watching:
+            now = []
+            for name, conn in (("files", self.conn), ("ai", self.ai)):
+                path = conn.execute("PRAGMA database_list").fetchone()[2]
+                if name not in self.odd:
+                    self.odd[name] = sqlite3.connect(path, timeout=30, check_same_thread=False)
+                now.append(self.odd[name].execute("PRAGMA data_version").fetchone()[0])
+            if self.odd.get("version") != now:
+                self.odd["found"] = junk.no_memories(self.conn, childhood.faces(self.ai))
+                self.odd["version"] = now
+            return self.odd["found"]
 
     def item(self, q):
         r = self.file_row(q["id"])
         if not r:
             raise LookupError("not found")
         keys = ("id", "name", "path", "size", "kind", "camera", "width", "height", "date_taken", "date_src")
-        return {**{k: r[k] for k in keys}, "exists": os.path.exists(r["path"]), "caption": marks.caption(self.conn, r["id"]),
+        rough = self.conn.execute(f"SELECT {marks.ROUGH} FROM files WHERE id=?", (r["id"],)).fetchone()[0]
+        return {**{k: r[k] for k in keys}, "rough": bool(rough), "exists": os.path.exists(r["path"]), "caption": marks.caption(self.conn, r["id"]),
                 "people": people.in_photo(self.ai, r["path"]), "faces": people.faces_in(self.ai, r["path"]), "speech": speech.available(),
                 "place": self._place(r["id"]), "editable": r["kind"] == "image" and edits.editable(r["path"])}
 
@@ -256,7 +295,7 @@ class App:
 
     def hints(self, _q):
         """What can be typed into the search box."""
-        return {"people": [p["name"] for p in people.persons(self.ai)[:12]],
+        return {"people": [p["name"] for p in people.persons(self.ai)[:12]] + [p["name"] for p in pets.listing(self.ai)],
                 "places": [p["name"].split(",")[0] for p in places.names(self.conn) if p["kind"] == "city"][:10],
                 "periods": [p["name"] for p in self.conn.execute("SELECT name FROM periods ORDER BY first_day DESC LIMIT 10")]}
 
@@ -387,7 +426,8 @@ class App:
         total = self.conn.execute("SELECT COUNT(*) FROM files WHERE kind='image'").fetchone()[0]
         return {"people": [{**card(p), "also": people.also_called(c, p["id"])} for p in people.persons(c)], "hidden": [card(p) for p in people.persons(c, hidden=True)],
                 **{k: [card(p) for p in people.persons(c, kind=k)] for k in people.LABELS},
-                "groups": people.clusters(c, limit=show, min_size=4), "all_groups": people.count_clusters(c, 4), "photos": total,
+                "groups": people.clusters(c, limit=show, min_size=4, later=False), "all_groups": people.count_clusters(c, 4, later=False), "photos": total,
+                "later": people.clusters(c, limit=200, min_size=4, later=True), "top": None if show == 1 else circles.top(c),  # 1: only the names are needed
                 "scanned": c.execute("SELECT COUNT(*) FROM seen").fetchone()[0],
                 "questions": learn.count(c), "same": len(learn.same(c, 50)), "found": learn.state(c).get("found"),
                 "behind": learn.named_by_hand(c) - learn.state(c).get("faces", 0),
@@ -453,6 +493,7 @@ class App:
             learn.undo_join(self.ai, int(b["joined"]))
         return {}
 
+    @undoable
     def move_faces(self, b):
         """Faces of a person, or the photos they are in, belong to somebody else."""
         pid = int(b["id"])
@@ -464,6 +505,7 @@ class App:
                 "SELECT f.id FROM face f JOIN seen s ON s.hash=f.hash WHERE s.path=? AND f.person_id=? AND f.rejected=0", (p, pid))]
         return people.move(self.ai, pid, faces, str(b.get("name") or ""), str(b.get("label") or ""))
 
+    @undoable
     def take_out(self, b):
         return {"faces": people.take_out(self.ai, int(b["id"]), self._faces(b.get("faces")))}
 
@@ -473,6 +515,7 @@ class App:
             raise ValueError("Faces must be a list")
         return [int(i) for i in ids]
 
+    @undoable
     def name_group(self, b):
         name = str(b.get("name") or "").strip()
         if not name:
@@ -481,6 +524,7 @@ class App:
         who = self.ai.execute("SELECT name FROM person WHERE id=?", (pid,)).fetchone()
         return {"faces": n, "name": who["name"]}
 
+    @undoable
     def this_is(self, b):
         """Who one face in a photo is: a name, a label, or hide them."""
         return people.this_is(self.ai, int(b["face"]), None if b.get("hide") is True else str(b.get("name") or ""), str(b.get("label") or ""))
@@ -490,7 +534,11 @@ class App:
 
     def family_add(self, b):
         person = b.get("person")
-        return family.add(self.ai, int(b["to"]), str(b.get("role")), str(b.get("name") or ""), None if person is None else int(person))
+        return family.add(self.ai, int(b["to"]), str(b.get("role")), str(b.get("name") or ""), None if person is None else int(person),
+                          None if b.get("other") is None else int(b["other"]))
+
+    def family_share(self, b):
+        return family.share(self.ai, int(b["id"]), int(b["other"]))
 
     def family_unlink(self, b):
         return family.unlink(self.ai, int(b["a"]), int(b["b"]), str(b.get("kind")))
@@ -511,22 +559,156 @@ class App:
         family.undo(self.ai, int(b["change"]))
         return {}
 
+    @undoable
     def label_group(self, b):
         return {"id": people.label_group(self.ai, int(b["cluster"]), str(b.get("label") or ""))}
 
+    @undoable
     def ask_again(self, b):
         who = b.get("people")
         if not isinstance(who, list) or not all(isinstance(p, dict) for p in who):
             raise ValueError("People must be a list")
         return people.ask_again(self.ai, [(int(p["id"]), str(p.get("name"))) for p in who])
 
+    @undoable
     def hide_group(self, b):
         return {"id": people.hide_cluster(self.ai, int(b["cluster"]))}
 
+    @undoable
     def hide_person(self, b):
         people.set_hidden(self.ai, int(b["id"]), bool(b.get("hidden", True)))
         return {}
 
+    @undoable
+    def person_join(self, b):
+        """Two people are one, the user says: id becomes `into`, or the other way round if only id has a real name. If they are in
+        a photo together nothing is done until "sure"."""
+        a, c = int(b["id"]), int(b["into"])
+        who = {r["id"]: r for r in self.ai.execute("SELECT id, name, kind, hidden FROM person WHERE id IN (?,?)", (a, c))}
+        if len(who) < 2 or any(r["hidden"] for r in who.values()):
+            raise ValueError("People have changed. Open People again")
+        if people.real_name(who[a]) and not people.real_name(who[c]):
+            a, c = c, a
+        n = self.ai.execute("SELECT COUNT(DISTINCT f.hash) FROM face f JOIN face g ON g.hash=f.hash WHERE f.person_id=? AND g.person_id=? "
+                            "AND f.rejected=0 AND g.rejected=0", (a, c)).fetchone()[0]
+        if n and b.get("sure") is not True:
+            return {"together": n}
+        people.merge_persons(self.ai, a, c)
+        return {"id": c, "name": who[c]["name"]}
+
+    @undoable
+    def ask_later(self, b):
+        people.ask_later(self.ai, b.get("cluster") and int(b["cluster"]), b.get("face") and int(b["face"]), b.get("on") is not False)
+        return {}
+
+    @undoable
+    def split_group(self, b):
+        return {"cluster": people.split_group(self.ai, int(b["cluster"]), self._faces(b.get("faces")))}
+
+    def people_undo(self, b):
+        self.said.undo(self.ai, int(b["n"]))
+        return {}
+
+    # ----- circles: friends who belong together
+    def friends(self, q):
+        return {"circles": circles.listing(self.ai), "ideas": [] if q.get("short") else circles.suggest(self.ai)}
+
+    def circle(self, q):
+        """A circle with the library ids of its photos."""
+        c = circles.circle(self.ai, int(q["id"]))
+        paths = {r["path"]: r["hash"] for r in self.ai.execute("SELECT path, hash FROM seen") if r["hash"] in c["all"]}
+        files = [(r["id"], paths[r["path"]]) for r in self.conn.execute("SELECT id, path FROM files WHERE kind='image'") if r["path"] in paths]
+        return {**c, "together": [i for i, x in files if x in c["together"]], "all": [i for i, _ in files]}
+
+    @undoable
+    def circle_make(self, b):
+        return {"id": circles.make(self.ai, str(b.get("name") or ""), self._faces(b.get("ids") or []))}
+
+    @undoable
+    def circle_add(self, b):
+        return {"ids": circles.add(self.ai, int(b["id"]), self._faces(b.get("ids") or []), str(b.get("name") or ""))}
+
+    @undoable
+    def circle_out(self, b):
+        circles.take_out(self.ai, int(b["id"]), int(b["person"]))
+        return {}
+
+    @undoable
+    def circle_rename(self, b):
+        circles.rename(self.ai, int(b["id"]), str(b.get("name") or ""))
+        return {}
+
+    @undoable
+    def circle_remove(self, b):
+        circles.remove(self.ai, int(b["id"]))
+        return {}
+
+    @undoable
+    def circle_merge(self, b):
+        circles.merge(self.ai, int(b["id"]), int(b["into"]))
+        return {"id": int(b["into"])}
+
+    @undoable
+    def circle_no(self, b):
+        circles.refuse(self.ai, self._faces(b.get("ids")))
+        return {}
+
+    # ----- pets: pictures of somebody without a human face. The user says which, the app only sorts
+    def pets(self, _q):
+        files, out = pets.Files(self.conn, self.ai), []
+        for p in pets.listing(self.ai):
+            yes = pets.said(self.ai, p["id"])
+            found = files.find(yes, pictures=True)
+            cover = next(iter(found.get(p["cover"]) or [i for h in reversed(yes) for i in found[h]]), None)
+            r = self.file_row(cover) if cover else None
+            out.append({"id": p["id"], "name": p["name"], "kind": p["kind"], "photos": len({i for ids in files.find(yes).values() for i in ids}),
+                        "cover": r and {"id": r["id"], "v": file_version(r)}})
+        return {"pets": out}
+
+    def pet(self, q):
+        """Library ids of its photos, and of those the user said no to."""
+        p = pets.get(self.ai, int(q["id"]))
+        return {"id": p["id"], "name": p["name"], "kind": p["kind"], "files": pets.photos(self.conn, self.ai, p["id"]),
+                "no": pets.photos(self.conn, self.ai, p["id"], False)}
+
+    def pet_add(self, b):
+        return {"id": pets.add(self.ai, str(b.get("name") or ""), str(b.get("kind") or ""))}
+
+    def pet_edit(self, b):
+        pets.edit(self.ai, int(b["id"]), str(b.get("name") or ""), str(b.get("kind") or ""))
+        return {}
+
+    def pet_remove(self, b):
+        pets.remove(self.ai, int(b["id"]))
+        return {}
+
+    def pet_restore(self, b):
+        pets.restore(self.ai, int(b["id"]))
+        return {}
+
+    def pet_more(self, b):
+        """Pictures to ask about. skip: the ids this page has shown already."""
+        r = self.pet_finder.more(self.conn, self.ai, int(b["id"]), min(max(int(b.get("limit") or 24), 1), 200), self._faces(b.get("skip") or []))
+        return {**{k: r[k] for k in ("state", "likely", "left")}, "photos": [{"id": i, "v": file_version(f)} for i in r["ids"] if (f := self.file_row(i))]}
+
+    def pet_say(self, b):
+        """yes: true, false, or null to take an answer back."""
+        yes = b.get("yes")
+        if yes not in (True, False, None):
+            raise ValueError("Say yes or no")
+        pets.get(self.ai, int(b["id"]))
+        ids = [r["id"] for r in self._chosen(b)]
+        return {"ids": ids, "undo": pets.answer(self.ai, int(b["id"]), pets.Files(self.conn, self.ai).read(ids), yes)}
+
+    def pet_undo(self, b):
+        return {"back": pets.undo_answer(self.ai, b["undo"])}
+
+    def pet_cover(self, b):
+        """The round picture of a pet. Returns the one before, as it can be given back in "hash"."""
+        h = b.get("hash") if "hash" in b else pets.Files(self.conn, self.ai).read([self._chosen(b)[0]["id"]])[0]
+        return {"was": pets.set_cover(self.ai, int(b["id"]), h and str(h))}
+
+    @undoable
     def rename_person(self, b):
         """A new name, or the name of someone who is already there: then both become one person. also: their other names."""
         pid, name = int(b["id"]), str(b.get("name") or "").strip()
@@ -553,6 +735,15 @@ class App:
         return self.jobs.state
 
     # ----- actions
+    def bar_color(self, b):
+        """The buttons of Windows get the colour of what is beside them."""
+        color = str(b.get("color"))
+        if not re.fullmatch("#[0-9a-f]{6}", color):
+            raise ValueError("Not a colour")
+        if self.paint:
+            self.paint(color)
+        return {}
+
     def save_period(self, b):
         return {"id": periods.save(self.conn, b.get("name"), b.get("first_day"), b.get("last_day"),
                                    b.get("kind") or "chapter", b.get("id"))}
@@ -577,6 +768,41 @@ class App:
             n = marks.set_date(self.conn, ids, b["date"], bool(b.get("shift")))
             return {"count": n, "left": len(set(b["ids"])) - n}
         return self._start("Reading original dates", lambda c, p, x: scanner.original_dates(c, ids, self.settings, p, x))
+
+    # ----- childhood: old prints get a rough date, in the library only
+    def childhood(self, q):
+        born = childhood.birth(self.conn)
+        return {**self.young.find(self.conn, self.ai, bool(q.get("more"))), "born": born and born.isoformat(), "ages": childhood.ages(born)}
+
+    def set_birth(self, b):
+        childhood.set_birth(self.conn, b.get("date"))
+        return {}
+
+    def date_childhood(self, b):
+        """{"age": number in childhood.AGES} or {"year"}."""
+        ids = [r["id"] for r in self._chosen(b)]
+        day = childhood.day_for(childhood.birth(self.conn), b.get("age"), b.get("year"))
+        was, now = marks.set_rough(self.conn, ids, day.isoformat())
+        return {"count": len(ids), "ids": ids, "year": day.year, "period": periods.at(self.conn, day.isoformat()),
+                "undo": self._keep_undo(("date", was, now))}
+
+    def not_childhood(self, b):
+        ids = [r["id"] for r in self._chosen(b)]
+        return {"count": len(ids), "undo": self._keep_undo(("leave", childhood.leave_out(self.conn, ids)))}
+
+    def _keep_undo(self, what):
+        token = secrets.token_hex(8)
+        self.redated = {**dict(list(self.redated.items())[-49:]), token: what}
+        return token
+
+    def undo_childhood(self, b):
+        what = self.redated.get(b.get("undo"))
+        if not what:
+            raise LookupError("This can't be undone any more")
+        n = marks.put_back(self.conn, *what[1:]) if what[0] == "date" else childhood.bring_back(self.conn, what[1])
+        if n or what[0] != "date":
+            self.redated.pop(b["undo"], None)
+        return {"count": n, "of": len(what[1])}
 
     def set_aside(self, b):
         rows, asked = self._chosen(b), {int(i) for i in b["ids"]}
@@ -837,13 +1063,16 @@ class App:
         return {}
 
 
-GET = {"timeline", "periods", "item", "care", "job", "people", "person", "group", "notes", "search", "hints", "map", "suggestions", "light", "phone", "family", "questions", "picks"}
-POST = {"save_period", "remove_period", "cover", "reveal", "scan", "backup", "undo", "cancel", "classic",
-        "name_group", "this_is", "label_group", "ask_again", "take_out", "move_faces", "learn", "answer", "undo_answer", "same_person", "undo_same", "hide_group", "hide_person", "rename_person", "send_note", "remove_note",
+GET = {"timeline", "pets", "pet", "periods", "item", "care", "job", "people", "person", "group", "notes", "search", "hints", "map", "suggestions", "light", "phone", "family", "friends", "circle", "questions", "picks", "childhood"}
+POST = {"pet_add", "pet_edit", "pet_remove", "pet_restore", "pet_more", "pet_say", "pet_undo", "pet_cover",
+        "save_period", "remove_period", "cover", "reveal", "scan", "backup", "undo", "cancel", "classic",
+        "name_group", "this_is", "label_group", "ask_again", "take_out", "move_faces", "learn", "answer", "undo_answer", "same_person", "undo_same", "hide_group", "hide_person", "rename_person",
+        "person_join", "ask_later", "split_group", "people_undo", "circle_make", "circle_add", "circle_out", "circle_rename", "circle_remove", "circle_merge", "circle_no", "send_note", "remove_note",
         "mark", "set_date", "set_aside", "copy_to", "caption", "find_suggestions", "keep", "auto_edit",
-        "save_edit", "say", "save_picks", "follow", "find_originals", "lighten",
-        "family_add", "family_unlink", "family_me", "family_off", "family_start", "family_name", "family_undo",
-        "add_drive", "phone_look", "phone_copy", "phone_clearable", "phone_clear", "catch_up"}
+        "save_edit", "say", "save_picks", "bar_color", "follow", "find_originals", "lighten",
+        "family_add", "family_share", "family_unlink", "family_me", "family_off", "family_start", "family_name", "family_undo",
+        "add_drive", "phone_look", "phone_copy", "phone_clearable", "phone_clear", "catch_up",
+        "set_birth", "date_childhood", "not_childhood", "undo_childhood"}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -910,7 +1139,10 @@ class Handler(BaseHTTPRequestHandler):
             ext = os.path.splitext(name)[1]
             if len(parts) == 1 and re.fullmatch(r"[a-z]+\.(html|css|js)", name) and os.path.isfile(os.path.join(STATIC, name)):
                 with open(os.path.join(STATIC, name), "rb") as f:
-                    return self._send(200, f.read(), TYPES[ext], [("Cache-Control", "no-cache")])
+                    body = f.read()
+                if name == "index.html" and self.app.bar:  # this page is also the title bar of its window
+                    body = body.replace(b"<html ", b'<html class="window" data-buttons="%d %d" ' % self.app.bar, 1)
+                return self._send(200, body, TYPES[ext], [("Cache-Control", "no-cache")])
             self._send(404)
         except (LookupError, ValueError) as e:
             self._json({"error": str(e)}, 404)

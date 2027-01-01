@@ -219,6 +219,8 @@ def merge_persons(conn, src: int, dst: int) -> None:
 
 def take_over(conn, src: int, dst: int) -> None:
     """The part of merge_persons() without the family tree. It does not commit."""
+    from . import circles
+    circles.moved(conn, src, dst)
     gone = conn.execute("SELECT name, hidden, kind FROM person WHERE id=?", (src,)).fetchone()
     real = gone and not gone["hidden"] and not gone["kind"] and not re.fullmatch(r"(Forgot|\?) \d+", gone["name"])
     names = also_called(conn, dst) + ([gone["name"]] if real else []) + also_called(conn, src)
@@ -279,16 +281,23 @@ def real_name(p) -> bool:
 
 
 SHOWN = ("cluster>=0 AND person_id IS NULL AND rejected=0 GROUP BY cluster "  # small ones only if the user took them out
-         "HAVING COUNT(*)>=? OR MAX(id IN (SELECT face_id FROM not_person))")
+         "HAVING (COUNT(*)>=? OR MAX(id IN (SELECT face_id FROM not_person)))")
+LATER = "SELECT face_id FROM ask_later WHERE until>CAST(strftime('%s','now') AS INTEGER)"
+LATER_DAYS = 30
 
 
-def count_clusters(conn, min_size=2) -> int:
-    return conn.execute(f"SELECT COUNT(*) FROM (SELECT 1 FROM face WHERE {SHOWN})", (min_size,)).fetchone()[0]
+def _asked(later) -> str:
+    """SHOWN, and if later is True or False only those the user wants to be asked about later, or only the others."""
+    return SHOWN if later is None else f"{SHOWN} AND (AVG(id IN ({LATER}))>=.5)={int(later)}"
 
 
-def clusters(conn, limit=60, min_size=2):
-    """Unnamed clusters, biggest first, each with its best sample faces."""
-    rows = conn.execute(f"SELECT cluster, COUNT(*) n FROM face WHERE {SHOWN} "
+def count_clusters(conn, min_size=2, later=None) -> int:
+    return conn.execute(f"SELECT COUNT(*) FROM (SELECT 1 FROM face WHERE {_asked(later)})", (min_size,)).fetchone()[0]
+
+
+def clusters(conn, limit=60, min_size=2, later=None):
+    """Unnamed clusters, biggest first, each with its best sample faces. later: see _asked()."""
+    rows = conn.execute(f"SELECT cluster, COUNT(*) n FROM face WHERE {_asked(later)} "
                         "ORDER BY MAX(id IN (SELECT face_id FROM not_person)) DESC, n DESC LIMIT ?", (min_size, limit)).fetchall()
     out = []
     for r in rows:
@@ -322,6 +331,36 @@ def label_group(conn, cluster: int, kind: str) -> int:
     pid = _labelled(conn, kind)
     conn.execute("UPDATE face SET person_id=?, manual=1 WHERE cluster=? AND person_id IS NULL AND rejected=0", (pid, cluster))
     return pid
+
+
+@_whole
+def ask_later(conn, cluster=None, face=None, on=True) -> None:
+    """Nobody is asked about this unnamed group, or this face, for LATER_DAYS days. on=False: ask now."""
+    ids = _unnamed(conn, cluster) if cluster is not None else [int(face)]
+    _write(conn)
+    if on:
+        conn.executemany("INSERT OR REPLACE INTO ask_later(face_id, until) SELECT id, CAST(strftime('%s','now') AS INTEGER)+? FROM face WHERE id=?",
+                         [(LATER_DAYS * 86400, i) for i in ids])
+    else:
+        conn.executemany("DELETE FROM ask_later WHERE face_id=?", [(i,) for i in ids])
+
+
+@_whole
+def split_group(conn, cluster: int, faces) -> int:
+    """These faces of an unnamed group are another person. They become a group of their own. Returns its number."""
+    ids, out = _unnamed(conn, cluster), {int(i) for i in faces}
+    out &= set(ids)
+    if not out:
+        raise ValueError("Choose the faces first")
+    if out == set(ids):
+        raise ValueError("These are all of them. Leave somebody in the group")
+    new = _new_groups(conn)
+    conn.executemany("UPDATE face SET cluster=? WHERE id=?", [(new, i) for i in out])
+    n = conn.execute("SELECT COALESCE(MAX(split), 0)+1 FROM apart").fetchone()[0]  # remembered for the next time they are grouped
+    conn.executemany("INSERT INTO apart(face_id, split, side) VALUES (?,?,?)", [(i, n, int(i in out)) for i in ids])
+    # shown next to each other, also if they are small now. Nobody has number 0
+    conn.executemany("INSERT OR IGNORE INTO not_person(face_id, person_id) VALUES (?,0)", [(i,) for i in [*sorted(out)[:4], *sorted(set(ids) - out)[:4]]])
+    return new
 
 
 @_whole
@@ -396,11 +435,12 @@ def in_photo(conn, path: str) -> list:
 
 
 def faces_in(conn, path: str) -> list | None:
-    """Every face in one photo, from left to right: {id, person, name, hidden, kind}. None if it was not scanned yet. Hidden people
+    """Every face in one photo, from left to right: {id, person, name, hidden, kind, group}, group: the unnamed one it is in. None if it was not scanned yet. Hidden people
     have no name here."""
     seen = conn.execute("SELECT hash FROM seen WHERE path=?", (path,)).fetchone()
-    return seen and [{"id": r["id"], "person": r["person_id"], "name": None if r["hidden"] else r["name"], "hidden": bool(r["hidden"]), "kind": r["kind"] or ""}
-                     for r in conn.execute("SELECT f.id, f.person_id, p.name, p.hidden, p.kind FROM face f LEFT JOIN person p ON p.id=f.person_id "
+    return seen and [{"id": r["id"], "person": r["person_id"], "name": None if r["hidden"] else r["name"], "hidden": bool(r["hidden"]), "kind": r["kind"] or "",
+                      "group": r["cluster"] if r["person_id"] is None and (r["cluster"] if r["cluster"] is not None else -1) >= 0 else None}
+                     for r in conn.execute("SELECT f.id, f.person_id, f.cluster, p.name, p.hidden, p.kind FROM face f LEFT JOIN person p ON p.id=f.person_id "
                                            "WHERE f.hash=? AND f.rejected=0 ORDER BY f.x1, f.id", (seen["hash"],))]
 
 
@@ -516,12 +556,15 @@ def _neighbours(x, count=60):
     return a[once], b[once], w[once]
 
 
-def group_faces(x, photos, threshold=GROUP_THRESHOLD):
+def group_faces(x, photos, threshold=GROUP_THRESHOLD, apart=None):
     """A label for every face. x: normalised vectors, photos: where each face is from. The most alike are joined first, as long
-    as two groups are alike on average, and never two faces of one photo: those are different people."""
+    as two groups are alike on average, and never two faces of one photo: those are different people. apart: for a face, what it
+    must not be together with either: {number of the face: {(split, side)}}, the other side of a split by the user."""
     import numpy as np
     n = len(x)
     label, total, size, inside = list(range(n)), x.astype(np.float64), [1] * n, [{p} for p in photos]
+    sides = [set((apart or {}).get(i, ())) for i in range(n)]
+    never = [{(s, 1 - k) for s, k in w} for w in sides]
     near, version, queue = [set() for _ in range(n)], [0] * n, []
     for a, b, w in zip(*_neighbours(x)):
         if w >= threshold:
@@ -532,13 +575,15 @@ def group_faces(x, photos, threshold=GROUP_THRESHOLD):
     heapq.heapify(queue)
     while queue:
         _, a, b, va, vb = heapq.heappop(queue)
-        if version[a] != va or version[b] != vb or inside[a] & inside[b]:
+        if version[a] != va or version[b] != vb or inside[a] & inside[b] or never[a] & sides[b]:
             continue
         if len(near[a]) < len(near[b]):
             a, b = b, a
         total[a] += total[b]
         size[a] += size[b]
         inside[a] |= inside[b]
+        sides[a] |= sides[b]
+        never[a] |= never[b]
         label[b] = a
         version[a] += 1
         version[b] = -1
@@ -569,7 +614,11 @@ def recluster(conn, min_cluster_size=4):
         return 0
     photo = {r["id"]: r["hash"] for r in conn.execute("SELECT id, hash FROM face")}
     x = x / (np.linalg.norm(x, axis=1, keepdims=True) + 1e-9)
-    _, labels, sizes = np.unique(group_faces(x, [photo[i] for i in ids]), return_inverse=True, return_counts=True)
+    at, apart = {i: k for k, i in enumerate(ids)}, {}
+    for r in conn.execute("SELECT face_id, split, side FROM apart"):
+        if r["face_id"] in at:
+            apart.setdefault(at[r["face_id"]], set()).add((r["split"], r["side"]))
+    _, labels, sizes = np.unique(group_faces(x, [photo[i] for i in ids], apart=apart), return_inverse=True, return_counts=True)
     base = _new_groups(conn, len(sizes))
     out = {r["face_id"] for r in conn.execute("SELECT face_id FROM not_person")}
     keep = {int(g) for i, g in zip(ids, labels) if i in out} | set(np.flatnonzero(sizes >= min_cluster_size).tolist())

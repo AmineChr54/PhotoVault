@@ -19,7 +19,7 @@ import time
 import unicodedata
 from statistics import NormalDist
 
-from ..ai import people, store, vocab
+from ..ai import people, pets, store, vocab
 from ..core.marks import KEY
 from ..core.organize import SCREEN
 
@@ -528,13 +528,15 @@ class Search:
         """{"ids", "understood", "rest", "semantic", "pending"}: best first with free text, else newest first. semantic: what
         the pictures show was compared too. pending: not yet, but asking again in a moment will include it."""
         names = people.called(ai) if ai else []
+        animals = pets.listing(ai) if ai else []
         lib = self._library(conn, ai)
-        q = parse(text, [n for n, _ in names], conn.execute("SELECT name, first_day, last_day FROM periods").fetchall(), lib.places, today)
+        q = parse(text, [n for n, _ in names] + [p["name"] for p in animals], conn.execute("SELECT name, first_day, last_day FROM periods").fetchall(), lib.places, today)
         pick = lib.filter(q)
         for name in q["people"]:
             faces = {r["hash"] for n, pid in names if _plain(n) == _plain(name)
                      for r in ai.execute("SELECT hash FROM face WHERE person_id=? AND rejected=0", (pid,))}
-            pick = [i for i in pick if lib.hash[i] in faces]
+            mine = {i for p in animals if _plain(p["name"]) == _plain(name) for i in pets.photos(conn, ai, p["id"])}  # library ids
+            pick = [i for i in pick if lib.hash[i] in faces or lib.rows[i][0] in mine]
         if q["places"]:
             for name in q["places"]:
                 if name not in lib.place_ids:

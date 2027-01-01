@@ -51,13 +51,16 @@ WHEN EXISTS (SELECT 1 FROM lightened WHERE key=NEW.key) {_SYNC}
 CREATE TRIGGER lightened_original_gone AFTER UPDATE OF state ON quarantine WHEN NEW.state IN ('emptied', 'restored')
 BEGIN
     DELETE FROM moves WHERE (op_id, src) IN (SELECT op_id, stage FROM lightened WHERE qpath=NEW.qpath AND state IN ('moving', 'in'));
-    UPDATE lightened SET state=CASE NEW.state WHEN 'emptied' THEN 'emptied' ELSE 'undone' END
-    WHERE qpath=NEW.qpath AND state IN ('moving', 'in');
-    -- The original is back: with another copy around, the marks were not passed on so far. In doubt it is hidden.
+    -- The original is back: with another copy around, the marks were not passed on so far. In doubt it is hidden. Only this
+    -- once: if it is set aside and brought back some day, what was decided about it in the meantime counts.
     INSERT INTO marks(key, {_MARKS}) SELECT l.was, {", ".join("m." + x for x in _MARKS.split(", "))}
-    FROM lightened l JOIN marks m ON m.key=l.key WHERE l.qpath=NEW.qpath AND l.state='undone' AND l.was<>l.key
+    FROM lightened l JOIN marks m ON m.key=l.key WHERE l.qpath=NEW.qpath AND NEW.state='restored' AND l.state IN ('moving', 'in') AND l.was<>l.key
     ON CONFLICT(key) DO UPDATE SET favorite=MAX(favorite, excluded.favorite), hidden=MAX(hidden, excluded.hidden),
         trusted=MAX(trusted, excluded.trusted), date=COALESCE(excluded.date, date), caption=COALESCE(excluded.caption, caption);
+    INSERT OR IGNORE INTO rough_dates(key, date) SELECT l.was, r.date FROM lightened l JOIN rough_dates r ON r.key=l.key
+    WHERE l.qpath=NEW.qpath AND NEW.state='restored' AND l.state IN ('moving', 'in') AND l.was<>l.key;
+    UPDATE lightened SET state=CASE NEW.state WHEN 'emptied' THEN 'emptied' ELSE 'undone' END
+    WHERE qpath=NEW.qpath AND state IN ('moving', 'in');
 END;
 -- A lighter copy that was taken out again is not part of the library.
 CREATE TRIGGER lightened_out_new AFTER INSERT ON files WHEN EXISTS (SELECT 1 FROM lightened WHERE stage=NEW.path)
@@ -510,18 +513,22 @@ def run(conn, settings, progress=_noop, cancel=None, ids=None, ai=None) -> dict:
                                 "it is not there any more" if isinstance(e, FileNotFoundError) else str(e)))
             progress(i, len(todo), f"Making lighter copies {i:,}/{len(todo):,}")
     finally:
-        if joblock.held() or not locked_before:  # stopped while another job has the lock: nothing is half done, and theirs is none of our business
+        mine = joblock.held() or not locked_before  # else stopped while another job has the lock: nothing is half done, and theirs is none of our business
+        if mine:
             settle(conn, settings)
             with contextlib.suppress(OSError):
                 os.rmdir(os.path.join(settings.quarantine_dir, STAGE, str(op)))
                 os.rmdir(os.path.join(settings.quarantine_dir, STAGE))
-        if conn.execute("SELECT 1 FROM moves WHERE op_id=?", (op,)).fetchone():
-            db.set_op_summary(conn, op, f"{n:,} photos and videos replaced by lighter copies, {(before - after) / 1024**3:.2f} GB "
-                                        "smaller. The originals are in quarantine and on the external drive")
         else:
-            conn.execute("DELETE FROM ops WHERE id=?", (op,))
-            op = None
-        conn.commit()
+            conn.execute("PRAGMA busy_timeout=1000")  # closing the app must not wait for theirs
+        with contextlib.suppress(*(() if mine else (sqlite3.OperationalError,))):
+            if conn.execute("SELECT 1 FROM moves WHERE op_id=?", (op,)).fetchone():
+                db.set_op_summary(conn, op, f"{n:,} photos and videos replaced by lighter copies, {(before - after) / 1024**3:.2f} GB "
+                                            "smaller. The originals are in quarantine and on the external drive")
+            elif mine:
+                conn.execute("DELETE FROM ops WHERE id=?", (op,))
+                op = None
+            conn.commit()
     if ai is not None:
         with contextlib.suppress(sqlite3.Error):  # it can be linked later, the photos are what counts
             linked = link_ai(conn, ai)
@@ -708,6 +715,9 @@ def undo(conn, settings, op_id, progress=_noop, cancel=None) -> dict:
         _ready(conn)
         return journal.undo(conn, op_id, settings.library_roots, [settings.quarantine_dir], progress, cancel)
     settle(conn, settings)
+    # A day that is sure by now is no guess any more. Another full copy in the library keeps its own
+    conn.execute(f"""DELETE FROM rough_dates WHERE key IN (SELECT was FROM lightened WHERE op_id=? AND state='in')
+                     AND key NOT IN (SELECT {marks.KEY} FROM files)""", (op_id,))
     for t in set(originals.note_tables(conn)) - {"marks"}:  # decided since the swap; marks are always the same for both
         cols = [r["name"] for r in conn.execute(f"PRAGMA table_info({t})")]
         conn.executemany(f"INSERT OR IGNORE INTO {t}({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",

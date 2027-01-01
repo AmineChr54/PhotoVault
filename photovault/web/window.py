@@ -5,7 +5,7 @@ import sys
 import threading
 
 from ..core import config, db, quarantine
-from . import server
+from . import server, titlebar
 
 
 ICON = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))), "icon.ico")
@@ -29,7 +29,8 @@ def main():
             app.warm_previews(stop)
 
     window = webview.create_window("Photo Vault", url, width=1360, height=880, min_size=(760, 520),
-                                   background_color="#111112")
+                                   background_color="#12160a")
+    titlebar.attach(window, app)
     app.pick_folder = lambda: next(iter(window.create_file_dialog(webview.FileDialog.FOLDER) or ()), None)
     window.events.loaded += lambda: None if stop.is_set() else _once(fresh)
     if os.name == "nt":  # an app of its own on the taskbar, not one of Python's windows

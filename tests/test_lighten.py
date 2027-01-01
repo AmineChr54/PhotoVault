@@ -1200,3 +1200,25 @@ def test_stopped_while_another_job_has_the_lock(env, busy, monkeypatch):
     out, _ = busy(stop)
     assert out["status"] == "cancelled" and out["lighter"] == 1 and all(settled) and env.staged() == []
     assert env.undo(out["op"])["restored"] == 1 and all(read(x) == read(env.drive / os.path.basename(x)) for x in p)
+
+
+def test_stopping_does_not_wait_for_the_index_of_another_job(env, busy, monkeypatch):
+    p, cancel, run = [env.add(n) for n in ("a.jpg", "b.jpg")], threading.Event(), lighten.run
+    monkeypatch.setattr(lighten, "run", lambda c, s: run(c, s, cancel=cancel))
+
+    def stop():
+        other = db.connect(env.tmp / "lib.db")
+        other.execute("BEGIN IMMEDIATE")
+        cancel.set()
+        begin = time.monotonic()
+        while out.get("status") is None and time.monotonic() - begin < 8:
+            time.sleep(.05)
+        took.append(time.monotonic() - begin)
+        other.rollback()
+        other.close()
+    out, took = {}, []
+    real = lighten.run
+    monkeypatch.setattr(lighten, "run", lambda c, s: (r := real(c, s), out.update(r))[0])
+    busy(stop)
+    assert out["status"] == "cancelled" and took[0] < 5
+    assert env.undo(out["op"])["restored"] == 1 and all(read(x) == read(env.drive / os.path.basename(x)) for x in p)

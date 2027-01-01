@@ -4,6 +4,11 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 
 ## Unreleased
 ### Added
+- Family and Friends at the top of People (#68). Friends are circles such as school or university: Photo Vault suggests who belongs together, you name them, and a circle shows the photos they are in together. Right click or the ... button on a person renames, joins, hides or adds them to a circle. Faces you cannot name have more answers under "Other", such as "Ask me later" and "These are different people". All of it has Undo.
+- Childhood photos, from Life and Care (#68): Photo Vault finds pictures of old prints and old photos your family sent you. Pick them, say how old you were, and they move to the right time in Life with a rough date ("About 2009"). Only the library remembers it, and Undo brings the old date back. Life no longer fills periods with screenshots, wallpapers and pictures from the web; a button in each period still shows them.
+- Pets, on the People page: add a cat, a dog or another animal, click the right pictures, and the app puts the ones most like them first. "Add to a pet" is also in the More menu of a photo, and search knows the name.
+- The top of the window is now one slim bar (#68): a menu under the logo, search that works from every page, what is running with Stop, and the buttons of Windows. Ctrl+Z undoes the last step.
+- The people in a photo are shown next to it as round faces: one click opens all photos of them, and Back returns to the photo (#68).
 - Faces (#65): Photo Vault learns from every face you name or take out, only on this PC. It finds more of the people you know, takes back matches that look wrong, and asks "Is this them?" about the rest. It also asks when two people may be one.
 - People (#65): select photos of a person and press "Not ..." to move them to somebody else, also under Faces. New answer: "I can't tell from the picture".
 - Family tree (#63), from People: drag people to their place, add parents, partners, children, brothers and sisters, also without photos. Undo takes the last step back.
@@ -32,6 +37,8 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 - In-app Help page (#28): the user guide and a What's new section render inside the app (sidebar > Help, or F1 anywhere). New About dialog (sidebar footer or Help page) with version, GitHub link, privacy note and AI model credits (including InsightFace's non-commercial licence). The first-run notice links to Help. The guide and changelog are bundled into the exe.
 
 ### Changed
+- "Is this them?" (#68): instead of a plain No, say who it really is: one click on one of the three most likely others, or type a name, also a new one.
+- Sorting into folders (#68): a photo with a rough date goes into the folder of the year, not of a month that is only a guess, and a folder with an own name keeps the date of its surely dated photos.
 - Tidy up (#63): the suggestions are still there after closing the app, and the first search shows how far it is. "What the app did" in Care is folded, and Lighter copies has far less text.
 - Life (#63): every chapter shows several small pictures instead of one huge one, and On this day is one row.
 - Feedback (#59): the buttons are easier to see, and notes waiting for Claude are folded up.
@@ -47,6 +54,7 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 - Added docs/USER_GUIDE.md (linked from the README).
 
 ### Fixed
+- Family tree: when two people become partners, one click makes the children of one the children of both, and the line starts in the middle of them. A new child asks with which partner. Somebody unknown can be deleted, and the father's and the mother's families stand side by side instead of running into each other (#68).
 - A selection is never lost any more (#67): not by an error, Escape, a filter or another page, and not by closing Photo Vault. While lighter copies are made, what you do goes first.
 - Pressing Delete right after a photo was opened while the list was reloading could set aside a neighbouring photo (it could be brought back). Such a click now does nothing (#47).
 - Similar photos: an edited copy is no longer preferred over its original (#47).

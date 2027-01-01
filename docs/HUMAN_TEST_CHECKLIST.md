@@ -25,3 +25,13 @@ Things the AI cannot verify. Tick only after trying it yourself on a real machin
 - [ ] New look (#45): on a real library check that scrolling stays smooth, the opening and closing of photos feels right (large photos and videos too), the start page covers are sharp at the screen's scaling, and the shutter icon shows on the desktop and taskbar
 - [ ] Search, map, tidy up, edits (#47): on a real library judge the search results for your own words, check a few places on the map, look through some near-identical series (is the suggested one really the best?), save an edited copy of a phone photo and compare the colours with the preview, and speak a caption
 - [ ] Lighter copies (#49): with a real external drive make lighter copies of a few photos, a motion photo and videos; compare the look, play the videos in the app and in Windows, pull the drive out in the middle, undo, then run a backup and check that the originals on the drive are unchanged
+
+## Title bar, people, pets, childhood photos (#68)
+- [ ] Drag the window by the free part of the top bar, double click it, and drag it to the edge of the screen: it moves, grows and snaps like every other window.
+- [ ] Hold the mouse over the maximise button: the layouts of Windows 11 appear. Minimise, maximise and close work.
+- [ ] Make the window smaller and larger at every edge, also at the top. Move it to a second screen with another scaling, if there is one.
+- [ ] The suggested circles of friends are people who really belong together.
+- [ ] Childhood photos: the first pages really show old pictures. After an age was chosen they stand in the right period of Life, and Undo brings the old date back.
+- [ ] No real photo is missing in a period of Life. "Show other pictures" there shows what was left out.
+- [ ] Pets: after about 20 answers most suggestions are the right animal.
+- [ ] Faces next to a photo: one click opens all photos of that person, Back returns to the photo.

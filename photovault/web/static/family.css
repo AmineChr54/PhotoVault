@@ -33,3 +33,4 @@
 .fam .hint { position: absolute; left: 50%; top: 84px; translate: -50%; z-index: 3; padding: 10px 20px; border-radius: 99px; background: var(--accent); color: var(--on-accent, #1a2010); font-weight: 600; pointer-events: none; white-space: nowrap; } .fam [hidden] { display: none !important; }
 @media (max-width: 860px) { .fam .tray { top: auto; bottom: 92px; left: 12px; right: 12px; width: auto; max-height: 190px; } .fam .tray > p { display: none; } .fam .hint { white-space: normal; width: 80%; text-align: center; } }
 @media (prefers-reduced-motion: reduce) { .fam *, .fam .pop { transition: none !important; animation: none !important; } }
+.fam .pop select.field { width: 100%; margin-top: 10px; border-radius: 12px; }

@@ -38,6 +38,12 @@ CREATE TABLE IF NOT EXISTS face (
 CREATE INDEX IF NOT EXISTS ix_face_hash ON face(hash);
 CREATE INDEX IF NOT EXISTS ix_face_cluster ON face(cluster);
 CREATE INDEX IF NOT EXISTS ix_face_person ON face(person_id);
+-- "ask me later": until (seconds since 1970) nobody is asked about this face
+-- the user said that the two sides of a split are different people
+CREATE TABLE IF NOT EXISTS apart (face_id INTEGER NOT NULL, split INTEGER NOT NULL, side INTEGER NOT NULL, PRIMARY KEY (face_id, split));
+CREATE TRIGGER IF NOT EXISTS apart_goes_with_face AFTER DELETE ON face BEGIN DELETE FROM apart WHERE face_id=OLD.id; END;
+CREATE TABLE IF NOT EXISTS ask_later (face_id INTEGER PRIMARY KEY, until REAL NOT NULL);
+CREATE TRIGGER IF NOT EXISTS ask_later_goes_with_face AFTER DELETE ON face BEGIN DELETE FROM ask_later WHERE face_id=OLD.id; END;
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS tag (
     id INTEGER PRIMARY KEY,

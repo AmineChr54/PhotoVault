@@ -93,6 +93,10 @@ CREATE TABLE IF NOT EXISTS marks (
     date TEXT,
     caption TEXT
 );
+-- Dates the user only knows roughly ("about 2009"). Counts as long as the photo has exactly this date.
+CREATE TABLE IF NOT EXISTS rough_dates (key TEXT NOT NULL, date TEXT NOT NULL, PRIMARY KEY (key, date));
+-- Not from their childhood, the user said (ai/childhood.py).
+CREATE TABLE IF NOT EXISTS not_childhood (key TEXT PRIMARY KEY);
 
 -- Files on external drives, by content (core/lighten.py).
 CREATE TABLE IF NOT EXISTS originals (
