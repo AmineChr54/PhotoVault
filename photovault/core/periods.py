@@ -68,7 +68,7 @@ def on_this_day(conn, today=None, without=frozenset(), no_cover=frozenset(), odd
         if all(r["id"] in odd for r in rows):
             continue
         free = [r for r in rows if not pool or r["id"] not in pool.left_out]
-        if not free:
+        if all(r["id"] in odd for r in free):  # also if there are none
             continue
         # A photo from a camera says more about the day than a screenshot or a forwarded picture.
         good = [r for r in free if r["path"] not in no_cover and r["id"] not in odd] or free

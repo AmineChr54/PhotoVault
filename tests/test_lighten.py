@@ -85,6 +85,10 @@ class Env:
         self.conn.commit()
         return r
 
+    def photos(self):
+        """Photos in the library, for other threads than the test's."""
+        return len(list(self.lib.rglob("*.jpg")))
+
     def staged(self):
         return [n for _, _, f in os.walk(os.path.join(self.s.quarantine_dir, lighten.STAGE)) for n in f]
 
@@ -197,13 +201,18 @@ def test_swap_and_undo(env):
 
 @pytest.fixture
 def busy(env, monkeypatch):
-    """Runs lighter copies in the background, like a long job. during(fn): fn runs while the second file is being made."""
+    """Runs lighter copies in the background, like a long job. during(fn): fn runs while b.jpg is being made, a.jpg is swapped
+    and everything after it was made ahead."""
     monkeypatch.setattr(config, "APP_DIR", env.tmp / "home")
-    real, calls, out, inside = lighter.shrink, [], {}, threading.Event()
+    real, finish, calls, out, inside, first = lighter.shrink, lighten._finish, [], {}, threading.Event(), threading.Event()
+    monkeypatch.setattr(lighten, "_finish", lambda *a: (finish(*a), first.set()))
 
     def slow(path, stage, cancel=None, **kw):
         calls.append(os.path.basename(path))
-        if len(calls) == 2:
+        if calls[-1] == "b.jpg" and calls.count("b.jpg") == 1:
+            assert first.wait(20)
+            while len(env.staged()) < env.photos() - 2:  # all but a and b
+                time.sleep(.01)
             inside.set()
             for _ in range(500):
                 if cancel.is_set():
@@ -254,7 +263,7 @@ def test_the_user_goes_first_while_lighter_copies_are_made(env, busy):
 def test_stopped_file_is_made_again(env, busy):
     p = [env.add(n) for n in ("a.jpg", "b.jpg", "c.jpg")]
     out, calls = busy(lambda: None)
-    assert out["lighter"] == 3 and len(calls) == 4 and calls[1] == calls[2] and out["skipped"] == []
+    assert out["lighter"] == 3 and sorted(calls) == ["a.jpg", "b.jpg", "b.jpg", "c.jpg", "c.jpg"] and out["skipped"] == []
     assert env.undo(out["op"])["restored"] == 3
     assert all(read(x) == read(env.drive / os.path.basename(x)) for x in p)
 
@@ -1222,3 +1231,256 @@ def test_stopping_does_not_wait_for_the_index_of_another_job(env, busy, monkeypa
     busy(stop)
     assert out["status"] == "cancelled" and took[0] < 5
     assert env.undo(out["op"])["restored"] == 1 and all(read(x) == read(env.drive / os.path.basename(x)) for x in p)
+
+
+# ---------- made ahead ----------
+def made_ahead(env, monkeypatch, n, then):
+    """then() runs once, right before the first swap, when the lighter versions of all n files are ready."""
+    real, todo = lighten._swap, [then]
+
+    def swap(*a):
+        if todo:
+            end = time.monotonic() + 30
+            while sum(x.done.is_set() for x in a[-1]._all()) < n - 1 and time.monotonic() < end:
+                time.sleep(.01)
+            assert len(env.staged()) == n
+            todo.pop()()
+        return real(*a)
+    monkeypatch.setattr(lighten, "_swap", swap)
+
+
+def helpers():
+    return [t for t in threading.enumerate() if "_loop" in t.name]
+
+
+@pytest.mark.parametrize("case", ["saved again", "other content", "same size and time", "copied over with the same content"])
+def test_a_photo_changed_after_its_lighter_version_was_made(env, monkeypatch, case):
+    a, b = env.add("a.jpg"), env.add("b.jpg")
+    raw, tried, shrink = read(b), [], lighter.shrink
+    monkeypatch.setattr(lighter, "shrink", lambda p, *x, **k: (tried.append(p), shrink(p, *x, **k))[1])
+    new = {"saved again": raw + b"more", "other content": raw[:-5] + b"12345", "same size and time": raw[:-5] + b"12345"}.get(case, raw)
+
+    def change():
+        with open(b, "wb") as f:
+            f.write(new)
+        # the library's times only count to a hundredth of a second, so this change is not seen by the key
+        os.utime(b, (T, T) if case == "same size and time" else (T, T + .001) if case.startswith("copied") else None)
+    made_ahead(env, monkeypatch, 2, change)
+    r = env.run()
+    if case.startswith("copied"):  # a new file with the right content: made again from what is there now
+        assert r["lighter"] == 2 and tried.count(b) == 2
+    else:
+        assert r["lighter"] == 1 and [p for p, _ in r["skipped"]] == [b] and read(b) == new and tried.count(b) == 1
+    assert env.row(a)["size"] < os.path.getsize(env.drive / "a.jpg") and env.staged() == [] and not helpers()
+
+
+def test_stop_while_several_are_ready(env, monkeypatch):
+    p = [env.add(f"{n}.jpg") for n in "abcd"]
+    stop = threading.Event()
+    made_ahead(env, monkeypatch, 4, stop.set)
+    r = env.run(cancel=stop)
+    assert (r["status"], r["lighter"], r["op"]) == ("cancelled", 0, None) and env.staged() == [] and not helpers()
+    assert all(read(x) == read(env.drive / os.path.basename(x)) for x in p)
+
+
+def test_the_user_goes_first_while_several_are_ready(env, busy):
+    p = [env.add(f"{n}.jpg") for n in "abcdef"]
+    out, calls = busy(lambda: None)  # looks that nothing is staged while the user has the lock
+    assert out["lighter"] == 6 and out["skipped"] == [] and calls.count("a.jpg") == 1 and calls.count("f.jpg") == 2
+    assert env.staged() == [] and not helpers()
+    assert env.undo(out["op"])["restored"] == 6 and all(read(x) == read(env.drive / os.path.basename(x)) for x in p)
+
+
+@pytest.mark.parametrize("error,result", [(ValueError("x"), None), (MemoryError(), None), (OSError(28, "full"), None),
+                                          ("the graphics chip could not encode it", None), ("check failed", None),
+                                          ("would save too little", "would save too little")])
+def test_trouble_while_making_ahead_gets_a_second_try_alone(env, monkeypatch, error, result):
+    """Several at once may be too much for the PC. That must not be remembered as the fault of the file."""
+    for n in "abc":
+        env.add(f"{n}.jpg")
+    real, mine, alone = lighter.shrink, threading.current_thread(), []
+
+    def shrink(path, stage, cancel=None, **kw):
+        if os.path.basename(path) != "b.jpg":
+            return real(path, stage, cancel, **kw)
+        if threading.current_thread() is not mine:
+            with open(stage, "wb") as f:
+                f.write(b"half")
+            if isinstance(error, str):
+                return error
+            raise error
+        alone.append(path)
+        return real(path, stage, cancel, **kw)
+    monkeypatch.setattr(lighter, "shrink", shrink)
+    r = env.run()
+    assert (r["lighter"], r["status"], r["skipped"]) == (2 if result else 3, "ok", [])
+    assert r["kept"] == ({result: 1} if result else {}) and len(alone) == (not result)
+    assert env.staged() == [] and not helpers()
+
+
+def test_an_error_nobody_expected_leaves_nothing(env, monkeypatch):
+    p = [env.add(f"{n}.jpg") for n in "abc"]
+
+    def broken():
+        raise RuntimeError("bug")
+    made_ahead(env, monkeypatch, 3, broken)
+    with pytest.raises(RuntimeError, match="bug"):
+        env.run()
+    assert env.staged() == [] and not helpers() and all(read(x) == read(env.drive / os.path.basename(x)) for x in p)
+
+
+def test_space_for_everything_that_is_made_ahead(env, monkeypatch):
+    p = [env.add(f"{n}.jpg") for n in "abcd"]
+    size, busy, most = max(map(os.path.getsize, p)), [], []
+    real = lighter.shrink
+    lock = threading.Lock()
+
+    def shrink(path, *x, **k):
+        with lock:
+            busy.append(path)
+            most.append(len(busy))
+        time.sleep(.2)
+        r = real(path, *x, **k)
+        with lock:
+            busy.remove(path)
+        return r
+    monkeypatch.setattr(lighter, "shrink", shrink)
+    for space, at_once in ((1.5, 1), (2.5, 2)):
+        most.clear()
+        monkeypatch.setattr(shutil, "disk_usage", lambda d: types.SimpleNamespace(free=lighten.RESERVE + int(space * size)))
+        r = env.run()
+        assert (r["lighter"], r["status"], max(most)) == (4, "ok", at_once)
+        env.undo(r["op"])
+
+
+def test_a_disk_that_fills_up_while_several_are_ready(env, monkeypatch):
+    p = [env.add(f"{n}.jpg") for n in "abc"]
+    made_ahead(env, monkeypatch, 3, lambda: monkeypatch.setattr(shutil, "disk_usage", lambda d: types.SimpleNamespace(free=lighten.RESERVE)))
+    r = env.run()
+    assert r["status"] == "stopped: There is not enough free space on this PC" and r["op"] is None and env.staged() == []
+    assert all(read(x) == read(env.drive / os.path.basename(x)) for x in p) and not helpers()
+
+
+def test_nothing_is_made_in_vain_without_the_drive(env, monkeypatch):
+    for n in "abc":
+        env.add(f"{n}.jpg")
+    plan, made = lighten.plan, []
+    monkeypatch.setattr(lighten, "plan", lambda *a: (plan(*a), os.rename(env.drive, env.tmp / "away"))[0])
+    monkeypatch.setattr(lighter, "shrink", lambda path, *a, **k: made.append(path) or "check failed")
+    r = env.run()
+    assert made == [] and r["lighter"] == 0 and {w for _, w in r["skipped"]} == {"the drive with the original is not connected"}
+
+
+AHEAD = """
+    import os, sys, time
+    from pathlib import Path
+    from tests import test_lighten as t
+    from photovault.core import journal, lighten, originals
+    env = t.Env(Path(sys.argv[1]))
+    originals.disk_of = env.disk
+    real, moves = journal.safe_move, []
+    def move(*a, **k):
+        moves.append(a)
+        if len(moves) == 3:  # the first file is swapped, the second one on its way
+            real(*a, **k)
+            while len(env.staged()) < 5:
+                time.sleep(.01)
+            os._exit(7)
+        return real(*a, **k)
+    journal.safe_move = move
+    env.run()
+"""
+
+
+def test_crash_while_several_are_ready(env):
+    p = [env.add(f"{n}.jpg") for n in "abcdef"]
+    raw = [read(x) for x in p]
+    out = subprocess.run([sys.executable, "-c", textwrap.dedent(AHEAD), str(env.tmp)], capture_output=True, text=True,
+                         cwd=os.path.dirname(os.path.dirname(__file__)))
+    assert out.returncode == 7, out.stderr
+    assert len(env.staged()) == 5
+    r = lighten.settle(env.conn, env.s)
+    assert r["restored"] == 1 and r["problems"] == [] and env.staged() == []
+    assert len(read(p[0])) < len(raw[0]) and [read(x) for x in p[1:]] == raw[1:]
+    assert env.run()["lighter"] == 5 and env.undo(1)["restored"] == 1
+
+
+ORPHAN = """
+    import os, sys, threading, time
+    from photovault.core import lighter
+    threading.Thread(target=lighter._run, args=(["ffmpeg", "-v", "error", "-re", "-f", "lavfi", "-i", "testsrc2=duration=60",
+                     "-y", "-f", "rawvideo", sys.argv[1]],), daemon=True).start()
+    while not os.path.exists(sys.argv[1]):
+        time.sleep(.05)
+    time.sleep(.3)
+    os._exit(7)
+"""
+
+
+@pytest.mark.skipif(os.name != "nt" or not shutil.which("ffmpeg"), reason="needs Windows and ffmpeg")
+def test_ffmpeg_ends_with_the_app(tmp_path):
+    out = tmp_path / "x.raw"
+    assert subprocess.run([sys.executable, "-c", textwrap.dedent(ORPHAN), str(out)],
+                          cwd=os.path.dirname(os.path.dirname(__file__))).returncode == 7
+    end = time.monotonic() + 5
+    while time.monotonic() < end:
+        try:
+            os.remove(out)  # not possible while ffmpeg still writes it
+            return
+        except PermissionError:
+            time.sleep(.1)
+    pytest.fail("ffmpeg is still running")
+
+
+def test_same_result_as_one_after_the_other(tmp_path, monkeypatch):
+    """Photos and videos, one that stays as it is, one without its original, one held open."""
+    monkeypatch.setattr(backup, "RESTORED", str(tmp_path / "_Restored"))
+    got, real = [], lighter.shrink
+
+    def shrink(path, stage, cancel=None, **kw):
+        if not path.endswith(".mp4"):
+            return real(path, stage, cancel, **kw)
+        with open(path, "rb") as f:  # no graphics chip needed: a "video" is half of its content with the marker
+            data = f.read()
+        half = data[:24] + (15008).to_bytes(4, "big") + b"free" + data[32:15032]
+        text = originals.marker_text(hashing.full_hash(path), len(data)).encode()
+        box = (len(text) + 8).to_bytes(4, "big") + b"note" + text
+        box = (len(box) + 8).to_bytes(4, "big") + b"udta" + box
+        with open(stage, "wb") as f:
+            f.write(half + (len(box) + 8).to_bytes(4, "big") + b"moov" + box)
+        originals.seal(stage)
+        return ""
+    monkeypatch.setattr(lighter, "shrink", shrink)
+    (tmp_path / "first").mkdir()
+    (tmp_path / "second").mkdir()
+    first = Env(tmp_path / "first")
+    for i in range(5):
+        first.add(f"Trip/{i}.jpg", mtime=T + i)
+    first.add("small.jpg", size=(64, 48))
+    Image.effect_noise((900, 700), 40).save(first.lib / "flat.jpg", quality=30)
+    shutil.copy2(first.lib / "flat.jpg", first.drive / "flat.jpg")
+    first.add("alone.jpg", on_drive=False)
+    first.add("open.jpg")
+    for i in range(4):
+        v = first.lib / f"{i}.mp4"
+        v.write_bytes(b"\x00\x00\x00\x18ftypisom" + bytes(12) + (30008).to_bytes(4, "big") + b"free" + os.urandom(30000))
+        os.utime(v, (T, T + i))
+        shutil.copy2(v, first.drive / v.name)
+    shutil.copytree(first.lib, tmp_path / "second" / "Library")
+    shutil.copytree(first.drive, tmp_path / "second" / "E")
+    second = Env(tmp_path / "second")
+    for env, at_once in ((first, 1), (second, 6)):
+        for name in ("VIDEOS", "VIDEOS_AHEAD", "PHOTOS", "PHOTOS_AHEAD"):
+            monkeypatch.setattr(lighten, name, at_once)
+        monkeypatch.setattr(originals, "disk_of", env.disk)
+        env.index()
+        with open(env.lib / "open.jpg", "rb"):
+            r = env.run()
+        files = {os.path.relpath(os.path.join(dp, n), env.tmp): (read(os.path.join(dp, n)), os.stat(os.path.join(dp, n)).st_mtime_ns)
+                 for d in (env.lib, env.drive, env.s.quarantine_dir) for dp, _, f in os.walk(d) for n in f}
+        rows = [tuple(x) for x in env.conn.execute("SELECT name, size, mtime, hash, date_taken FROM files ORDER BY path")]
+        light = [tuple(x) for x in env.conn.execute("SELECT key, was, hash, orig_hash, state FROM lightened ORDER BY path")]
+        got.append((files, rows, light, {k: r[k] for k in ("lighter", "before", "after", "kept", "status")},
+                    [(os.path.basename(p), w) for p, w in r["skipped"]]))
+        env.conn.close()
+    assert got[0] == got[1] and got[0][3]["lighter"] >= 9 and got[0][3]["kept"] and got[0][4] == [("open.jpg", "another program is using it")]

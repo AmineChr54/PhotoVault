@@ -472,6 +472,7 @@ def test_this_day_without_the_ones_left_out(lib):
     assert periods.on_this_day(conn, dt.date(2022, 5, 1), pool=periods.pool(conn)) == []
     b = add("2020-05-01 12:00:00", camera=None)
     assert [(d["cover"], d["count"]) for d in periods.on_this_day(conn, dt.date(2022, 5, 1), pool=periods.pool(conn))] == [(b, 2)]
+    assert periods.on_this_day(conn, dt.date(2022, 5, 1), odd={b}, pool=periods.pool(conn, odd={b})) == []  # only a screenshot is left
     wall.bring_back(conn, key)
     assert {periods.on_this_day(conn, dt.date(2022, 5, 1), pool=periods.pool(conn))[0]["cover"] for _ in range(30)} >= {a}
 

@@ -2,7 +2,8 @@
 on another physical disk. That drive is only ever read.
 
 One file at a time, and at every moment a complete file is in the library or one step away from it:
-    1. the lighter version is made in the staging folder (inside the quarantine folder)
+    1. the lighter version is made in the staging folder (inside the quarantine folder). This is the slow part and touches
+       nothing of the user's, so it runs ahead for the next few files, see _Ahead
     2. the original is compared byte for byte with the copy on the drive
     3. marks and other notes are copied for the lighter file, so a hidden photo is hidden from its first moment on
     4. the original moves into quarantine, the lighter file into its place, both as journaled moves of one operation
@@ -13,9 +14,11 @@ import contextlib
 import errno
 import functools
 import os
+import queue
 import re
 import shutil
 import sqlite3
+import threading
 import time
 
 from . import backup, config, dates, db, hashing, joblock, journal, lighter, marks, originals, places, scanner
@@ -25,9 +28,17 @@ from .originals import key_of, stat_of, volume_of
 STAGE = "_Lighter"  # staging folder inside the quarantine folder
 REASON = "lighter copy in its place"
 RESERVE = 300 << 20  # free space that always stays
+# Made at the same time, and how many may be in work or wait for their swap: enough to get over the comparison of a long video,
+# few enough that not much is made again after the user wanted something in between.
+VIDEOS, VIDEOS_AHEAD = 6, 8  # two of them encode (lighter._CHIP), the others are played to the end, which takes 2-3 times as long
+PHOTOS, PHOTOS_AHEAD = 6, 18  # leaves most of the processor to the user
 SKIP_DIRS = {backup.ARCHIVE.lower(), backup.DB_DIR.lower(), "$recycle.bin", "system volume information"}
 # These say something about the PC and not about the file, so they are not remembered
 _PASSING = {"ffmpeg is not installed", "can't be read", "could not be made smaller (MemoryError)"}
+# These are certain from the file alone. Any other reason may come from several being made at once, so that file gets a second
+# try on its own before it is believed.
+_CERTAIN = {"kind of file", "not a JPEG", "unusual colours", "has a rating, keywords or other notes", "no single video track",
+            "has extra tracks", "HDR video", "already small", "would save too little", "ffmpeg is not installed"}
 
 # In the database, so that it also holds when a file is moved back by code that knows nothing about lighter copies.
 # Made new before every job here, so a changed definition arrives in every index.
@@ -343,29 +354,193 @@ class _Stopper:
         return self.asked
 
 
-def _swap(conn, settings, row, op, cancel) -> dict:
-    """One file. Returns {"after": size} or {"why": reason it can't be made smaller}."""
+def _sources(conn, settings, row) -> tuple:
+    """(what the file is like now, its originals on other disks that are there), if it can be swapped at this moment."""
     path, size = row["path"], row["size"]
     st = os.stat(path)
     if os.path.islink(path) or st.st_size != size or key_of(st) != row["key"]:
         raise _Skip("changed since the last look for new photos")
-    here = volume_of(path)
     drives = [d for d in originals.candidates(conn, settings, size, row["hash"]) if (s := stat_of(d)) and s.st_size == size]
     if not drives:
         raise _Skip("the drive with the original is not connected")
     if not any(originals.apart(path, d) for d in drives):
         raise _Skip("the other copy is not certain to be on another disk")
+    return st, drives
+
+
+def _room(path, folder, size, others=0) -> bool:
+    """Is there enough free space to swap this file, while the files being made ahead can grow by `others` bytes?"""
+    need = size if volume_of(folder) == volume_of(path) else 2 * size
+    return all(shutil.disk_usage(d).free >= n + others + RESERVE for d, n in ((folder, need), (os.path.dirname(path), size)))
+
+
+class _Made:
+    """The lighter version of one file, made by another thread. That thread only reads the file and writes `stage`; it knows
+    nothing of the database. Also the `cancel` of its own work."""
+
+    def __init__(self, fid, video, cancel, path=None, size=0, stage=None):
+        self.fid, self.video, self.cancel, self.path, self.size, self.stage = fid, video, cancel, path, size, stage
+        self.was = self.why = self.error = None
+        self.stopped, self.done = False, threading.Event()
+
+    def is_set(self) -> bool:
+        return self.stopped or self.cancel is not None and self.cancel.is_set()
+
+    def make(self) -> None:
+        try:
+            _check(self)
+            st = os.stat(self.path)
+            self.was = st.st_size, st.st_mtime_ns  # before anything is read
+            self.why = lighter.shrink(self.path, self.stage, self, still_only=True)
+        except BaseException as e:  # whatever it was: it is tried again on its own, and then it counts
+            self.error = e
+
+    def take(self, path, st) -> str | None:
+        """Hand over the staged file if it can be used for the file as it is now. From then on it belongs to the caller."""
+        if self.error or self.path != path or self.was != (st.st_size, st.st_mtime_ns) or self.why and self.why not in _CERTAIN:
+            return None
+        stage, self.stage = self.stage, None
+        return stage
+
+    def drop(self) -> None:
+        """Only once `done`. A staged file that was handed over is not ours any more."""
+        if self.stage:
+            with contextlib.suppress(OSError):  # else settle() does it
+                _drop(self.stage)
+            self.stage = None
+
+
+class _Ahead:
+    """Makes the lighter versions of the next few files while another file is swapped. Everything here except _Made.make() runs
+    on the thread of the job. Photos and videos are two queues, because they need different parts of the PC."""
+
+    def __init__(self, conn, settings, op, todo, cancel):
+        self.conn, self.settings, self.cancel = conn, settings, cancel
+        self.folder = os.path.join(settings.quarantine_dir, STAGE, str(op))
+        ext = dict(conn.execute("SELECT id, ext FROM files").fetchall())
+        self.left = {True: collections.deque(), False: collections.deque()}  # by "is it a video?"
+        for fid in todo:
+            self.left[ext.get(fid) in lighter.VIDEO_EXT].append(fid)
+        self.out = {True: [], False: []}  # given to the threads or finished, in order
+        self.news = threading.Event()
+        self.work = {True: queue.SimpleQueue(), False: queue.SimpleQueue()}
+        # Not a ThreadPoolExecutor: Python finishes everything in its queue before the app can close
+        self.threads = [threading.Thread(target=self._loop, args=(self.work[v],), daemon=True)
+                        for v, n in ((True, VIDEOS), (False, PHOTOS)) for _ in range(min(n, len(self.left[v])))]
+        for t in self.threads:
+            t.start()
+
+    def _loop(self, work) -> None:
+        while (x := work.get()) is not None:
+            x.make()
+            x.done.set()
+            self.news.set()
+
+    def _all(self) -> list:
+        return self.out[True] + self.out[False]
+
+    def growing(self) -> int:
+        """Bytes that may still be written. What is finished is in the free space of the disk already."""
+        return sum(x.size for x in self._all() if not x.done.is_set())
+
+    def _fill(self) -> None:
+        for video, most in ((True, VIDEOS_AHEAD), (False, PHOTOS_AHEAD)):
+            left, out = self.left[video], self.out[video]
+            while left and len(out) < most:
+                x = self._start(left[0], video)
+                if x is None:  # no space for one more: first the others have to be done
+                    break
+                left.popleft()
+                out.append(x)
+
+    def _start(self, fid, video):
+        x = _Made(fid, video, self.cancel)
+        row = self.conn.execute(f"SELECT files.*, {marks.KEY} AS key FROM files WHERE id=?", (fid,)).fetchone()
+        try:
+            if row is None:
+                raise _Skip
+            _sources(self.conn, self.settings, row)  # without its drive nothing is made in vain
+            os.makedirs(self.folder, exist_ok=True)
+            if not _room(row["path"], self.folder, row["size"], self.growing()):
+                if self._all():
+                    return None
+                raise _Skip
+        except (_Skip, OSError):  # not made ahead; what is wrong is said when it is its turn
+            x.done.set()
+            return x
+        x.path, x.size = row["path"], row["size"]
+        x.stage = journal.unique_dest(os.path.join(self.folder, f"{fid}{row['ext']}"))
+        self.work[video].put(x)
+        return x
+
+    def next(self, stopper) -> _Made:
+        """The next file whose lighter version is finished. Photos stay in order, a long video does not hold up short ones."""
+        while True:
+            self.news.clear()
+            self._fill()
+            for x in self.out[True] + self.out[False][:1]:
+                if x.done.is_set():
+                    self.out[x.video].remove(x)
+                    return x
+            _check(stopper)
+            self.news.wait(.1)
+
+    def again(self, x) -> None:
+        """This one was interrupted and comes next once more. The others stop too: somebody waits, or it is over."""
+        x.drop()
+        self.clear()
+        self.left[x.video].appendleft(x.fid)
+
+    def quiet(self, stopper) -> None:
+        """Wait until nothing is being made."""
+        for x in self._all():
+            while not x.done.wait(.1):
+                _check(stopper)
+
+    def clear(self) -> None:
+        """Stop everything and delete what was made. The files are made again later."""
+        for x in self._all():
+            x.stopped = True
+        for x in self._all():
+            x.done.wait()
+            x.drop()
+        for video, out in self.out.items():
+            self.left[video].extendleft(x.fid for x in reversed(out))
+            out.clear()
+
+    def close(self) -> None:
+        self.clear()
+        for work in self.work.values():
+            for _ in self.threads:
+                work.put(None)
+        for t in self.threads:
+            t.join()
+
+
+def _swap(conn, settings, row, op, cancel, made, ahead) -> dict:
+    """One file. Returns {"after": size} or {"why": reason it can't be made smaller}. made: its lighter version, if it still fits."""
+    path, size = row["path"], row["size"]
+    st, drives = _sources(conn, settings, row)
     with open(path, "rb"):  # locked by another program? Then say so, before the file is called unsuitable
         pass
     folder = os.path.join(settings.quarantine_dir, STAGE, str(op))
     os.makedirs(folder, exist_ok=True)
-    for d, need in ((folder, size if volume_of(folder) == here else 2 * size), (os.path.dirname(path), size)):
-        if shutil.disk_usage(d).free < need + RESERVE:
+    if not _room(path, folder, size, ahead.growing()):
+        made.drop()
+        ahead.clear()  # what was made ahead must not be the reason
+        if not _room(path, folder, size):
             raise _Stop("There is not enough free space on this PC")
-    stage = journal.unique_dest(os.path.join(folder, f"{row['id']}{row['ext']}"))
+    stage = made.take(path, st) if made.stage else None
+    why = made.why
     r, moved = None, False
     try:
-        why = lighter.shrink(path, stage, cancel, still_only=True)
+        if not stage:
+            made.drop()
+            if _full(made.error):
+                ahead.clear()
+            ahead.quiet(cancel)
+            stage = journal.unique_dest(os.path.join(folder, f"{row['id']}{row['ext']}"))
+            why = lighter.shrink(path, stage, cancel, still_only=True)
         if not why and dates.mp4_created(stage) != dates.mp4_created(path):
             why = "it would lose its date"
         if why:
@@ -389,7 +564,8 @@ def _swap(conn, settings, row, op, cancel) -> dict:
     finally:
         if not moved and os.path.exists(path):  # otherwise settle() has to look at it
             with contextlib.suppress(OSError):
-                _drop(stage)
+                if stage:
+                    _drop(stage)
             conn.rollback()
             if r:
                 _forget(conn, r)
@@ -475,25 +651,33 @@ def run(conn, settings, progress=_noop, cancel=None, ids=None, ai=None) -> dict:
     paths = dict(conn.execute("SELECT id, path FROM files").fetchall())
     stopper = _Stopper(cancel)
     locked_before = joblock.held()
+    ahead = _Ahead(conn, settings, op, todo, cancel)
     try:
-        for i, fid in enumerate(todo, 1):
-            row = None
+        for i in range(1, len(todo) + 1):
+            made = None
             try:
                 while True:  # again, if the user wanted something in the middle of it
                     _check(cancel)
                     conn.commit()
-                    if joblock.give_way(cancel) and conn.execute(
-                            "SELECT 1 FROM ops WHERE id=?1 AND undone=1 UNION ALL SELECT 1 FROM lightened WHERE op_id=?1 AND state='undone'", (op,)).fetchone():
-                        raise _Stop("It was undone in the meantime")
-                    row = conn.execute(f"SELECT files.*, {marks.KEY} AS key FROM files WHERE id=?", (fid,)).fetchone()
-                    if row is None or row["path"] != paths[fid]:  # set aside or moved meanwhile
-                        raise _Skip("it is not there any more")
+                    if joblock.wanted():
+                        ahead.clear()  # nothing of this job is going on while another one has the lock
+                        if joblock.give_way(cancel) and conn.execute(
+                                "SELECT 1 FROM ops WHERE id=?1 AND undone=1 UNION ALL SELECT 1 FROM lightened WHERE op_id=?1 AND state='undone'", (op,)).fetchone():
+                            raise _Stop("It was undone in the meantime")
                     stopper.next = 0.
                     try:
-                        r = _swap(conn, settings, row, op, stopper)
+                        made = ahead.next(stopper)
+                        fid = made.fid
+                        row = conn.execute(f"SELECT files.*, {marks.KEY} AS key FROM files WHERE id=?", (fid,)).fetchone()
+                        if row is None or row["path"] != paths[fid]:  # set aside or moved meanwhile
+                            raise _Skip("it is not there any more")
+                        r = _swap(conn, settings, row, op, stopper, made, ahead)
                         break
                     except InterruptedError:
                         conn.rollback()
+                        if made:
+                            ahead.again(made)
+                            made = None
                 if "why" in r:
                     kept[r["why"]] += 1
                 else:
@@ -511,8 +695,12 @@ def run(conn, settings, progress=_noop, cancel=None, ids=None, ai=None) -> dict:
                 locked = getattr(e, "winerror", None) in (32, 33)
                 skipped.append((paths[fid], "another program is using it" if locked else
                                 "it is not there any more" if isinstance(e, FileNotFoundError) else str(e)))
+            finally:
+                if made:
+                    made.drop()
             progress(i, len(todo), f"Making lighter copies {i:,}/{len(todo):,}")
     finally:
+        ahead.close()
         mine = joblock.held() or not locked_before  # else stopped while another job has the lock: nothing is half done, and theirs is none of our business
         if mine:
             settle(conn, settings)
