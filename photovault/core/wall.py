@@ -30,17 +30,23 @@ OTHER_NAMES = {"usa": "united states", "america": "united states", "uk": "united
 def leave_out(conn, file_id) -> str | None:
     """Never show this picture on Life by itself again. It stays in its period and everywhere else. Returns what bring_back()
     needs, None if it was left out already."""
-    r = conn.execute(f"SELECT {marks.KEY} AS key FROM files WHERE id=?", (int(file_id),)).fetchone()
-    if r is None:
-        raise LookupError("This photo is not there any more")
-    new = conn.execute("INSERT OR IGNORE INTO not_on_wall(key) VALUES (?)", (r["key"],)).rowcount
+    key, = marks._keys(conn, [file_id])  # refuses if a different photo has the same key
+    new = conn.execute("INSERT OR IGNORE INTO not_on_wall(key) VALUES (?)", (key,)).rowcount
     conn.commit()
-    return r["key"] if new else None
+    return key if new else None
 
 
 def bring_back(conn, key) -> None:
-    conn.execute("DELETE FROM not_on_wall WHERE key=?", (str(key),))
+    """Also if there is only a lighter copy of it since then: that one has the note too."""
+    there = {r[0] for r in conn.execute("SELECT key FROM not_on_wall")}
+    conn.executemany("DELETE FROM not_on_wall WHERE key=?", [(k,) for k in marks._follow(conn, str(key), there)])
     conn.commit()
+
+
+def is_still(conn, file_id, key) -> bool:
+    """Is this file the picture that had this key, perhaps as a lighter copy by now?"""
+    r = conn.execute(f"SELECT {marks.KEY} FROM files WHERE id=?", (int(file_id),)).fetchone()
+    return r is not None and r[0] in marks._follow(conn, str(key), {r[0]})
 
 
 # ---------- places
@@ -117,12 +123,12 @@ class Pool:
             gone, dropped, rough = _by_key(cur, "marks", "hidden=1"), _by_key(cur, "not_on_wall"), _by_key(cur, "rough_dates")
             kept = _by_key(cur, "marks", "favorite=1 OR date IS NOT NULL OR COALESCE(caption,'')<>''")  # no longer odd, see junk.LOOKED_AFTER
             rough = {i for i in rough if cur.execute(f"SELECT 1 FROM files WHERE id=? AND {marks.ROUGH}", (i,)).fetchone()}
-        marked = gone, dropped, kept, rough, hidden, {i for p in hidden if (i := self.id_of.get(p))}
+        # By the path of now and by that of the last thorough look: a file may have been moved since, and the AI may know either one.
+        theirs = {r[0] for p in hidden for r in cur.execute("SELECT id FROM files WHERE path=?", (p,))} | {self.id_of[p] for p in hidden if p in self.id_of}
+        marked = gone, dropped, kept, rough, hidden, theirs
         other = [] if rows == self.rows else [r for two in zip(rows, self.rows) if two[0] != two[1] for r in two] \
             if len(rows) == len(self.rows) else set(rows) ^ set(self.rows)
         changed = {int(r.split(" ", 1)[0]) for r in other if r}.union(*(a ^ b for n, (a, b) in enumerate(zip(marked, self.marked)) if n != 4 and a is not b))
-        if hidden is not self.marked[4] and hidden != self.marked[4]:
-            changed |= {i for i in self.day if i not in self.facts}  # new ones, they are not in id_of
         self.rows, self.marked = rows, marked
         if not changed:
             return False
@@ -163,9 +169,14 @@ class Pool:
             self.short = {k: v for k, v in self.short.items() if not any(k[1] <= d <= _end(k[2]) for d in better)}
         return True
 
+    @property
+    def left_out(self) -> set:
+        """Ids of those the user does not want to see on Life."""
+        return self.marked[1]
+
     def _add(self, conn, row, marked):
         i, path, day, size, mtime, kind, src, camera, wide, key = row
-        _, dropped, kept, rough, hidden, _ = marked
+        _, dropped, kept, rough, _, theirs = marked
         fact = self.facts.get(i)
         if fact and fact[:2] != (size, mtime) and not self._same(conn, fact[:2], (size, mtime), key):
             fact = None  # an id can mean another file after a scan
@@ -174,7 +185,7 @@ class Pool:
         if kind == "video":
             self.videos.add(i)
         _, _, score, good, self.face[i], self.place[i], _ = fact or (0, 0, NO_TASTE[1] if camera else 0, False, None, None, "")  # a new one: only if there is nothing else
-        never = kind == "video" or i in self.odd or i in dropped or path in self.without or path in hidden  # by chance
+        never = kind == "video" or i in self.odd or i in dropped or path in self.without or i in theirs  # by chance
         self.day[i], self.time[i], self.wide[i] = day, None if i in rough else self._clock(day), bool(wide)
         self.score[i], self.good[i] = None if never else score, good and not never
 

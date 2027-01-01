@@ -67,8 +67,11 @@ def on_this_day(conn, today=None, without=frozenset(), no_cover=frozenset(), odd
     for day, rows in sorted(days.items(), reverse=True):
         if all(r["id"] in odd for r in rows):
             continue
+        free = [r for r in rows if not pool or r["id"] not in pool.left_out]
+        if not free:
+            continue
         # A photo from a camera says more about the day than a screenshot or a forwarded picture.
-        good = [r for r in rows if r["path"] not in no_cover and r["id"] not in odd] or rows
+        good = [r for r in free if r["path"] not in no_cover and r["id"] not in odd] or free
         best = [r for r in good if r["kind"] == "image" and r["camera"]] or [r for r in good if r["kind"] == "image"] or good
         out.append({"day": day, "years": today.year - int(day[:4]), "count": len(rows), "cover": pool and pool.pick([r["id"] for r in good]) or random.choice(best)["id"]})
     return out

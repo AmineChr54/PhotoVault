@@ -846,10 +846,13 @@ class App:
 
     def wall_show(self, b):
         """Takes wall_hide back. undo: what it returned."""
-        if b["undo"]["key"]:
-            wall.bring_back(self.conn, b["undo"]["key"])
-        if b["undo"]["fixed"]:
-            periods.set_cover(self.conn, int(b["period"]), self._pictured(b))
+        key, fixed = b["undo"]["key"], b["undo"]["fixed"]
+        if fixed and not (key and wall.is_still(self.conn, b["file"], key)):
+            self._pictured(b)  # all of it or nothing
+        if key:
+            wall.bring_back(self.conn, key)
+        if fixed:
+            periods.set_cover(self.conn, int(b["period"]), int(b["file"]))
         return {}
 
     def mark(self, b):

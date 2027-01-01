@@ -435,3 +435,99 @@ def test_page_hides_undoes_and_shows_others(site):  # noqa: F811
     w = ask(f"/api/wall?id={pid}&not={rest[0]}")[1]
     assert w["cover"] == a["id"] and {x["id"] for x in w["pics"]} == set(rest)
     assert ask("/api/wall?id=99")[0].status == 404 and sorted(os.listdir(lib)) == files
+
+
+@pytest.mark.parametrize("known_as", ["new", "old", "both"])
+def test_a_photo_that_was_moved_is_hidden_with_its_person(site, known_as):  # noqa: F811
+    """Moved after the last thorough look, and the AI knows its old path, its new one or both."""
+    ask, app, conn, _ = site
+    _dated(conn)
+    periods.save(conn, "Everything", "2019-01-01", "2019-12-31")
+
+    def life():
+        r = ask("/api/periods")[1]
+        return {x["id"] for p in r["periods"] for x in [{"id": p["cover"]}, *p["pics"], *p["spare"]]}
+    old = conn.execute("SELECT path FROM files WHERE id=1").fetchone()[0]
+    new = os.path.join(os.path.dirname(old), "moved.jpg")
+    assert 1 in life()
+    os.rename(old, new)
+    db.update_path(conn, old, new, [os.path.dirname(old)])
+    conn.commit()
+    assert 1 in life()
+    ai = store.connect()
+    who = ai.execute("INSERT INTO person(name, hidden) VALUES ('Sam', 1)").lastrowid
+    ai.executemany("INSERT INTO seen(path, hash) VALUES (?,'h')", [(p,) for p, k in ((old, "old"), (new, "new")) if known_as in (k, "both")])
+    ai.execute("INSERT INTO face(hash, emb, person_id) VALUES ('h', x'00', ?)", (who,))
+    ai.commit()
+    assert all(1 not in life() for _ in range(5))
+    ai.execute("UPDATE person SET hidden=0")
+    ai.commit()
+    assert 1 in life()
+
+
+def test_this_day_without_the_ones_left_out(lib):
+    conn, add = lib
+    a = add("2020-05-01 10:00:00")
+    key = wall.leave_out(conn, a)
+    assert periods.on_this_day(conn, dt.date(2022, 5, 1), pool=periods.pool(conn)) == []
+    b = add("2020-05-01 12:00:00", camera=None)
+    assert [(d["cover"], d["count"]) for d in periods.on_this_day(conn, dt.date(2022, 5, 1), pool=periods.pool(conn))] == [(b, 2)]
+    wall.bring_back(conn, key)
+    assert {periods.on_this_day(conn, dt.date(2022, 5, 1), pool=periods.pool(conn))[0]["cover"] for _ in range(30)} >= {a}
+
+
+def _lighter(conn, i):
+    """As core/lighten.py leaves it: another size and time, the note is there for both."""
+    was, size, mtime = conn.execute(f"SELECT {marks.KEY}, size, mtime FROM files WHERE id=?", (i,)).fetchone()
+    conn.execute("UPDATE files SET size=size/3, mtime=mtime+5 WHERE id=?", (i,))
+    key = conn.execute(f"SELECT {marks.KEY} FROM files WHERE id=?", (i,)).fetchone()[0]
+    cols = {"key": key, "was": was, "orig_size": size, "orig_mtime": mtime, "state": "in"}
+    for c in conn.execute("PRAGMA table_info(lightened)").fetchall():
+        if c["notnull"] and c["dflt_value"] is None and not c["pk"]:
+            cols.setdefault(c["name"], 0 if c["type"] in ("INTEGER", "REAL") else "")
+    conn.execute(f"INSERT INTO lightened({','.join(cols)}) VALUES ({','.join('?' * len(cols))})", tuple(cols.values()))
+    conn.execute("INSERT OR IGNORE INTO not_on_wall SELECT ? WHERE EXISTS (SELECT 1 FROM not_on_wall WHERE key=?)", (key, was))
+    conn.commit()
+
+
+def test_undo_of_left_out_after_it_became_a_lighter_copy(site):  # noqa: F811
+    ask, app, conn, _ = site
+    _dated(conn)
+    periods.save(conn, "Everything", "2019-01-01", "2019-12-31")
+    pid = conn.execute("SELECT id FROM periods").fetchone()[0]
+    ask("/api/cover", "POST", {"period": pid, "file": 1})
+    v = ask("/api/periods")[1]["periods"][0]["v"]
+    undo = ask("/api/wall_hide", "POST", {"period": pid, "file": 1, "v": v, "shown": []})[1]["undo"]
+    assert undo["fixed"]
+    _lighter(conn, 1)
+    assert conn.execute("SELECT COUNT(*) FROM not_on_wall").fetchone()[0] == 2
+    assert ask("/api/wall_show", "POST", {"period": pid, "file": 1, "v": v, "undo": undo})[0].status == 200
+    assert conn.execute("SELECT COUNT(*) FROM not_on_wall").fetchone()[0] == 0
+    assert conn.execute("SELECT cover FROM periods").fetchone()[0] == 1
+
+
+def test_undo_of_left_out_does_all_or_nothing(site):  # noqa: F811
+    ask, app, conn, _ = site
+    _dated(conn)
+    periods.save(conn, "Everything", "2019-01-01", "2019-12-31")
+    pid = conn.execute("SELECT id FROM periods").fetchone()[0]
+    ask("/api/cover", "POST", {"period": pid, "file": 1})
+    v = ask("/api/periods")[1]["periods"][0]["v"]
+    undo = ask("/api/wall_hide", "POST", {"period": pid, "file": 1, "v": v, "shown": []})[1]["undo"]
+    conn.execute("UPDATE files SET size=size+1, mtime=mtime+9 WHERE id=1")  # another file has this id now
+    conn.commit()
+    assert ask("/api/wall_show", "POST", {"period": pid, "file": 1, "v": v, "undo": undo})[0].status != 200
+    assert conn.execute("SELECT COUNT(*) FROM not_on_wall").fetchone()[0] == 1
+    assert conn.execute("SELECT cover FROM periods").fetchone()[0] is None
+
+
+def test_two_different_photos_with_one_key_are_not_left_out_together(lib, tmp_path):
+    conn, add = lib
+    for i, text in ((add(day(0)), b"one"), (add(day(1)), b"two")):
+        p = tmp_path / f"{i}.jpg"
+        p.write_bytes(text)
+        conn.execute("UPDATE files SET path=?, size=3, mtime=7 WHERE id=?", (str(p), i))
+    conn.commit()
+    with pytest.raises(ValueError):
+        wall.leave_out(conn, 1)
+    assert conn.execute("SELECT COUNT(*) FROM not_on_wall").fetchone()[0] == 0
