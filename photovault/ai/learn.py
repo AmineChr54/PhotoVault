@@ -247,6 +247,8 @@ def questions(conn, pid=None, limit=30) -> list:
 def _others(conn, asked, n=3) -> dict:
     """asked: {face: the person it is asked about}. {face: [{"person", "name", "face": theirs that looks most like it}]}: who
     else looks like it, without those who were ruled out or are in that photo already."""
+    if not asked:
+        return {}
     try:
         import numpy as np
     except ImportError:
