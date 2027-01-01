@@ -69,6 +69,12 @@ def set_date(conn, ids, date: str, shift: bool = False, rough: bool = False) -> 
     distance to it, which is what a camera with a wrong clock needs; photos without a real date are left out then.
     A date without a time keeps each photo's own time of day. rough: the user only knows about when it was. All get this
     day, one second after the other in the order they have now, behind those already put there."""
+    n = _set_date(conn, ids, date, shift, rough)
+    conn.commit()
+    return n
+
+
+def _set_date(conn, ids, date, shift=False, rough=False) -> int:
     target = _parse(date)
     rows = [conn.execute("SELECT id, date_taken, date_src FROM files WHERE id=?", (int(i),)).fetchone() for i in ids]
     if None in rows:
@@ -99,7 +105,6 @@ def set_date(conn, ids, date: str, shift: bool = False, rough: bool = False) -> 
     if rough:
         conn.executemany("INSERT INTO rough_dates(key, date) SELECT key, date FROM marks WHERE key=?", [(k,) for k in dict.fromkeys(keys)])
     apply_dates(conn)
-    conn.commit()
     return len(rows)
 
 
@@ -116,29 +121,71 @@ def dates_of(conn, ids) -> list:
             for r in conn.execute(f"SELECT path, date_taken, date_src, {KEY} AS k, {ROUGH} AS rough FROM files") if r["k"] in keys]
 
 
-def put_back(conn, was, now) -> int:
-    """Undo of set_date. was, now: dates_of() before and after it. A photo that got yet another date since then keeps that.
-    Returns how many photos have their old date again."""
-    set_, own = {x["key"]: x["own"] for x in now}, dict(conn.execute("SELECT key, date FROM marks").fetchall())
-    back = {}
-    for x in was:
-        if x["key"] in set_ and own.get(x["key"]) == set_[x["key"]]:
-            back.setdefault(x["key"], {})[x["path"]] = x
-    for k, files in back.items():
-        x = next(iter(files.values()))
-        conn.execute("UPDATE marks SET date=? WHERE key=?", (x["own"], k))
-        conn.execute("DELETE FROM rough_dates WHERE key=?", (k,))
-        if x["rough"]:
-            conn.execute("INSERT INTO rough_dates(key, date) VALUES (?,?)", (k, x["taken"]))
-    new = []
-    for r in conn.execute(f"SELECT id, path, {KEY} AS k FROM files").fetchall():
-        if r["k"] in back:  # renamed since then: its key still tells which one it was
-            x = back[r["k"]].get(r["path"]) or next(iter(back[r["k"]].values()))
-            new.append((x["taken"], x["src"], r["id"]))
-    conn.executemany("UPDATE files SET date_taken=?, date_src=? WHERE id=?", new)
-    apply_dates(conn)
+def set_rough(conn, ids, day: str) -> tuple:
+    """set_date(rough=True), and what put_back() needs: (was, now). In one step, so that nobody else's change gets into it."""
     conn.commit()
-    return len(back)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        was = dates_of(conn, ids)
+        _set_date(conn, ids, day, rough=True)
+        now = dates_of(conn, ids)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    return was, now
+
+
+def _follow(conn, key, here) -> str:
+    """The key this photo has now: it is another one once there is only a lighter copy of it, or its original came back."""
+    seen, todo = {key}, [key]
+    while todo:
+        k = todo.pop(0)
+        if k in here:
+            return k
+        new = {r[0] for r in conn.execute("SELECT key FROM lightened WHERE was=?1 UNION SELECT was FROM lightened WHERE key=?1", (k,))} - seen
+        seen |= new
+        todo += sorted(new)
+    return key
+
+
+def put_back(conn, was, now) -> int:
+    """Undo of set_rough. was, now: dates_of() before and after it. A photo that got yet another date since then keeps that,
+    also if it is the same day, which is then no longer a guess. Returns how many photos have their old date again. If there
+    are none, nothing was changed."""
+    conn.commit()
+    conn.execute("BEGIN IMMEDIATE")  # nobody sets a date between looking and writing
+    try:
+        here = {r[0] for r in conn.execute(f"SELECT {KEY} FROM files")}
+        own = dict(conn.execute("SELECT key, date FROM marks").fetchall())
+        rough = {tuple(r) for r in conn.execute("SELECT key, date FROM rough_dates")}
+        cur = {k: _follow(conn, k, here) for k in {x["key"] for x in was}}
+        same = {x["key"] for x in now if (k := cur.get(x["key"])) and own.get(k) == x["own"] and ((k, x["own"]) in rough) == bool(x["rough"])}
+        back = {}
+        for x in was:
+            if x["key"] in same:
+                back.setdefault(cur[x["key"]], {})[x["path"]] = x
+        for k, files in back.items():
+            x = next(iter(files.values()))
+            conn.execute("UPDATE marks SET date=? WHERE key=?", (x["own"], k))
+            conn.executemany("DELETE FROM rough_dates WHERE key=?", [(k,), (x["key"],)])
+            if x["rough"]:
+                conn.execute("INSERT INTO rough_dates(key, date) VALUES (?,?)", (k, x["taken"]))
+        new = []
+        for r in conn.execute(f"SELECT id, path, {KEY} AS k FROM files").fetchall():
+            if r["k"] in back:  # renamed since then: its key still tells which one it was
+                x = back[r["k"]].get(r["path"]) or next(iter(back[r["k"]].values()))
+                new.append((x["taken"], x["src"], r["id"]))
+        if not new:  # set aside, for example: this can be done once they are back
+            conn.rollback()
+            return 0
+        conn.executemany("UPDATE files SET date_taken=?, date_src=? WHERE id=?", new)
+        apply_dates(conn)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    return len(new)
 
 
 def adopt(conn) -> None:

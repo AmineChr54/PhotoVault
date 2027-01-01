@@ -112,7 +112,7 @@ def no_memories(conn, faces) -> tuple:
     stranger's photo. That can only be told for the time before the user had a camera: later it may be from a friend.
     faces: {path: "known", "some" or "none"}. A path that is missing was not searched for faces yet."""
     rows = [r for r in conn.execute(f"""SELECT id, path, root, rel, camera, date_taken, date_src, {LOOKED_AFTER} AS kept FROM files
-                                        WHERE kind='image' AND date_taken IS NOT NULL AND date_src<>'mtime'""") if not r["kept"]]
+                                        WHERE kind='image' AND date_taken IS NOT NULL AND date_src<>'mtime'""")]
     shots = {}
     for r in rows:
         if r["camera"]:  # one photo of somebody the user knows is enough
@@ -124,6 +124,8 @@ def no_memories(conn, faces) -> tuple:
     scans = sum(r["id"] in early and not r["camera"] and r["date_src"] == "exif" and faces.get(r["path"]) != "none" for r in rows) >= OWN
     odd = set()
     for r in rows:
+        if r["kept"]:  # it still counted above: a favourite must not change what the others are
+            continue
         face, place = faces.get(r["path"]), _place(r["root"], r["rel"])
         sent = not r["camera"] and shared(r["rel"])
         if face == "known" or r["camera"] in own or sent and face != "none":

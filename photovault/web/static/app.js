@@ -580,7 +580,7 @@ const draw = {
         o.undone ? h("span", { class: "dim" }, "Undone") : o.undoable ? h("button", { class: "btn", onclick: () => confirmUndo(o) }, "Undo") : null))))));
   },
 };
-const noPhotos = p => h("div", { class: "none" }, h("p", {}, "No photos from this time yet."), ...(p.childhood ? [h("p", { class: "dim" }, "Old prints and pictures your family sent you are often filed under a much later date."), h("button", { class: "main-btn", onclick: () => go("childhood") }, "Find childhood photos")] : []));
+const noPhotos = p => h("div", { class: "none" }, h("p", {}, "No photos from this time yet."), p.others?.length ? h("p", { class: "dim" }, `${count(p.others.length, "picture looks", "pictures look")} like a screenshot, a wallpaper or something from the web.`, view.period ? "" : " ", view.period ? "" : h("button", { class: "btn", onclick: () => go("periods", p.id) }, "Look at them")) : "", ...(p.childhood ? [h("p", { class: "dim" }, "Old prints and pictures your family sent you are often filed under a much later date."), h("button", { class: "main-btn", onclick: () => go("childhood") }, "Find childhood photos")] : []));
 const learned = r => `Learned from your answers. ${[r.named && `${count(r.named, "more face has", "more faces have")} a name`, r.forgotten && `${count(r.forgotten, "wrong looking one", "wrong looking ones")} taken out`].filter(Boolean).join(", ") || "Nothing new for now"}.`;
 function confirmUndo(o) {
   dialog.replaceChildren(h("h1", {}, "Undo this?"), h("p", {}, o.summary), h("p", { class: "dim" }, "The files go back to where they were."),

@@ -154,10 +154,11 @@ def remembered(conn, rows, work, progress=_noop, cancel=None, faces=None, text="
 
 # ---------- finding series ----------
 def _candidates(conn) -> list:
-    """Photos with another one close in time, oldest first. A time of exactly midnight means only the day is known."""
+    """Photos with another one close in time, oldest first. A time of exactly midnight means only the day is known,
+    and rough dates stand one second apart without having been taken like that."""
     rows = conn.execute(f"""SELECT id, path, name, size, hash, dhash, date_taken, COALESCE(width * height, 0) AS pixels,
                                    {marks.KEY} AS key, {marks.KEY} IN (SELECT key FROM marks WHERE favorite=1) AS favorite
-                            FROM files WHERE {periods.DATED} AND kind='image' AND size>0
+                            FROM files WHERE {periods.DATED} AND NOT {marks.ROUGH} AND kind='image' AND size>0
                             AND date_taken NOT LIKE '%00:00:00' ORDER BY date_taken, id""").fetchall()
     same = {}
     for r in rows:

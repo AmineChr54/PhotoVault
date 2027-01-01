@@ -3,7 +3,7 @@ import collections
 import os
 import re
 
-from . import db, journal
+from . import db, journal, marks
 
 JUNK_DIRS = {".thumbnails", ".globaltrash", ".trash", ".trashed", ".cache", ".tmp", "cache"}
 JUNK_FILES = {".nomedia"}
@@ -72,13 +72,15 @@ def _raw_destination(row, top) -> str:
         return os.path.join("Audio Recordings", year if dated else NO_DATE, row["name"])
     if not dated:
         return os.path.join(LIFE, NO_DATE, _safe_name(top), _inner(rel))
+    if row["rough"]:  # the month is only a guess
+        return os.path.join(LIFE, year, row["name"])
     return os.path.join(LIFE, year, ym, row["name"])
 
 
 def build_plan(conn, settings, progress=_noop, cancel=None) -> dict:
     org = os.path.normcase(os.path.abspath(settings.organized_root)) + os.sep
     inbox = os.path.normcase(os.path.abspath(settings.inbox)) + os.sep
-    rows = conn.execute("SELECT * FROM files ORDER BY path").fetchall()
+    rows = conn.execute(f"SELECT files.*, {marks.ROUGH} AS rough FROM files ORDER BY path").fetchall()
 
     candidates = []
     skipped_junk = skipped_rule = 0
@@ -106,7 +108,9 @@ def build_plan(conn, settings, progress=_noop, cancel=None) -> dict:
             continue
         base = None
         if cat == "curated":
-            dated = [m["date_taken"] for m in members if _dated(m) and m["kind"] in ("image", "video")] \
+            sure = [m for m in members if _dated(m) and m["kind"] in ("image", "video")]
+            sure, guess = [m for m in sure if not m["rough"]] or sure, all(m["rough"] for m in sure)
+            dated = [m["date_taken"] for m in sure] \
                 or [m["date_taken"] for m in members if m["date_taken"]]
             year_counts = collections.Counter(d[:4] for d in dated)
             name = _safe_name(top)
@@ -114,7 +118,7 @@ def build_plan(conn, settings, progress=_noop, cancel=None) -> dict:
             if main_year and n >= EVENT_YEAR_SHARE * len(dated):
                 in_year = sorted(d for d in dated if d.startswith(main_year))
                 median = in_year[len(in_year) // 2]
-                base = os.path.join(LIFE, main_year, f"{median[:7]} {name}")
+                base = os.path.join(LIFE, main_year, f"{median[:4 if sure and guess else 7]} {name}")
             else:
                 base = os.path.join("Collections", name)
         elif cat.startswith("gaming:"):

@@ -1,6 +1,7 @@
 """Childhood photos: what is offered, rough dates and their undo, and what periods show. Made-up pictures and vectors only."""
 import datetime as dt
 import os
+import sqlite3
 import struct
 import time
 
@@ -8,9 +9,10 @@ import pytest
 from PIL import Image
 
 from photovault.ai import childhood, store
-from photovault.core import config, db, edits, junk, marks, periods, scanner
+from photovault.core import bestshot, config, db, edits, junk, marks, organize, periods, scanner
 from photovault.web.search import Encoder, Vectors
 
+from .test_lighten import env, photo  # noqa: F401
 from .test_web import _ids, site  # noqa: F401
 
 DAY = dt.date(2024, 6, 1)
@@ -267,6 +269,136 @@ def test_rough_dates_survive_a_rescan_a_rename_and_an_edit(tmp_path):
 
 
 # ---------- periods ----------
+def dates(env):  # noqa: F811
+    return [tuple(r) for r in env.conn.execute(f"SELECT name, date_taken, date_src, {marks.ROUGH} FROM files ORDER BY name")]
+
+
+@pytest.mark.parametrize("by_hand", [False, True])
+@pytest.mark.parametrize("lighter_first", [False, True])
+def test_undo_finds_the_photo_after_it_was_made_lighter_or_got_its_original_back(env, by_hand, lighter_first):  # noqa: F811
+    i = env.row(env.add("a.jpg"))["id"]
+    if by_hand:
+        marks.set_date(env.conn, [i], "2019-02-03 04:05:06")
+    before = dates(env)
+    op = env.run()["op"] if lighter_first else None
+    undo = marks.set_rough(env.conn, [i], "2005-11-14")
+    assert dates(env)[0][1:] == ("2005-11-14 00:00:00", "manual", 1)
+    if lighter_first:
+        env.undo(op)
+    else:
+        op = env.run()["op"]
+        assert op
+    assert dates(env)[0][3] == 1
+    assert marks.put_back(env.conn, *undo) == 1 and dates(env) == before
+    env.index()
+    assert dates(env) == before
+    if not lighter_first:
+        env.undo(op)
+        env.index()
+        assert dates(env) == before
+
+
+def test_undo_keeps_a_day_that_was_confirmed_by_hand(lib):
+    conn, _, add = lib
+    a, b = add("x/a.jpg"), add("x/b.jpg")
+    before = state(conn)
+    undo = marks.set_rough(conn, [a, b], "2005-11-14")
+    marks.set_date(conn, [a], "2005-11-14")  # the same day, and now it is sure
+    sure = state(conn)[0]
+    assert sure[3] == 0
+    assert marks.put_back(conn, *undo) == 1 and state(conn) == [sure, before[1]]
+
+
+def test_undo_says_if_there_was_nothing_to_undo_and_works_once_the_photos_are_back(lib):
+    conn, _, add = lib
+    a = add("x/a.jpg")
+    before, row = state(conn), tuple(conn.execute("SELECT * FROM files").fetchone())
+    undo = marks.set_rough(conn, [a], "2005-11-14")
+    conn.execute("DELETE FROM files")  # set aside
+    conn.commit()
+    assert marks.put_back(conn, *undo) == 0 and not conn.in_transaction
+    conn.execute(f"INSERT INTO files VALUES ({','.join('?' * len(row))})", row)
+    marks.apply_dates(conn)
+    conn.commit()
+    assert state(conn)[0][3] == 1
+    assert marks.put_back(conn, *undo) == 1 and state(conn) == before
+
+
+def test_nobody_sets_a_date_between_looking_and_writing(tmp_path, lib, monkeypatch):
+    conn, _, add = lib
+    a = add("x/a.jpg")
+    before, other, real, late = state(conn), db.connect(tmp_path / "library.db"), marks._follow, []
+    other.execute("PRAGMA busy_timeout=50")
+
+    def follow(*args):
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            marks.set_date(other, [a], "2010-10-10")
+        other.rollback()
+        late.append(1)
+        return real(*args)
+    monkeypatch.setattr(marks, "_follow", follow)
+    undo = marks.set_rough(conn, [a], "2005-11-14")
+    assert marks.put_back(conn, *undo) == 1 and late == [1] and state(conn) == before
+    monkeypatch.setattr(marks, "_set_date", lambda *a, **k: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        marks.set_rough(conn, [a], "2005-11-14")
+    assert not conn.in_transaction and state(conn) == before
+    other.close()
+
+
+def test_rough_dates_are_no_burst(tmp_path):
+    s = config.Settings(library_roots=[str(tmp_path / "L")], organized_root=str(tmp_path / "O"), quarantine_dir=str(tmp_path / "Q"))
+    (tmp_path / "L").mkdir()
+    for i in range(4):
+        Image.linear_gradient("L").resize((400 + i, 300)).save(tmp_path / "L" / f"p{i}.jpg")
+        os.utime(tmp_path / "L" / f"p{i}.jpg", (1.5e9 + i * 9e6,) * 2)
+    conn = db.connect(tmp_path / "l.db")
+    scanner.scan(s, conn=conn)
+    ids = [r[0] for r in conn.execute("SELECT id FROM files")]
+    marks.set_rough(conn, ids, "2005-07-02")
+    assert bestshot._candidates(conn) == []
+    marks.set_date(conn, ids, "2005-07-02 10:00:00")  # the same with a real time
+    assert len(bestshot._candidates(conn)) == 4
+    conn.close()
+
+
+def test_sorting_into_folders_takes_only_the_year_of_a_rough_date(tmp_path):
+    lib, org = tmp_path / "L", tmp_path / "O"  # noqa: F811
+    s = config.Settings(library_roots=[str(lib)], organized_root=str(org), quarantine_dir=str(tmp_path / "Q"))
+    s.category_for = lambda top: "curated" if top == "Lisbon trip" else "raw"
+    for n in range(5):
+        photo(str(lib / "DCIM" / f"p{n}.jpg"), date=None, mtime=1.6e9 + n)
+        photo(str(lib / "Lisbon trip" / f"t{n}.jpg"), date=f"2022:07:0{n + 1} 10:00:00", mtime=1.61e9 + n)
+    conn = db.connect(tmp_path / "l.db")
+    scanner.scan(s, conn=conn)
+
+    def ids(like):
+        return [r[0] for r in conn.execute("SELECT id FROM files WHERE name LIKE ? ORDER BY name", (like,))]
+
+    def folders():
+        return {os.path.relpath(os.path.dirname(x["dst"]), org).replace(os.sep, "/") for x in organize.build_plan(conn, s)["items"]}
+    assert folders() == {"Life/_No date/DCIM", "Life/2022/2022-07 Lisbon trip"}
+    marks.set_rough(conn, ids("p%"), "2005-07-02")
+    marks.set_rough(conn, ids("t%")[:4], "2005-07-02")  # the one with a real date says where the folder goes
+    assert folders() == {"Life/2005", "Life/2022/2022-07 Lisbon trip"}
+    marks.set_rough(conn, ids("t%"), "2005-07-02")
+    assert folders() == {"Life/2005", "Life/2005/2005 Lisbon trip"}
+    conn.close()
+
+
+def test_a_favourite_does_not_change_what_the_others_are(lib):
+    conn, ai, add = lib
+    old = [add(f"Cam/{i}.jpg", date=f"2005-07-{i + 1:02} 10:00:00", camera="Old Cam", face="") for i in range(junk.OWN)]
+    for i in range(junk.OWN):
+        add(f"DCIM/{i}.jpg", date=f"2016-12-{i + 1:02} 10:00:00", face="")
+    before = junk.no_memories(conn, childhood.faces(ai))
+    assert before == (set(), "2005-07-01")
+    marks.mark(conn, old[:1], favorite=True)
+    assert junk.no_memories(conn, childhood.faces(ai)) == before
+    marks.set_rough(conn, old[1:3], "2004-07-01")
+    assert junk.no_memories(conn, childhood.faces(ai)) == before
+
+
 def test_web_pictures_do_not_fill_the_time_before_the_first_camera(lib):
     conn, ai, add = lib
     for i in range(junk.OWN):
@@ -344,7 +476,7 @@ def test_page_dates_leaves_out_and_undoes(site):  # noqa: F811
     assert ask(f"/api/item?id={a}")[1]["rough"] is True
     t = ask("/api/timeline")[1]
     assert {i for i, x in zip(t["id"], t["rough"]) if x} == {a, b}
-    assert post("undo_childhood", undo=done["undo"])[1] == {"count": 2} and state(conn) == before
+    assert post("undo_childhood", undo=done["undo"])[1] == {"count": 2, "of": 2} and state(conn) == before
     assert post("undo_childhood", undo=done["undo"])[0].status == 400
     no = post("not_childhood", ids=[a])[1]
     assert a not in ask("/api/childhood")[1]["ids"]

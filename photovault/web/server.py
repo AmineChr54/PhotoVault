@@ -782,10 +782,9 @@ class App:
         """{"age": number in childhood.AGES} or {"year"}."""
         ids = [r["id"] for r in self._chosen(b)]
         day = childhood.day_for(childhood.birth(self.conn), b.get("age"), b.get("year"))
-        was = marks.dates_of(self.conn, ids)
-        marks.set_date(self.conn, ids, day.isoformat(), rough=True)
+        was, now = marks.set_rough(self.conn, ids, day.isoformat())
         return {"count": len(ids), "ids": ids, "year": day.year, "period": periods.at(self.conn, day.isoformat()),
-                "undo": self._keep_undo(("date", was, marks.dates_of(self.conn, ids)))}
+                "undo": self._keep_undo(("date", was, now))}
 
     def not_childhood(self, b):
         ids = [r["id"] for r in self._chosen(b)]
@@ -801,8 +800,9 @@ class App:
         if not what:
             raise LookupError("This can't be undone any more")
         n = marks.put_back(self.conn, *what[1:]) if what[0] == "date" else childhood.bring_back(self.conn, what[1])
-        self.redated.pop(b["undo"], None)
-        return {"count": n}
+        if n or what[0] != "date":
+            self.redated.pop(b["undo"], None)
+        return {"count": n, "of": len(what[1])}
 
     def set_aside(self, b):
         rows, asked = self._chosen(b), {int(i) for i in b["ids"]}
