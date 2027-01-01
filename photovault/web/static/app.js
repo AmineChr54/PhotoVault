@@ -4,7 +4,7 @@ const main = $("#main"), tools = $("#tools"), viewer = $("#viewer"), dialog = $(
 const PAGES = { periods: ["Life", "life"], photos: ["Photos", "photos"], search: ["Search", "search"], map: ["Map", "pin"], people: ["People", "people"], care: ["Care", "care"] };
 const TOP = 74;  // the logo and the tools float over this much of the page
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-let lib = null, periodList = [], filter = { kind: "", camera: "" }, view = null;
+let lib = null, periodList = [], covers = {}, filter = { kind: "", camera: "" }, view = null;
 
 /* ---------- helpers ---------- */
 function h(tag, props = {}, ...kids) {
@@ -356,7 +356,7 @@ function showItem() {
       shown.pos > 0 && ico("prev", "Previous", () => step(-1), { class: "ico side prev" }), shown.pos < shown.tl.items.length - 1 && ico("next", "Next", () => step(1), { class: "ico side next" })),
     h("div", { class: "bar" }, ico("back", "Back", leaveViewer), title, shown.fav, ico("date", "Change date", () => changeDate(sel)), flag("hidden", "show", "hide", "Show again", "Hide"),
       video ? "" : ico("edit", "Edit", act(() => editPhoto(ix, sel))), ico("aside", "Set aside", () => setAside(sel)), ico("talk", "Feedback about this photo", act(() => writeFeedback(sel))), shown.info, ico("more", "More", null, { popovertarget: "more" }),
-      h("div", { id: "more", popover: "auto" }, view?.period && item("Use as cover", async () => { await api("cover", { period: view.period, file: id }); toast("Cover changed"); }),
+      h("div", { id: "more", popover: "auto" }, view?.period && item("Use as cover", async () => { await api("cover", { period: view.period, file: id }); toast("This picture stays the cover"); }),
         item("Open in another app", () => api("reveal", { id, open: true })), item("Show in folder", () => api("reveal", { id })))), panel);
   if (!video) zoomable(box, viewer.querySelector(".stage")); fit(); wake();
   const next = shown.tl.items[shown.pos + 1];
@@ -413,10 +413,12 @@ const draw = {
   async periods(id) {
     const home = view, d = await api("periods"); if (view !== home) return;
     const today = d.today.slice(0, 12); periodList = d.periods;
+    if (!id) covers = Object.fromEntries(periodList.map(p => [p.id, p]));
     if (id) {
       const p = periodList.find(p => p.id === +id); if (!p) return go("periods");
       view.period = p.id; await load(); if (view !== home) return;
-      const end = p.last_day || "9999";
+      const end = p.last_day || "9999", was = covers[p.id], at = was && !p.fixed ? lib.id.indexOf(was.cover) : -1;
+      if (at >= 0 && lib.v[at] === was.v && !lib.hidden[at]) { p.cover = was.cover; p.v = was.v; }  // opens with the picture that was clicked
       return showTimeline(all().filter(i => lib.day[i] && lib.day[i] >= p.first_day && lib.day[i] <= end), p.name, span(p), p.cover && { id: p.cover, v: p.v });
     }
     const over = (name, sub) => h("div", { class: "over" }, h("b", {}, name), h("span", {}, sub));
@@ -448,19 +450,19 @@ const draw = {
       const want = new Set(p.files);
       const mine = all().filter(i => want.has(lib.id[i])), days = mine.map(i => lib.day[i]).filter(Boolean), c = mine.find(i => !lib.hidden[i] && lib.day[i]) ?? mine[0];
       showTimeline(mine, p.name, days.length ? `${monthName(days.at(-1))} – ${monthName(days[0])}` : "In these photos", c !== undefined && { id: lib.id[c], v: lib.v[c] });
-      tools.prepend(h("button", { class: "btn", onclick: () => renamePerson(p) }, "Rename"),
+      tools.prepend(h("button", { class: "btn", onclick: () => renamePerson(p) }, "Names"),
         h("button", { class: "btn", onclick: act(async () => { await api("hide_person", { id: p.id, hidden: !p.hidden }); toast(p.hidden ? `${p.name} is back` : `${p.name} is hidden. The photos stay.`); go("people"); }) }, p.hidden ? "Show again" : "Hide"));
       return;
     }
     const d = await api("people"); if (view !== home) return;
-    const names = h("datalist", { id: "names" }, ...d.people.map(p => h("option", { value: p.name })));
+    const names = h("datalist", { id: "names" }, ...d.people.flatMap(p => [h("option", { value: p.name }), ...p.also.map(n => h("option", { value: n, label: `${n} (${p.name})` }))]));
     const face = f => h("div", { class: "round" }, f && h("img", { src: `/face/${f}`, alt: "", onerror: e => e.target.remove() }));
     const group = g => {
       const box = h("form", { class: "group" }), input = h("input", { class: "field", placeholder: "Name", "aria-label": `Name for this group of ${g.size} faces`, list: "names", autocomplete: "off" });
       const done = text => { const next = box.nextElementSibling?.querySelector("input"); box.remove(); next?.focus(); toast(text); if (!main.querySelector(".group")) route(); };
       box.append(h("div", { class: "strip" }, ...g.faces.slice(0, 4).map(face)), h("div", { class: "line" }, input,
         h("button", { class: "btn" }, "Save"), h("button", { type: "button", class: "btn", onclick: act(async () => { await api("hide_group", { cluster: g.cluster }); done("Hidden. You can bring them back below."); }) }, "Hide")));
-      box.onsubmit = act(async e => { e.preventDefault(); const name = input.value.trim(); await api("name_group", { cluster: g.cluster, name }); done(`${name}: ${count(g.size, "face", "faces")} saved`); });
+      box.onsubmit = act(async e => { e.preventDefault(); const r = await api("name_group", { cluster: g.cluster, name: input.value.trim() }); done(`${r.name}: ${count(g.size, "face", "faces")} saved`); });
       return box;
     };
     const card = p => h("button", { class: "person", onclick: () => go("people", p.id) }, face(p.face), h("b", {}, p.name), h("span", { class: "dim" }, count(p.photos, "photo", "photos")));
@@ -505,10 +507,11 @@ function memories(days) {  // this day in earlier years, one after the other
   show(0); return box;
 }
 function renamePerson(p) {
-  const input = h("input", { class: "field", value: p.name, required: true });
-  const form = h("form", {}, h("h1", {}, "Rename"), h("label", {}, h("span", {}, "Use an existing name to join two people into one"), input),
+  const input = h("input", { class: "field", value: p.name, required: true }), also = h("input", { class: "field", value: p.also.join(", "), placeholder: "Nickname, last name", autocomplete: "off" });
+  const form = h("form", {}, h("h1", {}, "Names"), h("label", {}, h("span", {}, "Name"), input), h("label", {}, h("span", {}, "Also called, with commas in between"), also),
+    h("p", { class: "dim" }, "Search understands all of them. To join two people into one, type the name of the other one above."),
     h("div", { class: "end" }, h("button", { type: "button", class: "btn", onclick: () => dialog.close() }, "Cancel"), h("button", { class: "main-btn" }, "Save")));
-  form.onsubmit = act(async e => { e.preventDefault(); const r = await api("rename_person", { id: p.id, name: input.value }); dialog.close(); go("people", r.id); });
+  form.onsubmit = act(async e => { e.preventDefault(); const r = await api("rename_person", { id: p.id, name: input.value, also: also.value.split(/[,;]/) }); dialog.close(); go("people", r.id); });
   dialog.replaceChildren(form); dialog.showModal();
 }
 function confirmUndo(o) {
@@ -520,10 +523,11 @@ function editPeriod(p) {
   const f = (label, el) => h("label", {}, h("span", {}, label), el);
   const name = h("input", { class: "field", required: true, value: p?.name }), a = h("input", { class: "field", type: "date", required: true, value: p?.first_day }), b = h("input", { class: "field", type: "date", value: p?.last_day });
   const kind = h("select", {}, h("option", { value: "chapter" }, "Chapter of my life"), h("option", { value: "trip" }, "Trip")); kind.value = p?.kind || "chapter";
-  const form = h("form", {}, h("h1", {}, p ? "Edit period" : "New period"), f("Name", name), h("div", { class: "two" }, f("First day", a), f("Last day (empty: still going)", b)), f("Kind", kind),
+  const change = p?.fixed && h("input", { type: "checkbox" });
+  const form = h("form", {}, h("h1", {}, p ? "Edit period" : "New period"), f("Name", name), h("div", { class: "two" }, f("First day", a), f("Last day (empty: still going)", b)), f("Kind", kind), change && h("label", { class: "tick" }, change, h("span", {}, "A different picture each time again")),
     h("div", { class: "end" }, p && h("button", { type: "button", class: "btn left", onclick: act(async () => { await api("remove_period", { id: p.id }); dialog.close(); toast("Period removed. Its photos are untouched."); go("periods"); }) }, "Remove period"),
       h("button", { type: "button", class: "btn", onclick: () => dialog.close() }, "Cancel"), h("button", { class: "main-btn" }, "Save")));
-  form.onsubmit = act(async e => { e.preventDefault(); await api("save_period", { id: p?.id, name: name.value, first_day: a.value, last_day: b.value || null, kind: kind.value }); dialog.close(); go("periods"); });
+  form.onsubmit = act(async e => { e.preventDefault(); await api("save_period", { id: p?.id, name: name.value, first_day: a.value, last_day: b.value || null, kind: kind.value }); if (change?.checked) await api("cover", { period: p.id, file: null }); dialog.close(); go("periods"); });
   dialog.replaceChildren(form); dialog.showModal();
 }
 /* ---------- feedback: text, pasted screenshots, a voice message; stays on this PC ---------- */

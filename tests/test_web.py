@@ -85,6 +85,44 @@ def test_removing_a_period_keeps_photos(site):
     assert periods.listing(conn) == [] and len(os.listdir(lib)) == 4
 
 
+def test_covers_change_until_one_is_chosen(site):
+    ask, app, conn, lib = site
+    pid = periods.save(conn, "Everything", "2000-01-01")
+    conn.execute("UPDATE files SET kind='image', camera='Cam', date_src='exif', date_taken='2019-07-0' || id || ' 10:00:00'")
+    conn.commit()
+    ids = {r["id"]: r["path"] for r in conn.execute("SELECT id, path FROM files")}
+    odd, hidden, chat = list(ids)[:3]
+    conn.execute("UPDATE files SET camera=NULL WHERE id=?", (chat,))
+    marks.mark(conn, [hidden], hidden=True)
+
+    def seen(**kw):
+        return {periods.listing(conn, **kw)[0]["cover"] for _ in range(60)}
+    assert seen() == set(ids) - {hidden, chat}
+    assert seen(without={ids[odd]}) == set(ids) - {hidden, chat, odd}
+    assert periods.listing(conn, without={ids[odd]})[0]["count"] == len(ids) - 1  # it only is no cover
+    assert seen(without=set(ids.values())) == {None}
+    assert ask("/api/cover", "POST", {"period": pid, "file": chat})[0].status == 200
+    assert seen() == {chat} and periods.listing(conn)[0]["fixed"]
+    ask("/api/cover", "POST", {"period": pid, "file": None})
+    assert len(seen()) > 1 and not periods.listing(conn)[0]["fixed"]
+    periods.set_cover(conn, pid, hidden)
+    assert hidden not in seen()
+
+
+def test_hidden_people_and_papers_are_no_covers(faces):
+    ask, ai, conn = faces
+    periods.save(conn, "Everything", "2000-01-01")
+    conn.execute("UPDATE files SET kind='image', camera='Cam', date_src='exif', date_taken='2019-07-01 10:00:00' WHERE name IN ('a.jpg','b.jpg','c.jpg')")
+    conn.execute("UPDATE files SET date_src='mtime' WHERE name NOT IN ('a.jpg','b.jpg','c.jpg')")
+    conn.commit()
+    ids = {r["name"]: r["id"] for r in conn.execute("SELECT id, name FROM files")}
+    ask("/api/hide_group", "POST", {"cluster": 2})
+    ai.execute("INSERT INTO tag(id,name,kind) VALUES (1,'receipt','thing')")
+    ai.execute("INSERT INTO photo_tag(hash,tag_id) VALUES ('ha',1)")
+    ai.commit()
+    assert {ask("/api/periods")[1]["periods"][0]["cover"] for _ in range(20)} == {ids["b.jpg"]}
+
+
 # ---------- access ----------
 def test_server_refuses_strangers(site):
     ask, app, *_ = site
@@ -173,7 +211,7 @@ def test_name_a_group_and_find_the_photos(faces):
     ask, ai, conn = faces
     d = ask("/api/people")[1]
     assert [g["cluster"] for g in d["groups"]] == [1, 2] and d["scanned"] == 3 and d["photos"] == 4
-    assert ask("/api/name_group", "POST", {"cluster": 1, "name": " Sam "})[1] == {"faces": 8}
+    assert ask("/api/name_group", "POST", {"cluster": 1, "name": " Sam "})[1] == {"faces": 8, "name": "Sam"}
     d = ask("/api/people")[1]
     assert [(p["name"], p["photos"]) for p in d["people"]] == [("Sam", 2)] and len(d["groups"]) == 1
     got = ask(f"/api/person?id={d['people'][0]['id']}")[1]["files"]
@@ -202,6 +240,50 @@ def test_rename_to_an_existing_name_joins_people(faces):
     pid = {p["name"]: p["id"] for p in ask("/api/people")[1]["people"]}
     assert ask("/api/rename_person", "POST", {"id": pid["Samuel"], "name": "sam"})[1]["id"] == pid["Sam"]
     assert [(p["name"], p["photos"]) for p in ask("/api/people")[1]["people"]] == [("Sam", 3)]
+
+
+def test_other_names(faces):
+    ask, ai, conn = faces
+    ask("/api/name_group", "POST", {"cluster": 1, "name": "Samuel Stone"})
+    pid = ask("/api/people")[1]["people"][0]["id"]
+
+    def rename(who, name, *also):
+        return ask("/api/rename_person", "POST", {"id": who, "name": name, "also": list(also)})
+    assert rename(pid, "Samuel Stone", " Sammy", "sammy", "", "samuel stone", "Uncle  S")[0].status == 200
+    assert ask(f"/api/person?id={pid}")[1]["also"] == ["Sammy", "Uncle S"] == ask("/api/people")[1]["people"][0]["also"]
+    for text in ("Samuel Stone", "sammy", "uncle s", "samuel", "Stone"):
+        assert len(ask(f"/api/search?q={text.replace(' ', '%20')}")[1]["ids"]) == 2, text
+    # another group under the nickname is the same person
+    assert ask("/api/name_group", "POST", {"cluster": 2, "name": "SAMMY"})[1] == {"faces": 4, "name": "Samuel Stone"}
+    assert [(p["id"], p["photos"]) for p in ask("/api/people")[1]["people"]] == [(pid, 3)]
+    assert rename(pid, "Sammy", "Samuel")[1] == {"id": pid}  # the nickname becomes the name
+    assert ask(f"/api/person?id={pid}")[1]["also"] == ["Samuel"]
+    ask("/api/rename_person", "POST", {"id": pid, "name": "Sam"})  # without a list they stay
+    assert ask(f"/api/person?id={pid}")[1]["also"] == ["Samuel"]
+    assert ask("/api/rename_person", "POST", {"id": pid, "name": "Sam", "also": "x"})[0].status == 400
+
+
+def test_two_people_with_the_same_first_name(faces):
+    from photovault.ai import people
+    ask, ai, conn = faces
+    ask("/api/name_group", "POST", {"cluster": 1, "name": "Sam Stone"})
+    ask("/api/name_group", "POST", {"cluster": 2, "name": "Sam Lake"})
+    a, b = (people.find_person(ai, n) for n in ("Sam Stone", "Sam Lake"))
+    found = lambda text: len(ask("/api/search?q=" + text.replace(" ", "%20"))[1]["ids"])  # noqa: E731
+    assert (found("sam"), found("sam stone"), found("lake")) == (3, 2, 1)
+    assert people.find_person(ai, "Sam") is None  # a first name alone never joins two people
+    for p in (a, b):
+        people.set_also_called(ai, p, ["Boss"])
+    assert found("boss") == 3 and ask("/api/name_group", "POST", {"cluster": 9, "name": "boss"})[0].status == 400
+    assert people.parse_query(ai, "boss at the lake") == (["Sam Lake"], "boss at the")
+    people.set_also_called(ai, b, ["Sam"])
+    assert found("sam") == 1  # somebody's own name goes before a part of another one
+    people.set_hidden(ai, b, True)
+    assert found("lake") == 0 and found("sam") == 2
+    people.set_hidden(ai, b, False)
+    people.merge_persons(ai, b, a)
+    assert people.also_called(ai, a) == ["Boss", "Sam Lake", "Sam"] and found("sam lake") == 3
+    assert ai.execute("SELECT COUNT(*) FROM alias WHERE person_id=?", (b,)).fetchone()[0] == 0
 
 
 # ---------- jobs, undo, two windows ----------

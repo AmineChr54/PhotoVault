@@ -4,6 +4,8 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 
 ## Unreleased
 ### Added
+- Other names for people (#52): give a person nicknames or a last name under People, Names. Search understands all of them, and also the first or last name alone. Typing a nickname for a new face group adds it to the same person.
+- Life shows different pictures each time you open it (#52). "Use as cover" keeps one, and Edit period goes back to changing ones. Photos of hidden people, receipts and documents are not picked.
 - Phone (#35): Care, Phone gets new photos and videos from an Android phone over USB. Every file is compared with the phone by checksum, originals go to the external drives you chose, this PC gets lighter copies, and screenshots and the like can be left out. Afterwards you can make room on the phone: only files whose original was just read again on a drive are offered, and they go to the phone's trash after you confirm.
 - Lighter copies (#49): replace photos and videos on this PC with smaller versions, only after the original on an external drive has been compared byte for byte. The replaced files wait in quarantine and Undo brings them back. Names, faces, favourites, captions and dates stay. The backup never replaces an original with a lighter copy, and an original only leaves the quarantine after another one on a different disk has been compared. Update every installed copy of Photo Vault before using this: older versions do not know these rules.
 - Search (#47): type what you remember, such as a person, a place, a time ("last summer", "May 2023") or what is in the picture. Everything runs on this PC. `/` or Ctrl+F opens it. Finding by what a picture shows needs the AI features.

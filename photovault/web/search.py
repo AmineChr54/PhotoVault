@@ -19,7 +19,7 @@ import time
 import unicodedata
 from statistics import NormalDist
 
-from ..ai import store, vocab
+from ..ai import people, store, vocab
 from ..core.marks import KEY
 from ..core.organize import SCREEN
 
@@ -527,7 +527,7 @@ class Search:
     def search(self, conn, ai, text, today=None) -> dict:
         """{"ids", "understood", "rest", "semantic", "pending"}: best first with free text, else newest first. semantic: what
         the pictures show was compared too. pending: not yet, but asking again in a moment will include it."""
-        names = [(r["name"], r["id"]) for r in ai.execute("SELECT id, name FROM person WHERE hidden=0")] if ai else []
+        names = people.called(ai) if ai else []
         lib = self._library(conn, ai)
         q = parse(text, [n for n, _ in names], conn.execute("SELECT name, first_day, last_day FROM periods").fetchall(), lib.places, today)
         pick = lib.filter(q)
