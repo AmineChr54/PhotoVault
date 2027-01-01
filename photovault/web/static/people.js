@@ -47,7 +47,7 @@ function everyone() {  // names to choose from
 }
 function somebodyElse(p, sel) {  // the selected photos show somebody else than this person
   const name = h("input", { class: "field", placeholder: "Name", "aria-label": "Name", list: "everyone", autocomplete: "off" }), n = sel.ids.length;
-  const send = act(async more => { const r = await api("move_faces", { ...sel, id: p.id, ...more }); dialog.close(); clearPicks(); saved(moved(r), r, () => go("people", p.id)); if (view.person?.id === p.id) await route(); });
+  const send = act(async more => { const r = await api("move_faces", { ...sel, id: p.id, ...more }); dialog.close(); unpick(sel.ids); saved(moved(r), r, () => go("people", p.id)); if (view.person?.id === p.id) await route(); });
   const form = h("form", {}, h("h1", {}, n > 1 ? "Who is this instead?" : "Who is it instead?"), h("p", { class: "dim" }, `${count(n, "photo is", "photos are")} taken from ${p.name}. Leave the name empty to be asked later.`), everyone(), name,
     h("div", { class: "end" }, h("button", { type: "button", class: "btn", onclick: () => dialog.close() }, "Cancel"),
       h("button", { type: "button", class: "btn", "aria-haspopup": "menu", onclick: e => menu(e.currentTarget, nameless({ say: kind => send(asBody(kind)) })) }, "Other"), h("button", { class: "main-btn" }, "Save")));

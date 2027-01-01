@@ -80,7 +80,7 @@ draw.ask = async id => {
     else if (k === "n") say(false); else if (k === " ") { e.preventDefault(); say(null); } else if (k === "backspace") undo(); };
   await show();
 };
-addEventListener("keydown", e => { if (view?.keys && !dialog.open && viewer.hidden && !e.repeat && !e.ctrlKey && !e.altKey && !e.metaKey && !/INPUT|TEXTAREA|SELECT/.test(e.target.tagName) && !(e.key === " " && e.target.tagName === "BUTTON")) view.keys(e); });
+addEventListener("keydown", e => { if (view?.keys && !dialog.open && !$(".menu") && viewer.hidden && !e.repeat && !e.ctrlKey && !e.altKey && !e.metaKey && !/INPUT|TEXTAREA|SELECT/.test(e.target.tagName) && !(e.key === " " && e.target.tagName === "BUTTON")) view.keys(e); });
 draw.family = async () => {
   const box = h("div", { id: "family" }); main.replaceChildren(box); tools.replaceChildren(h("button", { class: "btn", onclick: () => go("people") }, "All people"));
   view.map = new FamilyTree(box, { api, toast, onOpen: id => go("people", id) });

@@ -261,6 +261,7 @@ function dragPick(tl, tile, e) {
   pickFrom = from; update();
 }
 function clearPicks() { picked.clear(); pickFrom = -1; drawPicks(); }
+function unpick(ids) { ids.forEach(i => picked.delete(i)); pickFrom = -1; drawPicks(); }  // done with these. What else is selected stays: they can be one photo that was opened from the selection
 function dropPicks() {  // by Escape or Cancel: one key must not throw away long work
   const was = [...picked], v = lib.version; clearPicks();
   if (was.length > 3) toast(`Selection of ${num(was.length)} cleared`, "Undo", act(() => pickAgain(was, v)));
@@ -290,13 +291,13 @@ function drawPicks() {
     b("heart", fav ? "Not a favourite" : "Favourite", () => setMark(sel, "favorite", !fav)), b(hid ? "show" : "hide", hid ? "Show again" : "Hide", () => setMark(sel, "hidden", !hid)),
     b("date", "Change date", () => changeDate(sel)), b("copy", "Copy to folder", async () => { const r = await api("copy_to", sel); if (!r.cancelled) poll(); }),
     view.person ? b("people", `Not ${view.person.name}`, () => somebodyElse(view.person, sel)) : "", view.pet ? b("people", view.pet.no ? `This is ${view.pet.name}` : `Not ${view.pet.name}`, () => petPicks(view.pet, sel)) : "",
-    b("aside", "Set aside", () => setAside(sel)), view.keep ? b("heart", "Keep, don't suggest", async () => { await api("keep", sel); view.forget(ids); clearPicks(); view.redraw(); }) : "", b("close", "Cancel", dropPicks));
+    b("aside", "Set aside", () => setAside(sel)), view.keep ? b("heart", "Keep, don't suggest", async () => { await api("keep", sel); view.forget(ids); unpick(ids); view.redraw(); }) : "", b("close", "Cancel", dropPicks));
 }
 let changes = 0;  // what the page changed by itself: a list that was asked for before that is out of date
 async function setMark(sel, key, on, quiet) {  // shown at once, taken back if it could not be saved
   const ids = [...sel.ids], mine = lib, at = new Map(lib.id.map((id, i) => [id, i])), was = ids.map(id => lib[key][at.get(id)]);
   const put = value => { changes++; ids.forEach((id, n) => { if (at.has(id)) mine[key][at.get(id)] = value(n); }); if (lib === mine) view.redraw?.(); };
-  clearPicks(); put(() => on ? 1 : 0);
+  unpick(ids); put(() => on ? 1 : 0);
   let done = ids;
   try {
     const r = await api("mark", { ids, lib: sel.lib, [key]: on }), ok = new Set(r.ids); done = ids.filter(i => ok.has(i));
@@ -317,7 +318,7 @@ async function finished() {  // what was just started next to the long jobs; its
 }
 async function putAside(sel, suggested) {  // they leave the page at once, the files follow in the background
   const show = (ids, back) => { changes++; lib.gone ??= new Set(); ids.forEach(i => back ? lib.gone.delete(i) : lib.gone.add(i)); view.redraw?.(); };
-  asides.push({ ids: [...sel.ids], lib: sel.lib, suggested, page: view.picks }); clearPicks(); show(sel.ids);
+  asides.push({ ids: [...sel.ids], lib: sel.lib, suggested, page: view.picks }); unpick(sel.ids); show(sel.ids);
   if (asides.length > 1) return;
   const ops = []; let moved = 0, skipped = 0;
   try {
@@ -352,7 +353,7 @@ function changeDate(sel) {
   const day = h("input", { class: "field", type: "date", required: true, value: days[0] }), shift = h("input", { type: "radio", name: "how", checked: many }), same = h("input", { type: "radio", name: "how", checked: !many });
   const save = async body => {
     const r = await api("set_date", { ...sel, ...body }); dialog.close();
-    if (!body.date) { closeViewer(); clearPicks(); return poll(); }
+    if (!body.date) { closeViewer(); unpick(ids); return poll(); }
     toast(`Date changed for ${count(r.count, "item", "items")}` + (r.left ? `. ${num(r.left)} without a date left as they were.` : "")); changes++; await sync();
   };
   const form = h("form", {}, h("h1", {}, "Change date"), h("label", {}, h("span", {}, many ? "The earliest one was taken on" : "Taken on"), day),
@@ -366,7 +367,7 @@ function changeDate(sel) {
 function setAside(sel) {  // a few go at once, with Undo; many, and whole suggestions, only after a question
   const ids = sel.ids, suggested = view.page === "tidy", on = new Set(view.tl?.ids || ids), unseen = ids.filter(i => !on.has(i)).length; if (ids.length <= 20 && !unseen && view.fresh) return act(putAside)(sel, suggested);
   dialog.replaceChildren(h("h1", {}, `Set aside ${count(ids.length, "item", "items")}?`), unseen ? h("p", { class: "warn" }, `${count(unseen, "of them is", "of them are")} not shown with this filter.`) : "", h("p", {}, "They leave your library and wait in quarantine. Nothing is deleted, and Undo in Care brings them back."),
-    h("div", { class: "end" }, h("button", { class: "btn", onclick: () => dialog.close() }, "Cancel"), h("button", { class: "main-btn", onclick: act(async () => { dialog.close(); if (view.fresh) return putAside(sel, suggested); const here = view; await api("set_aside", { ...sel, suggested }); const r = await finished(); here.busy = false; closeViewer(); clearPicks(); toast(outcome({ result: r })); if (view === here) await reload(); }) }, "Set aside")));
+    h("div", { class: "end" }, h("button", { class: "btn", onclick: () => dialog.close() }, "Cancel"), h("button", { class: "main-btn", onclick: act(async () => { dialog.close(); if (view.fresh) return putAside(sel, suggested); const here = view; await api("set_aside", { ...sel, suggested }); const r = await finished(); here.busy = false; closeViewer(); unpick(ids); toast(outcome({ result: r })); if (view === here) await reload(); }) }, "Set aside")));
   dialog.showModal();
 }
 function drawZoom() {
@@ -383,7 +384,7 @@ main.addEventListener("wheel", e => {
   if (Math.abs(wheel) >= 40) { view.tl.zoomTo(zoom - Math.sign(wheel), e); wheel = 0; }
 }, { passive: false });
 addEventListener("keydown", e => {
-  if (!viewer.hidden || dialog.open || !view?.tl || /INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return;
+  if (!viewer.hidden || dialog.open || $(".menu") || !view?.tl || /INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return;
   if (e.key === "Escape" && picked.size) dropPicks();
   else if (e.ctrlKey && e.key === "a") { e.preventDefault(); view.tl.items.forEach(i => picked.add(lib.id[i])); drawPicks(); }
   else if (e.key === "+" || e.key === "=" || e.key === "-") { e.preventDefault(); view.tl.zoomTo(zoom + (e.key === "-" ? -1 : 1)); }
@@ -472,7 +473,7 @@ function showItem() {
 }
 function sideFaces(rail, faces, done) {  // everybody in the photo next to it: one click shows all photos of them
   const known = new Map(), rest = []; for (const f of faces) if (f.person && f.name && !f.hidden && !f.kind) known.has(f.person) || known.set(f.person, f); else if (!f.person && !f.kind) rest.push(f);
-  const named = [...known.values()], list = [...named, ...rest], most = Math.min(list.length, Math.max(2, Math.min(5, named.length + 2))), one = f => h("button", { title: f.person ? `All photos of ${f.name}` : "Who is this?", class: f.person ? null : "new", onclick: () => { if (!f.person) return whoIs(f, done); history.replaceState({ photo: lib.id[shown.tl.items[shown.pos]] }, ""); go("people", f.person); } },
+  const named = [...known.values()], list = [...named, ...rest], most = Math.min(list.length, Math.max(2, Math.min(5, named.length + 2))), one = f => h("button", { title: f.person ? `All photos of ${f.name}` : "Who is this?", class: f.person ? null : "new", onclick: () => { if (!f.person) return whoIs(f, done); if (location.hash === `#people/${f.person}`) return closeViewer(); history.replaceState({ photo: lib.id[shown.tl.items[shown.pos]] }, ""); go("people", f.person); } },
     h("span", { class: "round" }, h("img", { src: `/face/${f.id}`, alt: "", draggable: "false", onerror: e => e.target.remove() })), h("span", {}, f.name || "Who?"));
   rail.replaceChildren(...list.slice(0, most).map(one), ...(list.length > most ? [h("button", { title: "All faces in this photo", onclick: () => { if (!details) shown.info.click(); } }, h("span", { class: "round" }, `+${list.length - most}`), h("span", {}, "more"))] : []));
 }
@@ -709,13 +710,13 @@ main.addEventListener("scroll", () => { if (!view?.tl) where("Photo Vault"); }, 
 let lifeScroll = 0;  // coming back from a chapter lands where you left
 function go(page, id) { const to = "#" + page + (id ? "/" + id : ""); if (location.hash === to) route(); else location.hash = to; }
 async function route() {
+  const photo = history.state?.photo; if (photo) history.replaceState(null, "");  // back from a person: to the photo you came from
   const [page, id] = (location.hash.slice(1) || "periods").split(/\/(.*)/), name = draw[page] ? page : "periods";
   if (view?.page === "periods" && !view.period) lifeScroll = main.scrollTop;
   closeViewer(); savePicks(); view?.leave?.(); if (view) view.picks = null; if (picked.size) clearPicks(); view?.tl?.destroy(); view?.map?.destroy(); view = { page: name, restore: lifeScroll };
   tools.replaceChildren(); newPage(name);
   main.scrollTop = 0; $("#size").hidden = true; tabs(PAGES[name] ? name : { spot: "map", tidy: "care", light: "care", phone: "care", family: "people", friends: "people", pets: "people", ask: "people" }[name] || "periods");
   try { await draw[name](id); } catch (e) { main.replaceChildren(h("div", { class: "page" }, h("p", {}, e.message))); }
-  const photo = history.state?.photo, pos = photo && view.tl ? view.tl.items.findIndex(ix => lib.id[ix] === photo) : -1;  // back from a person: to the photo you came from
-  if (photo) history.replaceState(null, ""); if (pos >= 0) { view.tl.scrollToItem(pos); openViewer(view.tl, pos); }
+  const pos = photo && view.tl ? view.tl.items.findIndex(ix => lib.id[ix] === photo) : -1; if (pos >= 0) { view.tl.scrollToItem(pos); openViewer(view.tl, pos); }
 }
 addEventListener("hashchange", route);  // more.js draws the first page

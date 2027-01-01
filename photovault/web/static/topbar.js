@@ -31,8 +31,11 @@ function showJob(j, how) {  // the same button stays while the text changes, so 
 /* ---------- undo the last step: what this page can take back by itself, else the last thing the app did with files ---------- */
 const steps = []; let toastStep = null, undoing = false;
 function didStep(fn, told) {  // gives back the function for the button in the message
-  const s = { at: Date.now() / 1000, page: location.hash, lib: lib?.version }; s.run = () => { const i = steps.indexOf(s); if (i >= 0) steps.splice(i, 1); return fn(); };
+  const s = { fn, at: Date.now() / 1000, page: location.hash, lib: lib?.version }; s.run = () => { const i = steps.indexOf(s); if (i >= 0) steps.splice(i, 1); return fn(); };
   steps.push(s); if (steps.length > 30) steps.shift(); if (told) toastStep = s; return s.run;
+}
+function forget(fn) {  // taken back with another button: not a second time
+  const i = steps.findIndex(s => s.fn === fn); if (i < 0) return; if (steps[i] === toastStep) $("#toast").hidden = true; steps.splice(i, 1);
 }
 const undoLast = act(async () => {
   if (undoing || dialog.open || viewer.classList.contains("editing")) return;
@@ -44,6 +47,7 @@ const undoLast = act(async () => {
     while (steps.length && steps.at(-1) !== said && (steps.at(-1).page !== location.hash || steps.at(-1).lib !== lib?.version)) steps.pop();  // the list is another one now: these could hit other photos
     const s = steps.at(-1); if (s && s === said) { $("#toast").hidden = true; return await s.run(); }
     const op = (await api("care")).ops.find(o => o.undoable && !o.undone);
+    const t = view?.page === "childhood" && taken.at(-1); if (t && (!s || t.at > s.at) && (!op || t.at >= op.ts)) return await t();  // kept by the page itself, for every list
     if (s && (!op || s.at >= op.ts)) { await s.run(); return $("#toast").hidden && toast("Undone"); }
     if (op) confirmUndo(op); else toast("Nothing to undo");
   } finally { undoing = false; }

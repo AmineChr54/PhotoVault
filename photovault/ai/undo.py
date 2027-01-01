@@ -11,7 +11,7 @@ from . import circles, family, learn
 STRICT = {"person": ("name", "hidden", "kind"), "alias": ("person_id", "name"), "family": ("a", "b", "kind"), "circle": ("name",)}
 # the rest: what the change added goes, what it took away comes back
 LOOSE = {"not_person": ("face_id", "person_id"), "question": ("face_id", "person_id", "score"), "same_person": ("a", "b", "score"), "not_same": ("a", "b"),
-         "family_new": ("id",), "circle_person": ("circle", "person"), "not_circle": ("id", "person"), "ask_later": ("face_id", "until"), "meta": ("key", "value")}
+         "family_new": ("id",), "circle_person": ("circle", "person"), "not_circle": ("id", "person"), "ask_later": ("face_id", "until"), "apart": ("face_id", "split", "side"), "meta": ("key", "value")}
 WHO = {"person_id", "a", "b", "person"}  # columns that mean a person
 KEEP = 30
 CHANGED = "Something else was changed since then"
@@ -89,6 +89,8 @@ def _back(conn, diff, names) -> None:
     if diff["face"] and not done:
         raise ValueError(CHANGED)
     for k, (b, a) in people.items():
+        if b is None:  # whoever was found by likeness with that name only
+            conn.execute("UPDATE face SET person_id=NULL, cluster=-1 WHERE person_id=? AND manual=0", (k,))
         if b is None and not conn.execute("SELECT 1 FROM face WHERE person_id=?", (k,)).fetchone():
             conn.execute("DELETE FROM person WHERE id=?", (k,))
     for k, (b, a) in people.items():
@@ -103,3 +105,4 @@ def _back(conn, diff, names) -> None:
         gone, new = diff[t]
         conn.executemany(f"DELETE FROM {t} WHERE {' AND '.join(f'{x} IS ?' for x in c)}", new)
         conn.executemany(f"INSERT OR IGNORE INTO {t}({', '.join(c)}) VALUES ({','.join('?' * len(c))})", gone)
+    conn.execute("DELETE FROM meta WHERE key='family_before'")  # an older change of the tree knows other people by these numbers

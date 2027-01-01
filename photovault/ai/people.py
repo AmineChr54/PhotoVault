@@ -356,6 +356,8 @@ def split_group(conn, cluster: int, faces) -> int:
         raise ValueError("These are all of them. Leave somebody in the group")
     new = _new_groups(conn)
     conn.executemany("UPDATE face SET cluster=? WHERE id=?", [(new, i) for i in out])
+    n = conn.execute("SELECT COALESCE(MAX(split), 0)+1 FROM apart").fetchone()[0]  # remembered for the next time they are grouped
+    conn.executemany("INSERT INTO apart(face_id, split, side) VALUES (?,?,?)", [(i, n, int(i in out)) for i in ids])
     # shown next to each other, also if they are small now. Nobody has number 0
     conn.executemany("INSERT OR IGNORE INTO not_person(face_id, person_id) VALUES (?,0)", [(i,) for i in [*sorted(out)[:4], *sorted(set(ids) - out)[:4]]])
     return new
@@ -554,12 +556,15 @@ def _neighbours(x, count=60):
     return a[once], b[once], w[once]
 
 
-def group_faces(x, photos, threshold=GROUP_THRESHOLD):
+def group_faces(x, photos, threshold=GROUP_THRESHOLD, apart=None):
     """A label for every face. x: normalised vectors, photos: where each face is from. The most alike are joined first, as long
-    as two groups are alike on average, and never two faces of one photo: those are different people."""
+    as two groups are alike on average, and never two faces of one photo: those are different people. apart: for a face, what it
+    must not be together with either: {number of the face: {(split, side)}}, the other side of a split by the user."""
     import numpy as np
     n = len(x)
     label, total, size, inside = list(range(n)), x.astype(np.float64), [1] * n, [{p} for p in photos]
+    sides = [set((apart or {}).get(i, ())) for i in range(n)]
+    never = [{(s, 1 - k) for s, k in w} for w in sides]
     near, version, queue = [set() for _ in range(n)], [0] * n, []
     for a, b, w in zip(*_neighbours(x)):
         if w >= threshold:
@@ -570,13 +575,15 @@ def group_faces(x, photos, threshold=GROUP_THRESHOLD):
     heapq.heapify(queue)
     while queue:
         _, a, b, va, vb = heapq.heappop(queue)
-        if version[a] != va or version[b] != vb or inside[a] & inside[b]:
+        if version[a] != va or version[b] != vb or inside[a] & inside[b] or never[a] & sides[b]:
             continue
         if len(near[a]) < len(near[b]):
             a, b = b, a
         total[a] += total[b]
         size[a] += size[b]
         inside[a] |= inside[b]
+        sides[a] |= sides[b]
+        never[a] |= never[b]
         label[b] = a
         version[a] += 1
         version[b] = -1
@@ -607,7 +614,11 @@ def recluster(conn, min_cluster_size=4):
         return 0
     photo = {r["id"]: r["hash"] for r in conn.execute("SELECT id, hash FROM face")}
     x = x / (np.linalg.norm(x, axis=1, keepdims=True) + 1e-9)
-    _, labels, sizes = np.unique(group_faces(x, [photo[i] for i in ids]), return_inverse=True, return_counts=True)
+    at, apart = {i: k for k, i in enumerate(ids)}, {}
+    for r in conn.execute("SELECT face_id, split, side FROM apart"):
+        if r["face_id"] in at:
+            apart.setdefault(at[r["face_id"]], set()).add((r["split"], r["side"]))
+    _, labels, sizes = np.unique(group_faces(x, [photo[i] for i in ids], apart=apart), return_inverse=True, return_counts=True)
     base = _new_groups(conn, len(sizes))
     out = {r["face_id"] for r in conn.execute("SELECT face_id FROM not_person")}
     keep = {int(g) for i, g in zip(ids, labels) if i in out} | set(np.flatnonzero(sizes >= min_cluster_size).tolist())

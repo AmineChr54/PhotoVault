@@ -27,10 +27,10 @@ draw.childhood = async () => {
     try { r = await api(name, { ...sel, ...body }); }
     catch (e) { sel.ids.forEach(i => out.delete(i)); if (!gone()) { here.redraw(); await pickAgain(sel.ids, sel.lib); } throw e; }
     const back = act(async () => {
-      await api("undo_childhood", { undo: r.undo }); const i = taken.indexOf(back); if (i >= 0) taken.splice(i, 1);
+      await api("undo_childhood", { undo: r.undo }); const i = taken.indexOf(back); if (i >= 0) taken.splice(i, 1); forget(back);
       sel.ids.forEach(i => out.delete(i)); changes++; await sync(); if (view?.tools) { view.tools(); if (!picked.size) await pickAgain(sel.ids, lib.version); }
     });
-    taken.push(back); if (taken.length > 30) taken.shift(); here.tools();
+    back.at = Date.now() / 1000; taken.push(back); if (taken.length > 30) taken.shift(); here.tools();
     toast(text(r), "Undo", back, r.year && ["Show in Life", () => showInLife(r)]);
     changes++; await sync(); sel.ids.forEach(i => out.delete(i));
   };

@@ -62,7 +62,7 @@ function petItems(item, sel) {  // in the More menu of a photo
     const { was } = await api("pet_cover", { id: p.id, ...photo }); toast(`This is the picture of ${p.name} now`, "Undo", act(() => api("pet_cover", { id: p.id, hash: was }))); })])];
 }
 async function petPicks(p, sel) {  // selected photos of a pet are somebody else, or the other way round
-  const s = { ids: [...sel.ids], lib: sel.lib }; clearPicks(); const n = count(s.ids.length, "photo", "photos");
+  const s = { ids: [...sel.ids], lib: sel.lib }; unpick(s.ids); const n = count(s.ids.length, "photo", "photos");
   try { await tellPet(p, s, !!p.no, p.no ? `${n} added to ${p.name}` : `${n} taken from ${p.name}`); } catch (e) { await pickAgain(s.ids, s.lib); throw e; }
 }
 

@@ -328,3 +328,47 @@ def test_a_failed_change_leaves_nothing_behind(conn, world):
     with pytest.raises(ValueError):
         log.run(conn, lambda: circles.make(conn, "Band", [world.ids["Ann"], 999]))
     assert everything(conn) == before and not conn.in_transaction
+
+
+def test_split_people_stay_apart_when_faces_are_grouped_again(conn):
+    ids = []
+    for n in range(12):  # all look the same to the computer
+        v = np.zeros(8, np.float32)
+        v[0], v[1] = 1, n / 100
+        ids.append(conn.execute("INSERT INTO face(hash, score, emb, cluster) VALUES (?,.9,?,1)", (f"s{n}", store.vec_to_blob(v, np.float32))).lastrowid)
+    conn.commit()
+    people.recluster(conn)
+    assert len({r[0] for r in conn.execute("SELECT cluster FROM face")}) == 1
+    people.split_group(conn, conn.execute("SELECT cluster FROM face").fetchone()[0], ids[:5])
+    people.recluster(conn)
+    group = dict(conn.execute("SELECT id, cluster FROM face").fetchall())
+    assert {group[i] for i in ids[:5]}.isdisjoint({group[i] for i in ids[5:]})
+    new = conn.execute("INSERT INTO face(hash, score, emb) SELECT 'new', .9, emb FROM face WHERE id=?", (ids[0],)).lastrowid  # somebody new may go to either side, but joins nobody
+    conn.commit()
+    people.recluster(conn)
+    group = dict(conn.execute("SELECT id, cluster FROM face").fetchall())
+    assert {group[i] for i in ids[:5]}.isdisjoint({group[i] for i in ids[5:]}) and group[new] in set(group[i] for i in ids)
+
+
+def test_undo_of_a_name_takes_along_who_was_found_by_it(conn):
+    faces, log = unnamed(conn, 1, 5), undo.Log()
+    pid, n = log.run(conn, lambda: people.name_group(conn, 1, "Typo", faces[:4]))
+    conn.execute("UPDATE face SET person_id=?, manual=0, cluster=NULL WHERE id=?", (conn.execute("SELECT id FROM person WHERE name='Typo'").fetchone()[0], faces[4]))  # by likeness
+    conn.commit()
+    log.undo(conn, n)
+    assert not conn.execute("SELECT 1 FROM person WHERE name='Typo'").fetchone() and not conn.execute("SELECT 1 FROM face WHERE person_id IS NOT NULL").fetchone()
+
+
+def test_an_older_change_of_the_tree_is_not_taken_back_after_people_changed(conn, world):
+    world.shot("2014-01-01", "Ann", "Bob", "Cem")
+    ann, bob, cem = (world.ids[n] for n in ("Ann", "Bob", "Cem"))
+    family.set_me(conn, cem)
+    log = undo.Log()
+    _, n = log.run(conn, lambda: people.merge_persons(conn, bob, ann))
+    change = family.add(conn, ann, "child", "Dora")["change"]
+    try:
+        log.undo(conn, n)
+    except ValueError:
+        return  # refused is fine too
+    with pytest.raises(ValueError):
+        family.undo(conn, change)
