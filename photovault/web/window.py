@@ -38,6 +38,7 @@ def main():
         webview.start(icon=ICON)
     finally:
         stop.set()
+        app.short.close()
         app.jobs.close()
         app.encoder.close()
         app.finder.close()

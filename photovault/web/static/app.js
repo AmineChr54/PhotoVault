@@ -261,7 +261,26 @@ function dragPick(tl, tile, e) {
   pickFrom = from; update();
 }
 function clearPicks() { picked.clear(); pickFrom = -1; drawPicks(); }
+function dropPicks() {  // by Escape or Cancel: one key must not throw away long work
+  const was = [...picked], v = lib.version; clearPicks();
+  if (was.length > 3) toast(`Selection of ${num(was.length)} cleared`, "Undo", act(() => pickAgain(was, v)));
+}
+async function pickAgain(ids, v) { if (v !== lib.version) ids = (await api("follow", { ids, lib: v })).ids; const at = new Set(lib.id); ids.forEach(i => { if (at.has(i)) picked.add(i); }); drawPicks(); }
+/* What is selected is kept by the server all the time, for each page, until it is used or cleared. */
+let keeping = 0, kept = Promise.resolve(), unsaved = null;
+function savePicks() { clearTimeout(keeping); const body = unsaved; unsaved = null; if (body) kept = kept.then(() => api("save_picks", body)).catch(() => {}); return kept; }
+function keepPicks() {  // also what is on its way into quarantine: if that fails, it is selected again
+  if (!view?.picks || !lib) return; clearTimeout(keeping); keeping = setTimeout(savePicks, 300);
+  unsaved = { page: view.picks, lib: lib.version, ids: [...new Set([...picked, ...asides.flatMap(a => a.page === view.picks ? a.ids : [])])] };
+}
+async function bringPicks() {  // after the page is drawn
+  const here = view, page = location.hash.slice(1) || "periods"; await savePicks();
+  const { ids } = await api(`picks?page=${encodeURIComponent(page)}&lib=${lib.version}`).catch(() => ({ ids: [] })); if (view !== here) return;
+  const on = new Set(here.tl?.ids || []), back = ids.filter(i => on.has(i)); here.picks = page;
+  if (back.length) { const fresh = !picked.size; back.forEach(i => picked.add(i)); drawPicks(); if (fresh && !reloading) toast(`Your selection is still here: ${count(back.length, "item", "items")}`, "Clear", dropPicks); } else if (picked.size) keepPicks();
+}
 function drawPicks() {
+  keepPicks();
   main.classList.toggle("picking", picked.size > 0);
   main.querySelectorAll(".tile").forEach(t => t.classList.toggle("on", picked.has(+t.dataset.id)));
   const bar = $("#picks"); bar.hidden = !picked.size; document.body.classList.toggle("choosing", picked.size > 0); if (!picked.size) return;
@@ -269,55 +288,62 @@ function drawPicks() {
   const sel = { ids, lib: lib.version }, fav = every("favorite"), hid = every("hidden"), b = (name, label, fn) => h("button", { onclick: act(fn) }, icon(name), h("span", {}, label));
   bar.replaceChildren(h("b", {}, `${num(ids.length)} selected`),
     b("heart", fav ? "Not a favourite" : "Favourite", () => setMark(sel, "favorite", !fav)), b(hid ? "show" : "hide", hid ? "Show again" : "Hide", () => setMark(sel, "hidden", !hid)),
-    b("date", "Change date", () => changeDate(sel)), b("copy", "Copy to folder", async () => { const r = await api("copy_to", sel); if (!r.cancelled) { clearPicks(); poll(); } }),
+    b("date", "Change date", () => changeDate(sel)), b("copy", "Copy to folder", async () => { const r = await api("copy_to", sel); if (!r.cancelled) poll(); }),
     view.person ? b("people", `Not ${view.person.name}`, () => somebodyElse(view.person, sel)) : "",
-    b("aside", "Set aside", () => setAside(sel)), view.keep ? b("heart", "Keep, don't suggest", async () => { await api("keep", sel); view.forget(ids); clearPicks(); view.redraw(); }) : "", b("close", "Cancel", clearPicks));
+    b("aside", "Set aside", () => setAside(sel)), view.keep ? b("heart", "Keep, don't suggest", async () => { await api("keep", sel); view.forget(ids); clearPicks(); view.redraw(); }) : "", b("close", "Cancel", dropPicks));
 }
 let changes = 0;  // what the page changed by itself: a list that was asked for before that is out of date
 async function setMark(sel, key, on, quiet) {  // shown at once, taken back if it could not be saved
   const ids = [...sel.ids], mine = lib, at = new Map(lib.id.map((id, i) => [id, i])), was = ids.map(id => lib[key][at.get(id)]);
   const put = value => { changes++; ids.forEach((id, n) => { if (at.has(id)) mine[key][at.get(id)] = value(n); }); if (lib === mine) view.redraw?.(); };
   clearPicks(); put(() => on ? 1 : 0);
-  try { await api("mark", { ids, lib: sel.lib, [key]: on }); } catch (e) { put(n => was[n]); throw e; }
-  if (key === "hidden" && !quiet) toast(on ? `${count(ids.length, "item", "items")} hidden. Find them with the filter Hidden.` : `${count(ids.length, "item is", "items are")} back`, "Undo", act(() => setMark({ ids, lib: lib.version }, key, !on, true)));
+  let done = ids;
+  try {
+    const r = await api("mark", { ids, lib: sel.lib, [key]: on }), ok = new Set(r.ids); done = ids.filter(i => ok.has(i));
+    if (done.length < ids.length) { put(n => ok.has(ids[n]) ? (on ? 1 : 0) : was[n]); toast(`${count(ids.length - done.length, "photo", "photos")} changed or gone since. Nothing was done with ${ids.length - done.length === 1 ? "it" : "them"}`); }
+  } catch (e) { put(n => was[n]); if (ids.length > 1) await pickAgain(ids, sel.lib); throw e; }
+  if (key === "hidden" && !quiet) toast((on ? `${count(done.length, "item", "items")} hidden. Find them with the filter Hidden.` : `${count(done.length, "item is", "items are")} back`) + (done.length < ids.length ? ` ${num(ids.length - done.length)} changed or gone since.` : ""), "Undo", act(() => setMark({ ids: done, lib: lib.version }, key, !on, true)));
 }
 const asides = [];  // waiting to be moved into quarantine, one after the other
-async function finished() {  // the job that was just started; its progress shows only if it takes a while
+async function finished() {  // what was just started next to the long jobs; its progress shows only if it takes a while
   const box = $("#job"), since = Date.now();
   for (;;) {
-    const j = await api("job"); told = j.n;
+    const j = await api("job?short=1");
     if (!j.running) { box.hidden = true; if (j.error) throw new Error(j.error); return j.result || {}; }
-    if (Date.now() - since > 900) { box.hidden = false; box.replaceChildren(h("span", {}, j.text || j.title), h("button", { class: "btn", onclick: act(() => api("cancel", {})) }, "Stop")); }
+    if (Date.now() - since > 900) { box.hidden = false; box.replaceChildren(h("span", {}, j.text || j.title), h("button", { class: "btn", onclick: act(() => api("cancel", { short: true })) }, "Stop")); }
     await new Promise(r => setTimeout(r, 120));
   }
 }
 async function putAside(sel, suggested) {  // they leave the page at once, the files follow in the background
   const show = (ids, back) => { changes++; lib.gone ??= new Set(); ids.forEach(i => back ? lib.gone.delete(i) : lib.gone.add(i)); view.redraw?.(); };
-  asides.push({ ids: [...sel.ids], lib: sel.lib, suggested }); clearPicks(); show(sel.ids);
+  asides.push({ ids: [...sel.ids], lib: sel.lib, suggested, page: view.picks }); clearPicks(); show(sel.ids);
   if (asides.length > 1) return;
   const ops = []; let moved = 0, skipped = 0;
   try {
     while (asides.length) { await api("set_aside", asides[0]); const r = await finished(); asides.shift(); ops.push(r.op); moved += r.moved; skipped += r.skipped; }
-  } catch (e) { asides.splice(0).forEach(a => show(a.ids, true)); refreshSoon(); throw e; }
+    keepPicks();
+  } catch (e) {  // nothing is lost: they are back, and selected as before
+    const all = asides.splice(0); all.forEach(a => show(a.ids, true)); for (const a of all) if (a.page === view.picks) await pickAgain(a.ids, a.lib);
+    throw new Error(`${e.message}. Your selection is still here.`.replace("..", "."));
+  }
   toast(`${count(moved, "item", "items")} set aside` + (skipped ? `, ${num(skipped)} could not be moved` : ""), moved ? "Undo" : null, act(async () => {
-    for (const id of ops.reverse()) { await api("undo", { id }); await finished(); }
+    for (const id of ops.reverse()) { await api("undo", { id, short: true }); await finished(); }
     toast("Back where they were"); changes++; await sync();
   }));
   refreshSoon();
 }
 let reloading = 0;
 async function reload() {  // until the page is drawn again its tiles mean positions in the old list: they become copies that react to nothing
-  const y = main.scrollTop; clearPicks(); lib = null; reloading++; main.inert = true;
+  const y = main.scrollTop; savePicks(); if (view) view.picks = null; clearPicks(); lib = null; reloading++; main.inert = true;
   if (!view?.map) { main.replaceChildren(...[...main.childNodes].map(n => n.cloneNode(true))); main.scrollTop = y; }
   try { await route(); } finally { if (!--reloading) main.inert = false; }
   main.scrollTop = y;
 }
 async function sync() {  // the library changed: take over the new list without leaving the spot
   const here = view, before = changes; if (!here?.fresh || !lib) return reload();
-  const next = await api("timeline"), use = await here.fresh(); if (view !== here) return;
+  const next = await api("timeline"), use = await here.fresh(), stay = picked.size ? new Set((await api("follow", { ids: [...picked], lib: lib.version })).ids) : picked; if (view !== here) return;
   if (before !== changes) return refreshSoon();
-  const at = new Map(next.id.map((id, i) => [id, i])), same = new Map(lib.id.map((id, i) => [id, lib.v[i]])); lib = next; use?.();
-  for (const id of picked) if (!at.has(id) || next.v[at.get(id)] !== same.get(id)) picked.delete(id);
+  lib = next; use?.(); for (const id of picked) if (!stay.has(id)) picked.delete(id);
   here.redraw(); drawPicks(); if (shown) showItem();
 }
 function changeDate(sel) {
@@ -337,9 +363,9 @@ function changeDate(sel) {
   dialog.replaceChildren(form); dialog.showModal();
 }
 function setAside(sel) {  // a few go at once, with Undo; many, and whole suggestions, only after a question
-  const ids = sel.ids, suggested = view.page === "tidy"; if (ids.length <= 20 && view.fresh) return act(putAside)(sel, suggested);
-  dialog.replaceChildren(h("h1", {}, `Set aside ${count(ids.length, "item", "items")}?`), h("p", {}, "They leave your library and wait in quarantine. Nothing is deleted, and Undo in Care brings them back."),
-    h("div", { class: "end" }, h("button", { class: "btn", onclick: () => dialog.close() }, "Cancel"), h("button", { class: "main-btn", onclick: act(async () => { dialog.close(); if (view.fresh) return putAside(sel, suggested); await api("set_aside", { ...sel, suggested }); view.busy = false; closeViewer(); clearPicks(); poll(); }) }, "Set aside")));
+  const ids = sel.ids, suggested = view.page === "tidy", on = new Set(view.tl?.ids || ids), unseen = ids.filter(i => !on.has(i)).length; if (ids.length <= 20 && !unseen && view.fresh) return act(putAside)(sel, suggested);
+  dialog.replaceChildren(h("h1", {}, `Set aside ${count(ids.length, "item", "items")}?`), unseen ? h("p", { class: "warn" }, `${count(unseen, "of them is", "of them are")} not shown with this filter.`) : "", h("p", {}, "They leave your library and wait in quarantine. Nothing is deleted, and Undo in Care brings them back."),
+    h("div", { class: "end" }, h("button", { class: "btn", onclick: () => dialog.close() }, "Cancel"), h("button", { class: "main-btn", onclick: act(async () => { dialog.close(); if (view.fresh) return putAside(sel, suggested); const here = view; await api("set_aside", { ...sel, suggested }); const r = await finished(); here.busy = false; closeViewer(); clearPicks(); toast(outcome({ result: r })); if (view === here) await reload(); }) }, "Set aside")));
   dialog.showModal();
 }
 function drawZoom() {
@@ -357,7 +383,7 @@ main.addEventListener("wheel", e => {
 }, { passive: false });
 addEventListener("keydown", e => {
   if (!viewer.hidden || dialog.open || !view?.tl || /INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return;
-  if (e.key === "Escape" && picked.size) clearPicks();
+  if (e.key === "Escape" && picked.size) dropPicks();
   else if (e.ctrlKey && e.key === "a") { e.preventDefault(); view.tl.items.forEach(i => picked.add(lib.id[i])); drawPicks(); }
   else if (e.key === "+" || e.key === "=" || e.key === "-") { e.preventDefault(); view.tl.zoomTo(zoom + (e.key === "-" ? -1 : 1)); }
   else if (e.key === "Delete" && picked.size) setAside({ ids: [...picked], lib: lib.version });
@@ -496,8 +522,8 @@ function showTimeline(from, title, sub, cover, opts = {}) {  // from: gives the 
     if (view.tl && list.length) { view.tl.sub = line(list); view.tl.swap(list); drawZoom(); } else { draw(); main.scrollTop = y; }
   };
   view.fresh = async () => opts.fresh?.();
-  if (!opts.plain) filters(() => { clearPicks(); draw(); });
-  draw(); main.scrollTop = 0;
+  if (!opts.plain) filters(() => draw());
+  draw(); main.scrollTop = 0; bringPicks();
 }
 const draw = {
   async periods(id) {
@@ -773,7 +799,7 @@ function go(page, id) { const to = "#" + page + (id ? "/" + id : ""); if (locati
 async function route() {
   const [page, id] = (location.hash.slice(1) || "periods").split(/\/(.*)/), name = draw[page] ? page : "periods";
   if (view?.page === "periods" && !view.period) lifeScroll = main.scrollTop;
-  closeViewer(); if (picked.size) clearPicks(); view?.tl?.destroy(); view?.map?.destroy(); view = { page: name, restore: lifeScroll };
+  closeViewer(); savePicks(); if (view) view.picks = null; if (picked.size) clearPicks(); view?.tl?.destroy(); view?.map?.destroy(); view = { page: name, restore: lifeScroll };
   tools.replaceChildren();
   main.scrollTop = 0; $("#size").hidden = true; tabs(PAGES[name] ? name : { spot: "map", tidy: "care", light: "care", phone: "care", family: "people", ask: "people" }[name] || "periods");
   try { await draw[name](id); } catch (e) { main.replaceChildren(h("div", { class: "page" }, h("p", {}, e.message))); }

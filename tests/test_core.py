@@ -2,6 +2,8 @@ import datetime as dt
 import os
 import struct
 
+import time
+
 import pytest
 from PIL import Image
 
@@ -567,6 +569,58 @@ def test_job_lock_works_between_processes_and_dies_with_them(tmp_path, monkeypat
         pass
 
 
+def test_a_long_job_lets_others_go_first(tmp_path, monkeypatch):
+    import threading
+    monkeypatch.setattr(config, "APP_DIR", tmp_path)
+    order, started, stop = [], threading.Event(), threading.Event()
+
+    def long():
+        with joblock.hold():
+            started.set()
+            while not stop.is_set():
+                order.append("long")
+                if joblock.wanted():
+                    assert joblock.give_way()
+                time.sleep(.01)
+            assert not joblock.give_way()  # nobody waits
+    t = threading.Thread(target=long)
+    t.start()
+    started.wait(5)
+    assert not joblock.wanted()  # only who holds the lock is asked for it
+    for _ in range(3):
+        with joblock.hold(10):
+            order.append("short")
+            n = len(order)
+            time.sleep(.2)
+            assert len(order) == n  # the long one really stands still
+    stop.set()
+    t.join(10)
+    assert not t.is_alive() and order.count("short") == 3
+    with joblock.hold():
+        pass
+
+
+def test_waiting_for_the_lock_ends(tmp_path, monkeypatch):
+    import threading
+    monkeypatch.setattr(config, "APP_DIR", tmp_path)
+    got, cancel = [], threading.Event()
+
+    def other(**kw):
+        try:
+            with joblock.hold(**kw):
+                got.append("in")
+        except (joblock.Busy, InterruptedError) as e:
+            got.append(type(e))
+    with joblock.hold():
+        for kw in (dict(wait=.3), dict(wait=60, cancel=cancel)):
+            t = threading.Thread(target=other, kwargs=kw)
+            t.start()
+            time.sleep(.5)
+            cancel.set()
+            t.join(5)
+        assert got == [joblock.Busy, InterruptedError] and not joblock.wanted()
+
+
 def test_undo_can_be_retried_for_files_in_use(env, monkeypatch):
     s, conn, lib, org, tmp = env
     op = _organized(env)
@@ -875,3 +929,66 @@ def test_on_this_day(env):
     assert periods.on_this_day(conn, day, no_cover={a, b})[0]["count"] == 2
     left = periods.on_this_day(conn, day, without={a})
     assert [(x["day"], x["count"], x["cover"]) for x in left] == [("2019-07-10", 1, ids["b.jpg"])]
+
+
+def test_giving_way_never_loses_the_lock(tmp_path, monkeypatch):
+    """A virus scanner has the second file for a moment, right while the long job waits for its turn to come back."""
+    import threading
+    monkeypatch.setattr(config, "APP_DIR", tmp_path)
+    real, away, got, fails = joblock._open, threading.Event(), [], []
+
+    def flaky(name):
+        if name == "job.want" and threading.current_thread() is t and away.is_set() and len(fails) < 3:
+            fails.append(1)
+            raise PermissionError(13, "in use")
+        return real(name)
+    monkeypatch.setattr(joblock, "_open", flaky)
+    started = threading.Event()
+
+    def long():
+        with joblock.hold():
+            started.set()
+            while not joblock.wanted():
+                time.sleep(.01)
+            got.append(joblock.give_way())
+            got.append(joblock.held())
+            with real("job.lock") as f:
+                got.append(joblock._try(f))  # nobody else can have it
+    t = threading.Thread(target=long)
+    t.start()
+    started.wait(5)
+    with joblock.hold(10):
+        away.set()
+        time.sleep(.4)
+        assert got == []
+    t.join(10)
+    assert got == [True, True, False] and len(fails) == 3
+    with joblock.hold():
+        pass
+
+
+def test_a_job_that_gave_way_can_be_stopped(tmp_path, monkeypatch):
+    import threading
+    monkeypatch.setattr(config, "APP_DIR", tmp_path)
+    started, cancel, got = threading.Event(), threading.Event(), []
+
+    def long():
+        with joblock.hold():
+            started.set()
+            while not joblock.wanted():
+                time.sleep(.01)
+            try:
+                joblock.give_way(cancel)
+            except InterruptedError:
+                got.append(joblock.held())
+    t = threading.Thread(target=long)
+    t.start()
+    started.wait(5)
+    with joblock.hold(10):
+        cancel.set()
+        t.join(5)
+        assert not t.is_alive() and got == [False]
+        with joblock._open("job.lock") as f:
+            assert not joblock._try(f)  # still ours
+    with joblock.hold():
+        pass

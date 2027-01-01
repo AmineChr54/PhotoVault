@@ -47,6 +47,7 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 - Added docs/USER_GUIDE.md (linked from the README).
 
 ### Fixed
+- A selection is never lost any more (#67): not by an error, Escape, a filter or another page, and not by closing Photo Vault. While lighter copies are made, what you do goes first.
 - Pressing Delete right after a photo was opened while the list was reloading could set aside a neighbouring photo (it could be brought back). Such a click now does nothing (#47).
 - Similar photos: an edited copy is no longer preferred over its original (#47).
 - Jobs that finish at once now always report their result (#47).

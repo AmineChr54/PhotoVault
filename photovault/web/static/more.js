@@ -107,7 +107,9 @@ draw.spot = async () => {
 };
 
 /* ---------- tidying up: suggestions, the user decides ---------- */
-const chosen = new Map();  // what the user decided on the near-identical page, by photo and file version
+const chosen = new Map();  // what the user decided on the near-identical page. The server keeps it too, see bringPicks()
+function keepChoices(version) { for (const goes of [true, false]) { const body = { page: goes ? "series goes" : "series stays", lib: version, ids: [...chosen].filter(c => c[1] === goes).map(c => c[0]) }; kept = kept.then(() => api("save_picks", body)).catch(() => {}); } }
+async function bringChoices() { await kept; const [goes, stays] = await Promise.all(["goes", "stays"].map(k => api(`picks?page=series%20${k}&lib=${lib.version}`))); chosen.clear(); goes.ids.forEach(i => chosen.set(i, true)); stays.ids.forEach(i => chosen.set(i, false)); }
 let looked = false;  // starts by itself once, not again after Stop
 draw.tidy = async kind => {
   const here = view; await load(); const d = await api("suggestions"); if (view !== here) return;  // in this order, see server.suggestions
@@ -119,7 +121,7 @@ draw.tidy = async kind => {
     return;
   }
   const at = positions();
-  if (kind === "series") return series(d.series, at);
+  if (kind === "series") { await bringChoices(); if (view !== here) return; return series(d.series, at); }
   const k = d.kinds.find(k => k.kind === kind);
   if (k) {
     view.keep = true; const kept = new Set(), from = these(k.ids); view.forget = ids => ids.forEach(i => kept.add(i));
@@ -137,13 +139,13 @@ function series(list, at) {
   const later = () => { decide.replaceChildren(h("button", { class: "main-btn", disabled: !going.size, onclick: () => setAside({ ids: [...going], lib: version }) }, `Set aside ${count(going.size, "photo", "photos")}`)); decide.hidden = !list.length; };
   const block = s => {
     const ids = s.ids, sec = h("section", { class: "same" });
-    ids.forEach(i => { const ix = at.get(i); if (!lib.favorite[ix] && (chosen.get(`${i}:${lib.v[ix]}`) ?? i !== s.best)) going.add(i); });
+    ids.forEach(i => { const ix = at.get(i); if (!lib.favorite[ix] && (chosen.get(i) ?? i !== s.best)) going.add(i); });
     const tl = { items: ids.map(i => at.get(i)), scrollToItem() {} }, day = lib.day[at.get(ids[0])];
     sec.append(h("div", { class: "top" }, h("h2", {}, day ? dayName(day) : "No date"), h("button", { class: "btn", onclick: act(async () => { await api("keep", { ids, lib: version, series: true }); ids.forEach(i => going.delete(i)); view.busy = true; sec.remove(); later(); }) }, "Keep all")),
       h("div", { class: "shots" }, ...ids.map((i, n) => {
         const img = h("img", { src: thumb(i, lib.v[at.get(i)], "m"), alt: "" }), tag = h("b"), fig = h("figure");
         const show = () => { const out = going.has(i);  fig.className = out ? "out" : ""; tag.textContent = out ? "Goes" : i === s.best ? "Best" : "Stays"; pick.setAttribute("aria-pressed", out); };
-        const pick = h("button", { "aria-label": `Photo ${n + 1} of ${ids.length}: set aside or keep`, onclick: () => { going.has(i) ? going.delete(i) : going.add(i); chosen.set(`${i}:${lib.v[at.get(i)]}`, going.has(i)); view.busy = true; show(); later(); } }, img, tag);
+        const pick = h("button", { "aria-label": `Photo ${n + 1} of ${ids.length}: set aside or keep`, onclick: () => { going.has(i) ? going.delete(i) : going.add(i); chosen.set(i, going.has(i)); keepChoices(version); view.busy = true; show(); later(); } }, img, tag);
         shows.set(i, show); fig.append(pick, ico("grow", "See it large", () => openViewer(tl, n, img)), h("figcaption", {}, s.reasons[i] || "")); show(); return fig;
       })));
     return sec;

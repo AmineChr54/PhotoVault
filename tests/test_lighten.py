@@ -7,13 +7,14 @@ import subprocess
 import sys
 import textwrap
 import threading
+import time
 import types
 
 import pytest
 from PIL import Image
 
 from photovault.ai import store
-from photovault.core import (backup, bestshot, config, db, dupes, hashing, importer, journal, junk, lighten, lighter, marks,
+from photovault.core import (backup, bestshot, config, db, dupes, hashing, importer, joblock, journal, junk, lighten, lighter, marks,
                              organize, originals, places, quarantine, scanner)
 
 T = 1_700_000_000.12
@@ -192,6 +193,78 @@ def test_swap_and_undo(env):
     assert [x["reason"] for x in env.conn.execute("SELECT reason FROM quarantine WHERE state='in'")] == \
            ["lighter copy, the original is back"]
     assert env.run()["lighter"] == 1  # and all of it again
+
+
+@pytest.fixture
+def busy(env, monkeypatch):
+    """Runs lighter copies in the background, like a long job. during(fn): fn runs while the second file is being made."""
+    monkeypatch.setattr(config, "APP_DIR", env.tmp / "home")
+    real, calls, out, inside = lighter.shrink, [], {}, threading.Event()
+
+    def slow(path, stage, cancel=None, **kw):
+        calls.append(os.path.basename(path))
+        if len(calls) == 2:
+            inside.set()
+            for _ in range(500):
+                if cancel.is_set():
+                    raise InterruptedError
+                time.sleep(.01)
+        return real(path, stage, cancel, **kw)
+    monkeypatch.setattr(lighter, "shrink", slow)
+
+    def during(fn):
+        def job():
+            conn = db.connect(env.tmp / "lib.db")
+            with joblock.hold():
+                out.update(lighten.run(conn, env.s))
+            conn.close()
+        t = threading.Thread(target=job)
+        t.start()
+        assert inside.wait(20)
+        begin = time.monotonic()
+        with joblock.hold(30):
+            waited = time.monotonic() - begin
+            assert env.staged() == []  # nothing half done is lying around
+            fn()
+        t.join(30)
+        assert not t.is_alive() and waited < 3
+        return out, calls
+    return during
+
+
+def test_the_user_goes_first_while_lighter_copies_are_made(env, busy):
+    p = [env.add(n) for n in ("a.jpg", "b.jpg", "c.jpg")]
+    gone = []
+
+    def aside():  # the file it was just working on
+        now = {os.path.basename(x): x for x in p}
+        gone.append(now[calls_now()])
+        r = quarantine.quarantine_files(env.conn, env.s, [(gone[0], None)], "chosen by you", "Set aside by you")
+        assert r["moved"] == 1
+
+    def calls_now():
+        return env.conn.execute("SELECT name FROM files WHERE id NOT IN (SELECT files.id FROM files JOIN lightened l ON l.path=files.path) ORDER BY id").fetchone()[0]
+    out, calls = busy(aside)
+    assert out["status"] == "ok" and out["lighter"] == 2 and [x for x, _ in out["skipped"]] == gone
+    assert not os.path.exists(gone[0]) and env.staged() == []
+    for x in set(p) - set(gone):
+        assert os.path.getsize(x) < os.path.getsize(env.drive / os.path.basename(x))
+
+
+def test_stopped_file_is_made_again(env, busy):
+    p = [env.add(n) for n in ("a.jpg", "b.jpg", "c.jpg")]
+    out, calls = busy(lambda: None)
+    assert out["lighter"] == 3 and len(calls) == 4 and calls[1] == calls[2] and out["skipped"] == []
+    assert env.undo(out["op"])["restored"] == 3
+    assert all(read(x) == read(env.drive / os.path.basename(x)) for x in p)
+
+
+def test_undone_while_it_was_running(env, busy):
+    p = [env.add(n) for n in ("a.jpg", "b.jpg", "c.jpg")]
+    out, _ = busy(lambda: env.undo(env.conn.execute("SELECT MAX(id) FROM ops").fetchone()[0]))
+    assert "undone" in out["status"] and all(read(x) == read(env.drive / os.path.basename(x)) for x in p)
+    listed = {os.path.basename(r[0]) for r in env.conn.execute("SELECT qpath FROM quarantine WHERE reason LIKE 'lighter copy%'")}
+    assert set(env.staged()) <= listed and env.visible() and len(env.visible()) == 3
 
 
 def test_undo_by_a_page_that_knows_nothing_about_lighter_copies(env):
@@ -1112,3 +1185,18 @@ def test_only_originals_in_this_quarantine_count_as_waiting(env):
     assert lighten.summary(env.conn)["waiting_files"] == 1
     env.conn.execute("DELETE FROM quarantine")  # like rows that came from another PC's index
     assert lighten.summary(env.conn)["waiting_files"] == 0
+
+
+def test_stopped_while_another_job_has_the_lock(env, busy, monkeypatch):
+    p, cancel = [env.add(n) for n in ("a.jpg", "b.jpg", "c.jpg")], threading.Event()
+    run, settled, mine = lighten.run, [], threading.current_thread()
+    monkeypatch.setattr(lighten, "run", lambda c, s: run(c, s, cancel=cancel))
+    real = lighten.settle
+    monkeypatch.setattr(lighten, "settle", lambda *a: (settled.append(joblock.held() or threading.current_thread() is mine), real(*a))[1])
+
+    def stop():
+        cancel.set()
+        time.sleep(.5)
+    out, _ = busy(stop)
+    assert out["status"] == "cancelled" and out["lighter"] == 1 and all(settled) and env.staged() == []
+    assert env.undo(out["op"])["restored"] == 1 and all(read(x) == read(env.drive / os.path.basename(x)) for x in p)
