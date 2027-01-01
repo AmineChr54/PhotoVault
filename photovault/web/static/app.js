@@ -450,19 +450,20 @@ const draw = {
       const want = new Set(p.files);
       const mine = all().filter(i => want.has(lib.id[i])), days = mine.map(i => lib.day[i]).filter(Boolean), c = mine.find(i => !lib.hidden[i] && lib.day[i]) ?? mine[0];
       showTimeline(mine, p.name, days.length ? `${monthName(days.at(-1))} – ${monthName(days[0])}` : "In these photos", c !== undefined && { id: lib.id[c], v: lib.v[c] });
-      tools.prepend(h("button", { class: "btn", onclick: () => renamePerson(p) }, "Names"),
+      tools.prepend(h("button", { class: "btn", onclick: () => renamePerson(p) }, "Names"), h("button", { class: "btn", onclick: act(() => showFaces(p)) }, "Faces"),
         h("button", { class: "btn", onclick: act(async () => { await api("hide_person", { id: p.id, hidden: !p.hidden }); toast(p.hidden ? `${p.name} is back` : `${p.name} is hidden. The photos stay.`); go("people"); }) }, p.hidden ? "Show again" : "Hide"));
       return;
     }
-    const d = await api("people"); if (view !== home) return;
+    const d = await api(`people?show=${view.groups || 24}`); if (view !== home) return;
     const names = h("datalist", { id: "names" }, ...d.people.flatMap(p => [h("option", { value: p.name }), ...p.also.map(n => h("option", { value: n, label: `${n} (${p.name})` }))]));
     const face = f => h("div", { class: "round" }, f && h("img", { src: `/face/${f}`, alt: "", onerror: e => e.target.remove() }));
     const group = g => {
       const box = h("form", { class: "group" }), input = h("input", { class: "field", placeholder: "Name", "aria-label": `Name for this group of ${g.size} faces`, list: "names", autocomplete: "off" });
       const done = text => { const next = box.nextElementSibling?.querySelector("input"); box.remove(); next?.focus(); toast(text); if (!main.querySelector(".group")) route(); };
-      box.append(h("div", { class: "strip" }, ...g.faces.slice(0, 4).map(face)), h("div", { class: "line" }, input,
+      const all = h("button", { type: "button", class: "strip", title: "See all faces", "aria-label": `See all ${g.size} faces`, onclick: act(() => showFaces(g, name => { done(name); })) }, ...g.faces.slice(0, 4).map(face));
+      box.append(all, h("div", { class: "line" }, input,
         h("button", { class: "btn" }, "Save"), h("button", { type: "button", class: "btn", onclick: act(async () => { await api("hide_group", { cluster: g.cluster }); done("Hidden. You can bring them back below."); }) }, "Hide")));
-      box.onsubmit = act(async e => { e.preventDefault(); const r = await api("name_group", { cluster: g.cluster, name: input.value.trim() }); done(`${r.name}: ${count(g.size, "face", "faces")} saved`); });
+      box.onsubmit = act(async e => { e.preventDefault(); const r = await api("name_group", { cluster: g.cluster, name: input.value.trim() }); done(`${r.name}: ${count(r.faces, "face", "faces")} saved`); });
       return box;
     };
     const card = p => h("button", { class: "person", onclick: () => go("people", p.id) }, face(p.face), h("b", {}, p.name), h("span", { class: "dim" }, count(p.photos, "photo", "photos")));
@@ -470,6 +471,7 @@ const draw = {
     main.replaceChildren(h("div", { class: "page" }, names,
       d.people.length ? h("div", { class: "people" }, ...d.people.map(card)) : null,
       d.groups.length ? h("h2", {}, "Who is this?") : null, d.groups.length ? h("div", { class: "groups" }, ...d.groups.map(group)) : null,
+      d.all_groups > d.groups.length ? h("p", {}, h("button", { class: "btn", onclick: act(async () => { const y = main.scrollTop; view.groups = (view.groups || 24) + 48; await draw.people(); main.scrollTop = y; }) }, `Show more (${num(d.all_groups - d.groups.length)} left)`)) : null,
       !d.groups.length && h("p", { class: "dim" }, !d.faces ? "No faces found yet. The face scan has to run first." : d.people.length ? "Every larger group has a name." : `${count(d.faces, "face", "faces")} found. They still have to be sorted into groups.`),
       missing > 50 && d.faces ? h("p", { class: "dim" }, `${count(missing, "photo is", "photos are")} not scanned for faces yet.`) : null,
       d.hidden.length ? h("details", {}, h("summary", {}, count(d.hidden.length, "hidden person", "hidden people")), h("div", { class: "people" }, ...d.hidden.map(card))) : null));
@@ -505,6 +507,21 @@ function memories(days) {  // this day in earlier years, one after the other
   };
   timer = setInterval(() => { if (!box.isConnected) return clearInterval(timer); if (!still.matches && !document.hidden && !box.matches(":hover, :focus-within") && main.scrollTop < innerHeight / 2) show((at + 1) % days.length); }, 6500);
   show(0); return box;
+}
+async function showFaces(x, named) {  // all faces of a group (named: what to do afterwards) or of a person, to take wrong ones out
+  const { faces, size } = await api(named ? `group?cluster=${x.cluster}` : `group?person=${x.id}`), wrong = new Set();
+  const say = h("p", { class: "dim" }), name = named && h("input", { class: "field", placeholder: "Name", "aria-label": "Name", list: "names", autocomplete: "off", required: true });
+  const save = h("button", { class: "main-btn" }, "Save"), tell = () => { say.textContent = wrong.size ? `${count(wrong.size, "face", "faces")} taken out. You can name them afterwards.` : "Click the faces that are somebody else."; if (!named) save.disabled = !wrong.size; };
+  const one = f => { const b = h("button", { type: "button", class: "round", "aria-pressed": "false", "aria-label": "Somebody else", onclick: () => { wrong.has(f) ? wrong.delete(f) : wrong.add(f); b.setAttribute("aria-pressed", wrong.has(f)); tell(); } }, h("img", { src: `/face/${f}`, alt: "", loading: "lazy", onerror: e => e.target.remove() })); return b; };
+  const form = h("form", { class: "wide" }, h("h1", {}, named ? "Who is this?" : `Faces of ${x.name}`), say, h("div", { class: "faces" }, ...faces.map(one)),
+    size > faces.length && h("p", { class: "dim" }, `The clearest ${num(faces.length)} of ${num(size)}.`), name,
+    h("div", { class: "end" }, h("button", { type: "button", class: "btn", onclick: () => dialog.close() }, "Cancel"), save));
+  form.onsubmit = act(async e => {
+    e.preventDefault();
+    if (named) { const r = await api("name_group", { cluster: x.cluster, name: name.value.trim(), without: [...wrong] }); dialog.close(); if (wrong.size) { toast(`${r.name}: ${count(r.faces, "face", "faces")} saved`); const y = main.scrollTop; await draw.people(); main.scrollTop = y; } else named(`${r.name}: ${count(r.faces, "face", "faces")} saved`); }
+    else { const r = await api("take_out", { id: x.id, faces: [...wrong] }); dialog.close(); toast(`${count(r.faces, "face", "faces")} taken out`); route(); }
+  });
+  tell(); dialog.replaceChildren(form); dialog.showModal();
 }
 function renamePerson(p) {
   const input = h("input", { class: "field", value: p.name, required: true }), also = h("input", { class: "field", value: p.also.join(", "), placeholder: "Nickname, last name", autocomplete: "off" });

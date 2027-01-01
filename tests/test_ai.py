@@ -242,12 +242,13 @@ def test_parse_query(conn):
 # ---------- people: clustering ----------
 def blob_faces(conn, centers, per=6, noise=0.02, seed=0):
     rng = np.random.default_rng(seed)
-    add_photo(conn, f"p{seed}", unit(1, 0))
     ids = []
-    for c in centers:
-        for _ in range(per):
+    for k, c in enumerate(centers):
+        for i in range(per):
+            photo = f"p{seed}-{k}-{i}"
+            add_photo(conn, photo, unit(1, 0))
             v = np.asarray(c, np.float32) + rng.normal(0, noise, len(c)).astype(np.float32)
-            ids.append(add_face(conn, f"p{seed}", v / np.linalg.norm(v)))
+            ids.append(add_face(conn, photo, v / np.linalg.norm(v)))
     return ids
 
 
@@ -257,6 +258,33 @@ def test_recluster_separates_identities(conn):
     lab = {r["id"]: r["cluster"] for r in conn.execute("SELECT id, cluster FROM face")}
     a, b = {lab[i] for i in ids[:6]}, {lab[i] for i in ids[6:]}
     assert len(a) == len(b) == 1 and a != b and -1 not in a | b
+
+
+def test_two_faces_of_one_photo_are_two_people(conn):
+    """Brothers who look alike: eight photos with both of them, and some of one alone."""
+    rng = np.random.default_rng(3)
+    a, b = np.array([1, .9] + [0] * 30, np.float32), np.array([.9, 1] + [0] * 30, np.float32)
+
+    def face(photo, c):
+        v = c + rng.normal(0, .004, len(c)).astype(np.float32)
+        return add_face(conn, photo, v / np.linalg.norm(v))
+    both = []
+    for i in range(8):
+        add_photo(conn, f"b{i}", unit(1, 0))
+        both.append((face(f"b{i}", a), face(f"b{i}", b)))
+    for i in range(5):
+        add_photo(conn, f"a{i}", unit(1, 0))
+        both.append((face(f"a{i}", a), None))
+    assert people.recluster(conn, min_cluster_size=4) == 2
+    lab = {r["id"]: r["cluster"] for r in conn.execute("SELECT id, cluster FROM face")}
+    assert len({lab[x] for x, _ in both}) == 1 and len({lab[y] for _, y in both if y}) == 1
+    assert lab[both[0][0]] != lab[both[0][1]]
+
+
+def test_recluster_leaves_strangers_alone(conn):
+    ids = blob_faces(conn, [np.eye(16, dtype=np.float32)[i] for i in range(12)], per=1)
+    assert people.recluster(conn, min_cluster_size=4) == 0
+    assert {r["cluster"] for r in conn.execute("SELECT cluster FROM face")} == {-1} and len(ids) == 12
 
 
 def test_recluster_too_few_faces_and_keeps_named(conn):
@@ -282,6 +310,77 @@ def test_assign_known_threshold_and_vote(conn):
     assert people.assign_known(conn) == 2
     own = {r["id"]: (r["person_id"], r["manual"]) for r in conn.execute("SELECT id, person_id, manual FROM face")}
     assert own[near_a] == (pid_a, 0) and own[near_b] == (pid_b, 0) and own[far][0] is None
+
+
+def test_a_face_taken_out_is_not_given_back(conn):
+    ids = blob_faces(conn, [unit(1, 0, 0)], per=6)
+    conn.execute("UPDATE face SET cluster=5")
+    people.name_cluster(conn, 5, "Sam")
+    sam = people.find_person(conn, "Sam")
+    people.take_out(conn, sam, ids[:1])
+    assert people.assign_known(conn) == 0
+    people.merge_persons(conn, sam, people.person_id(conn, "Samuel"))  # the same person under another name
+    assert people.assign_known(conn) == 0
+    people.assign_face(conn, ids[0], "Samuel")  # the user changed their mind
+    assert conn.execute("SELECT COUNT(*) FROM not_person").fetchone()[0] == 0
+
+
+def test_a_face_taken_out_is_still_there_after_grouping_again(conn):
+    ids = blob_faces(conn, [unit(1, 0, 0), unit(0, 1, 0)], per=6)
+    conn.execute("UPDATE face SET cluster=5")
+    people.name_cluster(conn, 5, "Sam", without=ids[:1] + ids[6:])
+    people.recluster(conn)
+    got = {g["size"]: g["faces"] for g in people.clusters(conn, min_size=4)}
+    assert got[1] == ids[:1] and sorted(got[6]) == ids[6:]
+
+
+def test_joining_people_during_matching_leaves_no_face_behind(conn, monkeypatch):
+    ids = blob_faces(conn, [unit(1, 0, 0)], per=6)
+    for i in ids[:3]:
+        people.assign_face(conn, i, "Kid")
+    load = people._load_faces
+
+    def meanwhile(c, where):
+        got = load(c, where)
+        if where == "person_id IS NULL":
+            people.merge_persons(c, people.find_person(c, "Kid"), people.person_id(c, "Ann"))
+        return got
+    monkeypatch.setattr(people, "_load_faces", meanwhile)
+    assert people.assign_known(conn) == 0
+    assert conn.execute("SELECT COUNT(*) FROM face WHERE person_id NOT IN (SELECT id FROM person)").fetchone()[0] == 0
+
+
+def test_a_face_taken_out_during_matching_stays_out(conn, monkeypatch):
+    ids = blob_faces(conn, [unit(1, 0, 0)], per=6)
+    for i in ids[:3]:
+        people.assign_face(conn, i, "Sam")
+    argsort = np.argsort
+
+    def meanwhile(*a, **kw):  # after the notes were read, before anything is written
+        conn.execute("INSERT OR IGNORE INTO not_person(face_id, person_id) SELECT ?, id FROM person", (ids[3],))
+        return argsort(*a, **kw)
+    monkeypatch.setattr(np, "argsort", meanwhile)
+    assert people.assign_known(conn) == 2
+    assert conn.execute("SELECT person_id FROM face WHERE id=?", (ids[3],)).fetchone()[0] is None
+
+
+def test_an_error_leaves_nothing_half_done(conn):
+    pid = people.person_id(conn, "Sam")
+    conn.commit()
+    with pytest.raises(TypeError):
+        people.merge_persons(conn, pid, 999)
+    assert not conn.in_transaction and people.find_person(conn, "Sam") == pid
+
+
+def test_group_numbers_are_never_used_again(conn):
+    blob_faces(conn, [unit(1, 0, 0)], per=5)
+    people.recluster(conn)
+    first = conn.execute("SELECT MAX(cluster) FROM face").fetchone()[0]
+    people.recluster(conn, min_cluster_size=5)
+    conn.execute("UPDATE face SET cluster=-1")
+    conn.commit()
+    people.recluster(conn)
+    assert conn.execute("SELECT MIN(cluster) FROM face").fetchone()[0] > first
 
 
 def test_assign_known_without_named_faces(conn):

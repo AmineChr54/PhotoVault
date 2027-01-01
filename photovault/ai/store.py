@@ -21,6 +21,9 @@ CREATE TABLE IF NOT EXISTS person (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT 
 CREATE TABLE IF NOT EXISTS alias (person_id INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY (person_id, name));
 -- in the database, so that it also works when an older version joins two people: ids can be given out again
 CREATE TRIGGER IF NOT EXISTS alias_goes_with_person AFTER DELETE ON person BEGIN DELETE FROM alias WHERE person_id=OLD.id; END;
+-- the user said that this face is not this person
+CREATE TABLE IF NOT EXISTS not_person (face_id INTEGER NOT NULL, person_id INTEGER NOT NULL, PRIMARY KEY (face_id, person_id));
+CREATE TRIGGER IF NOT EXISTS not_person_goes_with_person AFTER DELETE ON person BEGIN DELETE FROM not_person WHERE person_id=OLD.id; END;
 CREATE TABLE IF NOT EXISTS face (
     id INTEGER PRIMARY KEY,
     hash TEXT NOT NULL,

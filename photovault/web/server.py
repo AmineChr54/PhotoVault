@@ -290,14 +290,14 @@ class App:
             self.local.ai = store.connect()
         return self.local.ai
 
-    def people(self, _q):
-        c = self.ai
+    def people(self, q):
+        c, show = self.ai, min(max(int(q.get("show") or 24), 1), 2000)
 
         def card(p):
             return {**p, "face": next(iter(people.person_faces(c, p["id"], 1)), None)}
         total = self.conn.execute("SELECT COUNT(*) FROM files WHERE kind='image'").fetchone()[0]
         return {"people": [{**card(p), "also": people.also_called(c, p["id"])} for p in people.persons(c)], "hidden": [card(p) for p in people.persons(c, hidden=True)],
-                "groups": people.clusters(c, limit=20, min_size=4), "photos": total,
+                "groups": people.clusters(c, limit=show, min_size=4), "all_groups": people.count_clusters(c, 4), "photos": total,
                 "scanned": c.execute("SELECT COUNT(*) FROM seen").fetchone()[0],
                 "faces": c.execute("SELECT COUNT(*) FROM face WHERE rejected=0").fetchone()[0]}
 
@@ -310,11 +310,28 @@ class App:
         return {"id": p["id"], "name": p["name"], "also": people.also_called(self.ai, p["id"]), "hidden": bool(p["hidden"]),
                 "files": [r["id"] for r in self.conn.execute("SELECT id, path FROM files WHERE kind='image'") if r["path"] in want]}
 
+    def group(self, q):
+        """Faces of an unnamed group, or of a person."""
+        if q.get("person"):
+            n = self.ai.execute("SELECT COUNT(*) FROM face WHERE person_id=? AND rejected=0", (int(q["person"]),)).fetchone()[0]
+            return {"faces": people.person_faces(self.ai, int(q["person"]), 300), "size": n}
+        n = self.ai.execute("SELECT COUNT(*) FROM face WHERE cluster=? AND person_id IS NULL AND rejected=0", (int(q["cluster"]),)).fetchone()[0]
+        return {"faces": people.cluster_faces(self.ai, int(q["cluster"])), "size": n}
+
+    def take_out(self, b):
+        return {"faces": people.take_out(self.ai, int(b["id"]), self._faces(b.get("faces")))}
+
+    @staticmethod
+    def _faces(ids):
+        if not isinstance(ids, list):
+            raise ValueError("Faces must be a list")
+        return [int(i) for i in ids]
+
     def name_group(self, b):
         name = str(b.get("name") or "").strip()
         if not name:
             raise ValueError("Type a name first")
-        n = people.name_cluster(self.ai, int(b["cluster"]), name)
+        n = people.name_cluster(self.ai, int(b["cluster"]), name, self._faces(b.get("without") or []))
         who = self.ai.execute("SELECT name FROM person WHERE id=?", (people.find_person(self.ai, name),)).fetchone()
         return {"faces": n, "name": who["name"]}
 
@@ -616,9 +633,9 @@ class App:
         return {}
 
 
-GET = {"timeline", "periods", "item", "care", "job", "people", "person", "notes", "search", "hints", "map", "suggestions", "light", "phone"}
+GET = {"timeline", "periods", "item", "care", "job", "people", "person", "group", "notes", "search", "hints", "map", "suggestions", "light", "phone"}
 POST = {"save_period", "remove_period", "cover", "reveal", "scan", "backup", "undo", "cancel", "classic",
-        "name_group", "hide_group", "hide_person", "rename_person", "send_note", "remove_note",
+        "name_group", "take_out", "hide_group", "hide_person", "rename_person", "send_note", "remove_note",
         "mark", "set_date", "set_aside", "copy_to", "caption", "find_suggestions", "keep", "auto_edit",
         "save_edit", "say", "find_originals", "lighten",
         "add_drive", "phone_look", "phone_copy", "phone_clearable", "phone_clear", "catch_up"}
