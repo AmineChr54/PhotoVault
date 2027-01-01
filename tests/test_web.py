@@ -3,6 +3,7 @@ import gzip
 import http.client
 import json
 import os
+import struct
 import sys
 import time
 
@@ -414,6 +415,7 @@ def test_questions_and_moving_faces(faces):
     ben = d["people"][0]["id"]
     assert d["questions"] == d["same"] == 0 and d["behind"] > 0 and d["unclear"] == []
     face, path = ai.execute("SELECT f.id, s.path FROM face f JOIN seen s ON s.hash=f.hash WHERE f.person_id IS NULL AND f.rejected=0").fetchone()
+    ai.execute("UPDATE face SET emb=?", (struct.pack("<4f", 1, 0, 0, 0),))
     learn.questions(ai)
     ai.execute("INSERT INTO question VALUES (?,?,.4)", (face, ben))
     ai.commit()
