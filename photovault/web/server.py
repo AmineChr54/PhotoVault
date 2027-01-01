@@ -332,8 +332,8 @@ class App:
         name = str(b.get("name") or "").strip()
         if not name:
             raise ValueError("Type a name first")
-        n = people.name_cluster(self.ai, int(b["cluster"]), name, self._faces(b.get("without") or []))
-        who = self.ai.execute("SELECT name FROM person WHERE id=?", (people.find_person(self.ai, name),)).fetchone()
+        pid, n = people.name_group(self.ai, int(b["cluster"]), name, self._faces(b.get("without") or []))
+        who = self.ai.execute("SELECT name FROM person WHERE id=?", (pid,)).fetchone()
         return {"faces": n, "name": who["name"]}
 
     def hide_group(self, b):
@@ -345,13 +345,13 @@ class App:
 
     def rename_person(self, b):
         """A new name, or the name of someone who is already there: then both become one person. also: their other names."""
-        pid, name = int(b["id"]), str(b.get("name") or "").strip()
+        pid, (name, *more) = int(b["id"]), people.split_names(b.get("name") or "") or [""]
         if not name:
             raise ValueError("Type a name first")
         also = b.get("also")
         if also is not None and not isinstance(also, list):
             raise ValueError("Other names must be a list")
-        names = people.also_called(self.ai, pid) if also is None else also
+        names = (people.also_called(self.ai, pid) if also is None else also) + more
         other = self.ai.execute("SELECT id FROM person WHERE lower(name)=lower(?) AND id<>?", (name, pid)).fetchone()
         if other:  # only the main name: a shared nickname does not make two people one
             people.set_also_called(self.ai, pid, names)

@@ -524,22 +524,23 @@ const draw = {
     const names = h("datalist", { id: "names" }, ...d.people.flatMap(p => [h("option", { value: p.name }), ...p.also.map(n => h("option", { value: n, label: `${n} (${p.name})` }))]));
     const face = f => h("div", { class: "round" }, f && h("img", { src: `/face/${f}`, alt: "", onerror: e => e.target.remove() }));
     const group = g => {
-      const box = h("form", { class: "group" }), input = h("input", { class: "field", placeholder: "Name", "aria-label": `Name for this group of ${g.size} faces`, list: "names", autocomplete: "off" });
+      const box = h("form", { class: "group" }), input = h("input", { class: "field", placeholder: "Name", title: "Nicknames after a comma: Samuel, Sam", "aria-label": `Name for this group of ${g.size} faces`, list: "names", autocomplete: "off" });
       const done = text => { const next = box.nextElementSibling?.querySelector("input"); box.remove(); next?.focus(); toast(text); if (!main.querySelector(".group")) route(); };
       const all = h("button", { type: "button", class: "strip", title: "See all faces", "aria-label": `See all ${g.size} faces`, onclick: act(() => showFaces(g, name => { done(name); })) }, ...g.faces.slice(0, 4).map(face));
       box.append(all, h("div", { class: "line" }, input,
-        h("button", { class: "btn" }, "Save"), h("button", { type: "button", class: "btn", onclick: act(async () => { await api("hide_group", { cluster: g.cluster }); done("Hidden. You can bring them back below."); }) }, "Hide")));
+        h("button", { class: "btn" }, "Save"), h("button", { type: "button", class: "btn", title: "Keeps this group as its own person, without a name for now", onclick: act(async () => { const r = await api("name_group", { cluster: g.cluster, name: "forgot" }); done(`Saved as ${r.name}. Rename it when it comes back to you.`); }) }, "Forgot"), h("button", { type: "button", class: "btn", onclick: act(async () => { await api("hide_group", { cluster: g.cluster }); done("Hidden. You can bring them back below."); }) }, "Hide")));
       box.onsubmit = act(async e => { e.preventDefault(); const r = await api("name_group", { cluster: g.cluster, name: input.value.trim() }); done(`${r.name}: ${count(r.faces, "face", "faces")} saved`); });
       return box;
     };
     const card = p => h("button", { class: "person", onclick: () => go("people", p.id) }, face(p.face), h("b", {}, p.name), h("span", { class: "dim" }, count(p.photos, "photo", "photos")));
-    const missing = d.photos - d.scanned;
+    const missing = d.photos - d.scanned, lost = d.people.filter(p => /^Forgot \d+$/.test(p.name)), known = d.people.filter(p => !lost.includes(p));
     main.replaceChildren(h("div", { class: "page" }, names,
-      d.people.length ? h("div", { class: "people" }, ...d.people.map(card)) : null,
+      known.length ? h("div", { class: "people" }, ...known.map(card)) : null,
       d.groups.length ? h("h2", {}, "Who is this?") : null, d.groups.length ? h("div", { class: "groups" }, ...d.groups.map(group)) : null,
       d.all_groups > d.groups.length ? h("p", {}, h("button", { class: "btn", onclick: act(async () => { const y = main.scrollTop; view.groups = (view.groups || 24) + 48; await draw.people(); main.scrollTop = y; }) }, `Show more (${num(d.all_groups - d.groups.length)} left)`)) : null,
       !d.groups.length && h("p", { class: "dim" }, !d.faces ? "No faces found yet. The face scan has to run first." : d.people.length ? "Every larger group has a name." : `${count(d.faces, "face", "faces")} found. They still have to be sorted into groups.`),
       missing > 50 && d.faces ? h("p", { class: "dim" }, `${count(missing, "photo is", "photos are")} not scanned for faces yet.`) : null,
+      lost.length ? h("details", {}, h("summary", {}, `${count(lost.length, "person", "people")} whose name you forgot`), h("div", { class: "people" }, ...lost.map(card))) : null,
       d.hidden.length ? h("details", {}, h("summary", {}, count(d.hidden.length, "hidden person", "hidden people")), h("div", { class: "people" }, ...d.hidden.map(card))) : null));
   },
   async care() {
@@ -642,12 +643,12 @@ async function writeFeedback(about) {
   }
   const drawWaiting = async () => {
     const list = (await api("notes")).notes;
-    waiting.replaceChildren(...(list.length ? [h("h2", {}, "Waiting for Claude"), h("div", { class: "rows" }, ...list.map(n => h("div", {}, h("div", {},
+    waiting.replaceChildren(...(list.length ? [h("details", { open: waiting.querySelector("details")?.open }, h("summary", {}, `${count(list.length, "note", "notes")} waiting for Claude`), h("div", { class: "rows" }, ...list.map(n => h("div", {}, h("div", {},
       h("b", {}, n.text || (n.voice ? "Voice message" : "Screenshot")), h("p", {}, [new Date(n.ts * 1000).toLocaleString("en", { day: "numeric", month: "long", hour: "2-digit", minute: "2-digit", hour12: false }), n.files - n.voice ? count(n.files - n.voice, "screenshot", "screenshots") : "", n.voice && n.text ? "voice message" : ""].filter(Boolean).join("  ·  "))),
-      h("button", { type: "button", class: "btn", onclick: act(async () => { await api("remove_note", { id: n.id }); drawWaiting(); }) }, "Delete"))))] : []));
+      h("button", { type: "button", class: "btn", onclick: act(async () => { await api("remove_note", { id: n.id }); drawWaiting(); }) }, "Delete")))))] : []));
   };
   const send = h("button", { class: "main-btn" }, "Save");
-  const form = h("form", { class: "feedback" }, h("h1", {}, about ? "What is wrong with this photo?" : "Feedback"), about && h("img", { class: "about", src: thumb(about.ids[0], lib.v[lib.id.indexOf(about.ids[0])]), alt: "" }), text, shots, sound, h("div", { class: "end" }, h("button", { type: "button", class: "btn", onclick: () => dialog.close() }, "Close"), send), waiting);
+  const form = h("form", { class: "feedback" }, h("h1", {}, about ? "What is wrong with this photo?" : "Feedback"), about && h("img", { class: "about", src: thumb(about.ids[0], lib.v[lib.id.indexOf(about.ids[0])]), alt: "" }), text, shots, h("div", { class: "end" }, sound, h("button", { type: "button", class: "btn", onclick: () => dialog.close() }, "Close"), send), waiting);
   form.onpaste = e => {
     const found = [...e.clipboardData.items].filter(i => i.type === "image/png" || i.type === "image/jpeg").map(i => i.getAsFile());
     if (!found.length) return;

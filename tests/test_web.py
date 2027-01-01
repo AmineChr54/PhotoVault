@@ -317,6 +317,17 @@ def test_one_face_taken_out_can_still_be_named(faces):
     assert [(p["name"], p["faces"]) for p in ask("/api/people")[1]["people"]] in ([("Sam", 6), ("Lena", 1)], [("Lena", 1), ("Sam", 6)])
 
 
+def test_commas_and_forgotten_names(faces):
+    ask, ai, conn = faces
+    got = ask("/api/group?cluster=1")[1]["faces"]
+    assert ask("/api/name_group", "POST", {"cluster": 1, "name": "forgot", "without": got[:1]})[1] == {"faces": len(got) - 1, "name": "Forgot 1"}
+    pid = ask("/api/people")[1]["people"][0]["id"]
+    assert ask("/api/rename_person", "POST", {"id": pid, "name": "Sam Stone, Sammy"})[0].status == 200
+    p = ask("/api/people")[1]["people"][0]
+    assert (p["name"], p["also"]) == ("Sam Stone", ["Sammy"])
+    assert ask("/api/rename_person", "POST", {"id": pid, "name": " , "})[0].status == 400
+
+
 def test_an_old_page_changes_nothing(faces):
     ask, ai, conn = faces
     ai.execute("UPDATE face SET cluster=cluster+10")

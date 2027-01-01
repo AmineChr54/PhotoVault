@@ -43,7 +43,34 @@ const PhotoMap = (() => {
 .pmap .tools button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .pmap .tools svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 .pmap .credit { position: absolute; right: 6px; bottom: 6px; padding: 1px 6px; border-radius: 5px; font-size: 11px; color: var(--dim); background: var(--bg); pointer-events: none; }
+.pmap .sum { position: absolute; left: 22px; bottom: 24px; padding: 9px 18px; border-radius: 99px; background: color-mix(in srgb, var(--accent) 34%, var(--raised)); color: var(--text); pointer-events: none; z-index: 1; }
+.pmap .sum[hidden] { display: none; }
 .pmap:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }`;
+
+  /* Where the photos were taken: marks the pieces of land with a photo on them, and says how many towns and countries it were. */
+  function inside(xy, x, y) {
+    let odd = false;
+    for (let i = 0, j = xy.length - 2; i < xy.length; j = i, i += 2)
+      if (xy[i + 1] > y !== xy[j + 1] > y && x < (xy[j] - xy[i]) * (y - xy[i + 1]) / (xy[j + 1] - xy[i + 1]) + xy[i]) odd = !odd;
+    return odd;
+  }
+  function visits(points, land) {
+    const spots = new Map(), towns = new Map(), countries = new Set();
+    for (const [, lat, lon, name] of points) {
+      const x = toX(lon), y = toY(lat), cut = name ? name.lastIndexOf(", ") : -1;
+      spots.set(`${Math.round(x * 2e4)},${Math.round(y * 2e4)}`, [x, y]);  // one for every two kilometres is enough
+      if (name) countries.add(name.slice(cut + 1).trim());
+      if (name && !towns.has(name)) towns.set(name, [cut < 0 ? name : name.slice(0, cut), x, y]);
+    }
+    for (const r of land) r.been = false;
+    for (const [x, y] of spots.values())  // the smallest one around it: a country inside another one comes last
+      for (let i = land.length - 1; i >= 0; i--) {
+        const r = land[i];
+        if (r.hole || x < r.x0 || x > r.x1 || y < r.y0 || y > r.y1 || !inside(r.xy, x, y)) continue;
+        r.been = true; break;
+      }
+    return { towns, countries: countries.size };
+  }
 
   /* Clusters are made once for every whole zoom step, from the deepest up, each step out of the one below. So a cluster
      always splits into exactly the ones it was made of. A cluster that stays the same is the same object. */
@@ -120,17 +147,18 @@ const PhotoMap = (() => {
       this.tools = el("div", { className: "tools" }, icon("Zoom in", "M8 3v10M3 8h10", () => this.zoomBy(1)), icon("Zoom out", "M3 8h10", () => this.zoomBy(-1)),
         icon("Show all photos", "M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4", () => this.fit()));
       this.root = el("div", { className: "pmap", tabIndex: 0 }, el("style", { textContent: CSS }), this.canvas, this.layer, this.tools,
-        el("div", { className: "credit", textContent: "Places: GeoNames. Outlines: Natural Earth" }));
+        this.sum = el("div", { className: "sum" }), el("div", { className: "credit", textContent: "Places: GeoNames. Outlines: Natural Earth" }));
       this.root.setAttribute("role", "group");
       this.root.setAttribute("aria-label", "Map of photos. Plus and minus zoom, arrow keys move.");
       this.probe = {};
-      for (const name of ["bg", "raised", "text", "dim"]) {  // the browser turns light-dark(), var() and so on into a plain colour
-        const p = el("i", { hidden: true }); p.style.color = `var(--${name})`; this.root.append(p); this.probe[name] = getComputedStyle(p);
+      for (const name of ["bg", "raised", "text", "dim", "accent", "been"]) {  // the browser turns light-dark(), var() and so on into a plain colour
+        const p = el("i", { hidden: true }); p.style.color = name === "been" ? "color-mix(in srgb, var(--accent) 34%, var(--raised))" : `var(--${name})`; this.root.append(p); this.probe[name] = getComputedStyle(p);
       }
       box.append(this.root);
       this.g = this.canvas.getContext("2d");
       this.land = [decode(outline.land, outline.scale)]; this.lakes = [decode(outline.lakes, outline.scale)];
-      this.prepareLabels(outline);
+      this.land[0].sort((a, b) => (b.x1 - b.x0) * (b.y1 - b.y0) - (a.x1 - a.x0) * (a.y1 - a.y0));  // large ones first, so they don't cover the small ones inside
+      this.prepareLabels(outline); this.visited(points);
       this.stop = new AbortController();
       const on = (t, name, fn, more) => t.addEventListener(name, fn, { signal: this.stop.signal, ...more }), again = () => this.redraw();
       this.calm = matchMedia("(prefers-reduced-motion: reduce)");
@@ -153,7 +181,15 @@ const PhotoMap = (() => {
       this.stop.abort(); this.themes.disconnect(); this.sizes.disconnect(); this.root.remove();
       this.pins.clear(); this.leaving.clear();
     }
+    visited(points) {
+      const { towns, countries } = visits(points, this.land[0]), near = new Map(); this.land.length = 1;  // the thinned copies are made again
+      for (const [name, x, y] of towns.values()) near.set(name, [...near.get(name) || [], [x, y]]);
+      for (const t of this.towns) t.been = (near.get(t.text) || []).some(([x, y]) => Math.hypot(x - t.x, y - t.y) < .002);  // about 80 km, there is more than one Berlin
+      const n = (k, one, many) => `${k.toLocaleString("en")} ${k === 1 ? one : many}`;
+      this.sum.textContent = countries ? `${n(towns.size, "place", "places")} in ${n(countries, "country", "countries")}` : ""; this.sum.hidden = !countries;
+    }
     setPoints(points) {
+      this.visited(points);
       for (const p of [...this.pins.values(), ...this.leaving]) p.el.remove();
       this.pins.clear(); this.leaving.clear();
       this.points = points; this.levels = cluster(points); this.redraw();
@@ -345,7 +381,7 @@ const PhotoMap = (() => {
       g.fillStyle = c.bg; g.fillRect(0, 0, w, h);
       g.lineJoin = "round"; g.lineWidth = 1; g.strokeStyle = c.dim;
       const land = this.rings(this.land, this.view.z), lakes = this.rings(this.lakes, this.view.z);
-      g.fillStyle = c.raised; this.trace(land, r => r.hole || g.fill());  // a hole in a country is another country
+      this.trace(land, r => { if (!r.hole) { g.fillStyle = r.been ? c.been : c.raised; g.fill(); } });  // a hole in a country is another country
       g.globalAlpha = .3; this.trace(land, () => g.stroke());
       g.globalAlpha = 1; this.trace(lakes, r => { g.fillStyle = r.hole ? c.raised : c.bg; g.fill(); });  // or an island
       g.globalAlpha = .3; this.trace(lakes, () => g.stroke()); g.globalAlpha = 1;
@@ -386,8 +422,8 @@ const PhotoMap = (() => {
           if (l.land !== land) continue;
           const a = (l.x - x) * s + w / 2, b = (l.y - y) * s + h / 2;
           if (a < -l.w || a > w + l.w || b < -20 || b > h + 20) continue;
-          if (!land) { g.beginPath(); g.arc(a, b, 2, 0, 7); g.fill(); }
-          const t = land ? b : b + 11;
+          if (!land) { g.fillStyle = l.been ? c.accent : c.text; g.beginPath(); g.arc(a, b, l.been ? 3.5 : 2, 0, 7); g.fill(); }
+          const t = land ? b : b + 11; if (!land) g.fillStyle = l.been ? c.accent : c.text;
           g.strokeText(l.text, a, t); g.fillText(l.text, a, t);
         }
       }
