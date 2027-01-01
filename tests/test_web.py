@@ -263,6 +263,27 @@ def test_other_names(faces):
     assert ask("/api/rename_person", "POST", {"id": pid, "name": "Sam", "also": "x"})[0].status == 400
 
 
+def test_nicknames_of_hidden_and_deleted_people(faces):
+    from photovault.ai import people
+    ask, ai, conn = faces
+    ask("/api/name_group", "POST", {"cluster": 1, "name": "Ben Stone"})
+    ben = people.find_person(ai, "Ben Stone")
+    people.set_also_called(ai, ben, ["Benny; B, Stone", "Benny"])
+    assert people.also_called(ai, ben) == ["Benny B Stone", "Benny"]
+    people.set_hidden(ai, ben, True)
+    assert ask("/api/name_group", "POST", {"cluster": 2, "name": "Benny"})[1] == {"faces": 4, "name": "Benny"}
+    assert [(p["name"], p["photos"]) for p in ask("/api/people")[1]["people"]] == [("Benny", 1)]
+    # an older version joins people without knowing about other names
+    other = people.find_person(ai, "Benny")
+    people.set_also_called(ai, other, ["Jam"])
+    ai.execute("UPDATE face SET person_id=? WHERE person_id=?", (ben, other))
+    ai.execute("DELETE FROM person WHERE id=?", (other,))
+    ai.commit()
+    assert people.find_person(ai, "Jam") is None
+    new = people.person_id(ai, "Carla")
+    assert new == other and people.also_called(ai, new) == []  # the id is used again, the nickname is not
+
+
 def test_two_people_with_the_same_first_name(faces):
     from photovault.ai import people
     ask, ai, conn = faces
@@ -281,6 +302,9 @@ def test_two_people_with_the_same_first_name(faces):
     people.set_hidden(ai, b, True)
     assert found("lake") == 0 and found("sam") == 2
     people.set_hidden(ai, b, False)
+    assert ask("/api/rename_person", "POST", {"id": a, "name": "Sam"})[1] == {"id": a}  # a nickname of somebody else joins nobody
+    assert len(ask("/api/people")[1]["people"]) == 2
+    people.rename_person(ai, a, "Sam Stone")
     people.merge_persons(ai, b, a)
     assert people.also_called(ai, a) == ["Boss", "Sam Lake", "Sam"] and found("sam lake") == 3
     assert ai.execute("SELECT COUNT(*) FROM alias WHERE person_id=?", (b,)).fetchone()[0] == 0

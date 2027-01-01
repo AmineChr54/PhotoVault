@@ -9,15 +9,15 @@ STOP = {"and", "with", "und", "et", "mit", "avec", "&", ","}
 
 
 # ---------- SQL only ----------
-def find_person(conn, name: str, rather=None) -> int | None:
-    """Who has this name, or this other name. Raises ValueError if it is the other name of several people and not of `rather`."""
+def find_person(conn, name: str) -> int | None:
+    """Who has this name, or this other name. Raises ValueError if it is the other name of several people. Other names of
+    hidden people don't count, otherwise somebody else's photos would be hidden too."""
     name = name.strip()
     row = conn.execute("SELECT id FROM person WHERE lower(name)=lower(?)", (name,)).fetchone()
     if row:
         return row["id"]
-    also = {r["person_id"] for r in conn.execute("SELECT person_id, name FROM alias") if r["name"].casefold() == name.casefold()}
-    if rather in also:
-        return rather
+    also = {r["person_id"] for r in conn.execute(
+        "SELECT a.person_id, a.name FROM alias a JOIN person p ON p.id=a.person_id WHERE p.hidden=0") if r["name"].casefold() == name.casefold()}
     if len(also) > 1:
         raise ValueError(f"Several people are called {name}. Type the full name")
     return next(iter(also), None)
@@ -36,7 +36,7 @@ def set_also_called(conn, pid: int, names) -> None:
     """Other names of a person, such as nicknames. Two people can share one, a search then finds both."""
     main, new = conn.execute("SELECT name FROM person WHERE id=?", (pid,)).fetchone()["name"], {}
     for n in names:
-        n = " ".join(str(n).split())
+        n = " ".join(re.sub(r"[,;]", " ", str(n)).split())  # the page lists them with commas
         if n and n.casefold() != main.casefold():
             new.setdefault(n.casefold(), n)
     conn.execute("DELETE FROM alias WHERE person_id=?", (pid,))
@@ -94,7 +94,6 @@ def merge_persons(conn, src: int, dst: int) -> None:
     names = also_called(conn, dst) + ([gone["name"]] if gone and not gone["hidden"] else []) + also_called(conn, src)
     conn.execute("UPDATE face SET person_id=? WHERE person_id=?", (dst, src))
     conn.execute("DELETE FROM person WHERE id=?", (src,))
-    conn.execute("DELETE FROM alias WHERE person_id=?", (src,))
     set_also_called(conn, dst, names)
 
 

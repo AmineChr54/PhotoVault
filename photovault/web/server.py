@@ -173,7 +173,7 @@ class App:
             "SELECT DISTINCT s.path FROM tag t JOIN photo_tag x ON x.tag_id=t.id JOIN seen s ON s.hash=x.hash WHERE x.rejected=0 "
             f"AND lower(t.name) IN ({','.join('?' * len(junk.DOCUMENT_TAGS))})", tuple(junk.DOCUMENT_TAGS))}
         return {"periods": [cover(p) for p in periods.listing(self.conn, without=hidden | papers)],
-                "today": [cover(d) for d in periods.on_this_day(self.conn, without=hidden)]}
+                "today": [cover(d) for d in periods.on_this_day(self.conn, without=hidden, no_cover=papers)]}
 
     def item(self, q):
         r = self.file_row(q["id"])
@@ -334,11 +334,11 @@ class App:
         if also is not None and not isinstance(also, list):
             raise ValueError("Other names must be a list")
         names = people.also_called(self.ai, pid) if also is None else also
-        other = people.find_person(self.ai, name, rather=pid)
-        if other not in (None, pid):
+        other = self.ai.execute("SELECT id FROM person WHERE lower(name)=lower(?) AND id<>?", (name, pid)).fetchone()
+        if other:  # only the main name: a shared nickname does not make two people one
             people.set_also_called(self.ai, pid, names)
-            people.merge_persons(self.ai, pid, other)
-            return {"id": other}
+            people.merge_persons(self.ai, pid, other["id"])
+            return {"id": other["id"]}
         people.rename_person(self.ai, pid, name)
         people.set_also_called(self.ai, pid, names)
         return {"id": pid}
