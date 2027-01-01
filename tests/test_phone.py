@@ -1045,6 +1045,39 @@ def test_goes_on_by_itself_when_the_phone_is_back(env, on):
     assert not any(a[:2] == ["-s", "ANOTHER"] for a in env.log())
 
 
+def test_a_file_that_failed_is_reported_although_an_older_version_is_here(env):
+    env.target("E")
+    env.shoot("a.jpg", b"old" * 99)
+    assert phone.run_on(env.conn, env.s, env.phone())["copied"] == 1
+    env.shoot("a.jpg", b"edited" * 99, mtime=T + 9)
+    env.set(faults=[("pull", 0, "wrong")])
+    r = phone.run_on(env.conn, env.s, env.phone())
+    assert r["copied"] == 0 and [p for p, _ in r["skipped"]] == [CAMERA + "a.jpg"] and len(r["missed"]) == 1
+
+
+def test_a_restarted_phone_has_to_be_unlocked_first(env):
+    env.target("E", "F")
+    for i, n in enumerate("abc"):
+        env.shoot(f"{n}.jpg", n.encode() * 99, mtime=T + i)
+    ids = [i["id"] for i in env.look()["items"]]
+    env.set(faults=[("list", 1, "locked")])  # locked before the first file
+    said = []
+
+    def progress(done, total, text=""):
+        if "goes on by itself" in text:
+            said.append(text)
+            env.set(faults=[], devices=[{"serial": SERIAL, "state": "device", "model": "Test 9"}])
+            if len(said) == 1:  # adb is back before the phone is unlocked, and a drive was taken away
+                env.set(faults=[("list", 1, "locked")])
+                os.rename(env.tmp / "F", env.tmp / "away")
+        elif text.startswith("Copying from the phone 2/3"):
+            env.set(faults=[("pull", 1, "unplug")])
+    r = phone.run_on(env.conn, env.s, env.phone(), ids=ids, progress=progress)
+    assert (r["status"], r["copied"], r["skipped"]) == ("ok", 3, []), (r, said)
+    assert len(said) == 2 and "disconnected" in said[0] and "Unlock the phone once" in said[1]
+    assert {os.path.basename(os.path.dirname(d["path"])): d["problem"] for d in r["drives"]} == {"E": "", "F": phone.GONE} and len(env.stored("E")) == 3
+
+
 def test_does_not_wait_for_ever(env, monkeypatch):
     env.target("E")
     env.shoot("a.jpg")

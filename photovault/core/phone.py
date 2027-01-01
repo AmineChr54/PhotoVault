@@ -953,10 +953,11 @@ def run(conn, settings, phone, ids=None, partly=False, progress=_noop, cancel=No
         drives    [{"name", "path", "files", "bytes", "problem"}]; problem: "disconnected", "full" or a text
         later     result of catch_up() or None
         op        number in the history or None
-        lost      which of STATES ended it, or None"""
+        lost      which of STATES ended it, or None
+        missed    numbers in phone_files of the skipped ones, in the same order"""
     lighten._ready(conn)
     out = {"status": "ok", "copied": 0, "bytes": 0, "lighter": 0, "after": 0, "full": {}, "known": 0, "only_here": 0, "skipped": [],
-           "drives": [], "later": None, "op": None, "lost": None}
+           "drives": [], "later": None, "op": None, "lost": None, "missed": []}
     goals = []
     try:
         if ids is None:
@@ -975,6 +976,8 @@ def run(conn, settings, phone, ids=None, partly=False, progress=_noop, cancel=No
                 raise _Stop(short)
         _stage(settings, clean=True)  # left by a crash
         stage = _stage(settings)
+        if rows:
+            phone.files([])  # a phone that was restarted and is still locked would seem to be empty
         meter, step, sums = _Meter(progress, total * (1 + len(goals))), 0, {}
         for i, row in enumerate(rows, 1):
             _check(cancel)
@@ -1000,6 +1003,7 @@ def run(conn, settings, phone, ids=None, partly=False, progress=_noop, cancel=No
                 if _full(e):
                     raise _Stop("The disk of this PC is full") from None
                 out["skipped"].append((row["path"], str(e)))
+                out["missed"].append(row["id"])
             finally:
                 conn.commit()
                 for n in os.listdir(stage):
@@ -1030,7 +1034,9 @@ def _again(settings, phone_id, wait, progress, cancel) -> Phone | None:
     while True:
         _check(cancel)
         try:
-            return connect(settings, phone_id)
+            phone = connect(settings, phone_id)
+            phone.files([])  # raises while it is locked
+            return phone
         except PhoneError as e:
             if e.state in ("no_adb", "several") or time.monotonic() > end:
                 return None
@@ -1046,9 +1052,15 @@ def run_on(conn, settings, phone, ids=None, partly=False, progress=_noop, cancel
     like the first. Gives up when the phone stays away for `wait` seconds, or drops off five times without one more file."""
     all_, idle = None, 0
     while True:
-        r = run(conn, settings, phone, ids, partly, progress, cancel)
+        try:
+            r = run(conn, settings, phone, ids, partly, progress, cancel)
+        except OSError as e:
+            if all_ is None:
+                raise
+            all_.update(status=f"stopped: {e}", lost=None)  # what came over before still counts
+            break
         if all_ is None:
-            all_, drives, skipped = r, {d["path"]: d for d in r["drives"]}, dict(r["skipped"])
+            all_, drives, skipped = r, {d["path"]: d for d in r["drives"]}, dict(zip(r["missed"], r["skipped"]))
         else:
             for k in ("copied", "bytes", "lighter", "after", "known", "only_here"):
                 all_[k] += r[k]
@@ -1057,7 +1069,9 @@ def run_on(conn, settings, phone, ids=None, partly=False, progress=_noop, cancel
             for d in r["drives"]:
                 was = drives.get(d["path"], {"files": 0, "bytes": 0})
                 drives[d["path"]] = {**d, "files": was["files"] + d["files"], "bytes": was["bytes"] + d["bytes"]}
-            skipped.update(r["skipped"])
+            for path in drives.keys() - {d["path"] for d in r["drives"]}:
+                drives[path] = {**drives[path], "problem": GONE}  # was there before the phone dropped off
+            skipped.update(zip(r["missed"], r["skipped"]))
             all_.update(status=r["status"], lost=r["lost"], later=r["later"] or all_["later"], op=r["op"] or all_["op"])
         idle = 0 if r["copied"] or r["known"] else idle + 1
         if not r["lost"] or idle >= 5:
@@ -1070,8 +1084,9 @@ def run_on(conn, settings, phone, ids=None, partly=False, progress=_noop, cancel
         if back is None:
             break
         phone = back
-    here = {r["path"] for r in conn.execute("SELECT path FROM phone_files WHERE phone=? AND state IN ('done', 'known')", (phone.id,))}
-    all_["drives"], all_["skipped"] = list(drives.values()), [x for x in skipped.items() if x[0] not in here]  # a later round may have got it
+    here = {r["id"] for r in conn.execute("SELECT id FROM phone_files WHERE phone=? AND state IN ('done', 'known')", (phone.id,))}
+    skipped = {i: x for i, x in skipped.items() if i not in here}  # a later round may have got it. By number: an older version has the same path
+    all_.update(drives=list(drives.values()), missed=list(skipped), skipped=list(skipped.values()))
     return all_
 
 

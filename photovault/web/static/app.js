@@ -677,7 +677,7 @@ function outcome(j) {
   if ("edited" in r) return `Saved as ${r.edited}. The original is unchanged.`;
   const rest = () => (r.left ? `. ${count(r.left, "file", "files")} not: ${r.why}` : "") + (r.status?.startsWith("stopped") ? `. ${r.status}` : "");
   if ("phone_new" in r) return r.phone_new ? `${count(r.phone_new, "new photo or video", "new photos and videos")} on the phone` : "Nothing new on the phone";
-  if ("phone_copied" in r) return `${count(r.phone_copied, "file", "files")} copied` + (r.only_here ? `. ${num(r.only_here)} are only on this PC until a drive is connected` : "") + rest();
+  if ("phone_copied" in r) return `${count(r.phone_copied, "file", "files")} copied` + (r.only_here ? `. ${num(r.only_here)} are only on this PC until a drive is connected` : "") + (r.drives?.length ? `. Not everything reached the drive ${r.drives.join(", ")}` : "") + rest();
   if ("phone_clearable" in r) return `${count(r.phone_clearable, "file is", "files are")} safely stored`;
   if ("phone_cleared" in r) return `${count(r.phone_cleared, "file", "files")} moved to the phone's trash` + rest();
   if ("caught_up" in r) return `${count(r.caught_up, "original", "originals")} copied to the drives`;

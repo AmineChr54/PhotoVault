@@ -512,7 +512,8 @@ class App:
                 with contextlib.suppress(phone.PhoneError):  # unplugged right after the last file: everything was copied
                     self._offer(phone.clearable(c, s, device, p, x))
             return {"phone_copied": r["copied"], "bytes": r["bytes"], "after": r["after"], "only_here": r["only_here"],
-                    "left": len(r["skipped"]), "why": r["skipped"][0][1] if r["skipped"] else "", "status": r["status"]}
+                    "left": len(r["skipped"]), "why": r["skipped"][0][1] if r["skipped"] else "", "status": r["status"],
+                    "drives": [f"{d['name'] or d['path']}: {d['problem']}" for d in r["drives"] if d["problem"]]}
         return self._start("Copying from the phone", fn)
 
     def phone_clearable(self, b):
