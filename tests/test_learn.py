@@ -96,6 +96,26 @@ def test_wrong_looking_ones_are_taken_out_and_nobody_is_in_a_photo_twice(world):
     assert [world.owner(a), world.owner(b)].count(world.ids[4]) <= 1 and world.owner(c) != world.ids[5]
 
 
+def test_a_question_says_who_else_it_could_be(world):
+    conn, (a, b, c, d, e, *_) = world.conn, world.ids
+    mix = world.who[0] + .9 * world.who[1] + .8 * world.who[2] + 2 * world.who[3] + .6 * world.who[4]
+    f = world.face(unit(mix), photo="party")
+    world.face(world.look(1), b, 1, photo="party")  # B is in this photo already
+    learn.ready(conn)
+    conn.execute("INSERT INTO question(face_id, person_id, score) VALUES (?,?,.4)", (f, a))
+    conn.execute("INSERT INTO not_person(face_id, person_id) VALUES (?,?)", (f, c))  # and C was ruled out
+    conn.execute("UPDATE person SET name='Forgot 1' WHERE id=?", (e,))  # a name that says nothing
+    conn.commit()
+    q = next(x for x in learn.questions(conn, a) if x["face"] == f)
+    got = [x["person"] for x in q["else"]]
+    assert got[0] == d and len(got) == 3 and not {a, b, c, e} & set(got)
+    assert all(world.owner(x["face"]) == x["person"] and x["name"].startswith("Person ") for x in q["else"])
+    people.set_hidden(conn, d, True)
+    assert d not in [x["person"] for x in next(x for x in learn.questions(conn, a) if x["face"] == f)["else"]]
+    people.this_is(conn, f, "Somebody New")  # the answer can also be a new person
+    assert all(x["face"] != f for x in learn.questions(conn, a))
+
+
 def test_questions_and_answers(world):
     conn, pid = world.conn, world.ids[0]
     learn.learn(conn)

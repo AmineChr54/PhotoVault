@@ -234,13 +234,40 @@ OPEN = ("FROM question q JOIN face f ON f.id=q.face_id JOIN person p ON p.id=q.p
 
 
 def questions(conn, pid=None, limit=30) -> list:
-    """Is this them? [{"face", "person", "name", "like": faces of them}], the most likely first, people with a real name before
-    those whose name was forgotten."""
+    """Is this them? [{"face", "person", "name", "like": faces of them, "else": who it could be instead}], the most likely first,
+    people with a real name before those whose name was forgotten."""
     ready(conn)
     rows = conn.execute(f"SELECT q.face_id, q.person_id, p.name {OPEN} "
                         "ORDER BY p.name GLOB 'Forgot [0-9]*', q.score DESC LIMIT ?2", (pid, limit)).fetchall()
     like = {p: people.person_faces(conn, p, 3) for p in {r["person_id"] for r in rows}}
-    return [{"face": r["face_id"], "person": r["person_id"], "name": r["name"], "like": like[r["person_id"]]} for r in rows]
+    other = _others(conn, {r["face_id"]: r["person_id"] for r in rows})
+    return [{"face": r["face_id"], "person": r["person_id"], "name": r["name"], "like": like[r["person_id"]], "else": other.get(r["face_id"], [])} for r in rows]
+
+
+def _others(conn, asked, n=3) -> dict:
+    """asked: {face: the person it is asked about}. {face: [{"person", "name", "face": theirs that looks most like it}]}: who
+    else looks like it, without those who were ruled out or are in that photo already."""
+    try:
+        import numpy as np
+    except ImportError:
+        return {}
+    name = dict(conn.execute("SELECT id, name FROM person WHERE hidden=0 AND kind='' AND name NOT GLOB 'Forgot [0-9]*'").fetchall())
+    ids, q = _load_faces(conn, f"id IN ({','.join(map(str, asked)) or 0})")
+    have, x = _load_faces(conn, "manual=1 AND person_id IS NOT NULL")
+    face = {r["id"]: r for r in conn.execute("SELECT id, hash, person_id FROM face")}
+    keep = [k for k, i in enumerate(have) if i in face and face[i]["person_id"] in name]
+    if not ids or not keep:
+        return {}
+    have, x = np.array(have)[keep], _unit(x[keep])
+    own = np.array([face[i]["person_id"] for i in have.tolist()])
+    never = {(r["face_id"], r["person_id"]) for r in conn.execute("SELECT face_id, person_id FROM not_person")}
+    there = {(r["hash"], r["person_id"]) for r in conn.execute("SELECT hash, person_id FROM face WHERE manual=1 AND rejected=0")}
+    rows, out = {int(p): np.flatnonzero(own == p) for p in np.unique(own)}, {}
+    for i, near in zip(map(int, ids), _unit(q) @ x.T):
+        fits = [(float(np.sort(near[r])[-3:].mean()), p, int(have[r[near[r].argmax()]])) for p, r in rows.items()
+                if p != asked[i] and (i, p) not in never and (face[i]["hash"], p) not in there]
+        out[i] = [{"person": p, "name": name[p], "face": f} for _, p, f in sorted(fits, reverse=True)[:n]]
+    return out
 
 
 def count(conn, pid=None) -> int:

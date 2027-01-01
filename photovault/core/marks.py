@@ -136,17 +136,16 @@ def set_rough(conn, ids, day: str) -> tuple:
     return was, now
 
 
-def _follow(conn, key, here) -> str:
-    """The key this photo has now: it is another one once there is only a lighter copy of it, or its original came back."""
+def _follow(conn, key, here) -> list:
+    """The keys this photo has now: another one once there is only a lighter copy of it, or its original came back. Two, if
+    only one of two identical files was made lighter."""
     seen, todo = {key}, [key]
     while todo:
         k = todo.pop(0)
-        if k in here:
-            return k
         new = {r[0] for r in conn.execute("SELECT key FROM lightened WHERE was=?1 UNION SELECT was FROM lightened WHERE key=?1", (k,))} - seen
         seen |= new
         todo += sorted(new)
-    return key
+    return sorted(seen & here) or [key]
 
 
 def put_back(conn, was, now) -> int:
@@ -160,11 +159,12 @@ def put_back(conn, was, now) -> int:
         own = dict(conn.execute("SELECT key, date FROM marks").fetchall())
         rough = {tuple(r) for r in conn.execute("SELECT key, date FROM rough_dates")}
         cur = {k: _follow(conn, k, here) for k in {x["key"] for x in was}}
-        same = {x["key"] for x in now if (k := cur.get(x["key"])) and own.get(k) == x["own"] and ((k, x["own"]) in rough) == bool(x["rough"])}
+        same = {(x["key"], k) for x in now for k in cur.get(x["key"], ()) if own.get(k) == x["own"] and ((k, x["own"]) in rough) == bool(x["rough"])}
         back = {}
         for x in was:
-            if x["key"] in same:
-                back.setdefault(cur[x["key"]], {})[x["path"]] = x
+            for k in cur[x["key"]]:
+                if (x["key"], k) in same:
+                    back.setdefault(k, {})[x["path"]] = x
         for k, files in back.items():
             x = next(iter(files.values()))
             conn.execute("UPDATE marks SET date=? WHERE key=?", (x["own"], k))

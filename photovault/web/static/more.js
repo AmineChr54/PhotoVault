@@ -56,7 +56,16 @@ draw.ask = async id => {
   });
   const undo = act(async () => { if (busy || !done.length ) return; busy = true; try { const a = done.at(-1); if (a.undo) await api("people_undo", { n: a.undo }); else if (a.joined) { await api("undo_same", { joined: a.joined }); for (const t of todo) if (t.was?.id === a.b) { Object.assign(t, { person: a.b, name: t.was.name }); delete t.was; } } else if (a.no) await api("undo_same", a.no); else if (!a.later) await api("undo_answer", a); done.pop(); at--; } finally { busy = false; } await show(); });
   const other = q => { const next = async r => { done.push({ undo: r.undo }); at++; await show(true); };  // not only yes or no: who else, or why nobody can say
-    return [["It is somebody else", () => whoIs({ id: q.face }, next, true)], ...nameless({ say: async kind => next(await api("this_is", { face: q.face, ...asBody(kind) })) })]; };
+    return nameless({ say: async kind => next(await api("this_is", { face: q.face, ...asBody(kind) })) }); };
+  let told = "";  // in the card and not in a message, which would cover the next answers
+  const names = everyone(), really = act(async name => {  // not them, but this one: teaches more than a plain no
+    name = name.trim(); if (busy || !name || at >= todo.length) return; busy = true;
+    try { const r = await api("this_is", { face: todo[at].face, name }); done.push({ undo: r.undo }); at++; told = `${r.name} saved${r.more ? `, and ${count(r.more, "more face that looks", "more faces that look")} the same` : ""}`;
+      if (![...names.options].some(o => o.value === r.name)) names.append(h("option", { value: r.name })); } finally { busy = false; }
+    await show(true);
+  });
+  const somebody = q => { const field = h("input", { class: "field", id: "really", placeholder: "Type a name, also a new one", "aria-label": "Who it really is", list: "everyone", autocomplete: "off", onkeydown: e => { if (e.key === "Escape") { field.value = ""; field.blur(); } } });
+    return h("form", { class: "really", onsubmit: e => { e.preventDefault(); really(field.value); } }, h("span", { class: "dim" }, "No, it is"), ...q.else.map((p, i) => h("button", { type: "button", class: "btn", title: `This is ${p.name} (key ${i + 1})`, onclick: () => really(p.name) }, pic(p.face), p.name)), names, field, h("button", { class: "btn save" }, "Save")); };
   const show = async moved => {
     if (view !== here) return;
     if (at >= todo.length) {
@@ -71,13 +80,13 @@ draw.ask = async id => {
     const card = s ? h("div", { class: "ask" }, h("h1", {}, "Is this the same person?"), h("div", { class: "two" }, ...[s.a, s.b].map(p => h("div", {}, h("div", { class: "strip" }, ...p.faces.map(f => pic(f))), h("b", {}, p.name)))),
         h("p", { class: "dim" }, s.b.real ? `With Yes, ${s.b.name} becomes another name of ${s.a.name}.` : `With Yes, all of them are ${s.a.name}.`), answers)
       : h("div", { class: "ask" }, h("h1", {}, `Is this ${q.name}?`), h("div", { class: "look" }, pic(q.face, "round big"), q.photo ? h("img", { class: "whole", src: thumb(q.photo.id, q.photo.v, "l"), alt: "The whole photo", onerror: e => e.target.remove() }) : ""),
-        h("div", { class: "like" }, h("span", { class: "dim" }, `${q.name}, for comparison`), ...q.like.map(f => pic(f))), answers);
-    card.append(h("p", { class: "dim far" }, `${num(at + 1)} of ${num(todo.length)}`, done.length ? h("button", { class: "btn", onclick: undo }, "Back") : ""));
-    main.replaceChildren(card); if (moved !== undefined) card.animate([{ opacity: 0, translate: "24px 0" }, { opacity: 1, translate: "0 0" }], { duration: 220, easing: "cubic-bezier(.2,.8,.2,1)" });
+        h("div", { class: "like" }, h("span", { class: "dim" }, `${q.name}, for comparison`), ...q.like.map(f => pic(f))), answers, somebody(q));
+    card.append(h("p", { class: "dim far" }, `${num(at + 1)} of ${num(todo.length)}`, told && h("b", {}, told), done.length ? h("button", { class: "btn", onclick: undo }, "Back") : ""));
+    told = ""; main.replaceChildren(card); if (moved !== undefined) card.animate([{ opacity: 0, translate: "24px 0" }, { opacity: 1, translate: "0 0" }], { duration: 220, easing: "cubic-bezier(.2,.8,.2,1)" });
   };
   tools.replaceChildren(h("button", { class: "btn", onclick: back }, id ? "Back to the photos" : "All people"));
   here.keys = e => { const k = e.key.toLowerCase(); if (k === "y") { if (!todo[at]?.same?.b.real) say(true); }  // two names become one: only by clicking
-    else if (k === "n") say(false); else if (k === " ") { e.preventDefault(); say(null); } else if (k === "backspace") undo(); };
+    else if (k === "n") say(false); else if (k === " ") { e.preventDefault(); say(null); } else if (k === "backspace") undo(); else if (todo[at]?.else?.[+k - 1]) really(todo[at].else[+k - 1].name); else if (k === "a" && $("#really")) { e.preventDefault(); $("#really").focus(); } };
   await show();
 };
 addEventListener("keydown", e => { if (view?.keys && !dialog.open && !$(".menu") && viewer.hidden && !e.repeat && !e.ctrlKey && !e.altKey && !e.metaKey && !/INPUT|TEXTAREA|SELECT/.test(e.target.tagName) && !(e.key === " " && e.target.tagName === "BUTTON")) view.keys(e); });

@@ -1,6 +1,7 @@
 """Childhood photos: what is offered, rough dates and their undo, and what periods show. Made-up pictures and vectors only."""
 import datetime as dt
 import os
+import shutil
 import sqlite3
 import struct
 import time
@@ -9,7 +10,7 @@ import pytest
 from PIL import Image
 
 from photovault.ai import childhood, store
-from photovault.core import bestshot, config, db, edits, junk, marks, organize, periods, scanner
+from photovault.core import bestshot, config, db, edits, junk, marks, organize, periods, quarantine, scanner
 from photovault.web.search import Encoder, Vectors
 
 from .test_lighten import env, photo  # noqa: F401
@@ -307,6 +308,66 @@ def test_undo_keeps_a_day_that_was_confirmed_by_hand(lib):
     sure = state(conn)[0]
     assert sure[3] == 0
     assert marks.put_back(conn, *undo) == 1 and state(conn) == [sure, before[1]]
+
+
+def test_a_day_confirmed_on_the_lighter_copy_is_sure_for_the_original_too(env):  # noqa: F811
+    i = env.row(env.add("a.jpg"))["id"]
+    undo = marks.set_rough(env.conn, [i], "2005-11-14")
+    op = env.run()["op"]
+    marks.set_date(env.conn, [i], "2005-11-14")
+    env.undo(op)
+    sure = dates(env)
+    assert sure[0][1].startswith("2005-11-14") and sure[0][3] == 0
+    assert marks.put_back(env.conn, *undo) == 0 and dates(env) == sure
+
+
+def test_undo_reaches_both_of_two_identical_files_if_one_was_made_lighter(env):  # noqa: F811
+    p = env.add("a.jpg")
+    (env.lib / "sub").mkdir()
+    shutil.copy2(p, env.lib / "sub" / "b.jpg")
+    env.index()
+    before, i = dates(env), env.row(p)["id"]
+    undo = marks.set_rough(env.conn, [i], "2005-11-14")
+    op = env.run(ids=[i])["op"]
+    assert len({r[0] for r in env.conn.execute("SELECT size FROM files")}) == 2 and [d[3] for d in dates(env)] == [1, 1]
+    assert marks.put_back(env.conn, *undo) == 2 and dates(env) == before
+    env.undo(op)
+    env.index()
+    assert dates(env) == before
+
+
+@pytest.mark.parametrize("rough", [False, True])
+def test_old_marks_do_not_come_back_when_an_original_is_set_aside_again(env, rough):  # noqa: F811
+    p, conn = env.add("a.jpg"), env.conn
+    i = env.row(p)["id"]
+    if rough:
+        undo = marks.set_rough(conn, [i], "2005-11-14")
+    else:
+        marks.set_date(conn, [i], "2001-01-01 01:01:01")
+        marks.mark(conn, [i], hidden=True)
+    env.undo(env.run()["op"])
+    i = env.row(p)["id"]
+    if rough:
+        marks.put_back(conn, *undo)
+    else:
+        marks.set_date(conn, [i], "2002-02-02 02:02:02")
+        marks.mark(conn, [i], hidden=False)
+
+    def look():
+        return dates(env), conn.execute(f"SELECT COUNT(*) FROM files WHERE {marks.HIDDEN}").fetchone()[0]
+    before = look()
+    assert before[1] == 0
+    env.undo(quarantine.quarantine_files(conn, env.s, [(p, None)], "x", "x")["op"], raw=True)
+    assert look() == before
+
+
+def test_an_original_restored_next_to_its_lighter_copy_has_a_rough_date_too(env):  # noqa: F811
+    i = env.row(env.add("a.jpg"))["id"]
+    env.run()
+    marks.set_rough(env.conn, [i], "2005-11-14")
+    quarantine.restore(env.conn, env.s, [r[0] for r in env.conn.execute("SELECT id FROM quarantine WHERE state='in'")])
+    env.index()
+    assert [(d[1][:10], d[3]) for d in dates(env)] == [("2005-11-14", 1)] * 2
 
 
 def test_undo_says_if_there_was_nothing_to_undo_and_works_once_the_photos_are_back(lib):

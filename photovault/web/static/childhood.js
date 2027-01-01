@@ -32,7 +32,7 @@ draw.childhood = async () => {
         throw new Error("Nothing was changed: these photos have another date by now, or are set aside"); }
       const i = taken.indexOf(back); if (i >= 0) taken.splice(i, 1); forget(back);
       sel.ids.forEach(i => out.delete(i)); changes++; await sync(); if (view?.tools) { view.tools(); if (!picked.size) await pickAgain(sel.ids, lib.version); }
-      if (r.year && u.count < u.of) toast(`${num(u.of - u.count)} of ${num(u.of)} were changed since then and stay as they are`);
+      if (r.year && u.count < u.of) toast(`${num(u.of - u.count)} of ${num(u.of)} were changed or set aside since then and stay as they are`);
     });
     back.at = Date.now() / 1000; taken.push(back); if (taken.length > 30) taken.shift(); here.tools();
     toast(text(r), "Undo", back, r.year && ["Show in Life", () => showInLife(r)]);
