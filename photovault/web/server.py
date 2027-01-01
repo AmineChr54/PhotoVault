@@ -101,7 +101,7 @@ class App:
     """What the pages can ask for. Every method gets its own connection for the current thread."""
 
     def __init__(self):
-        self.seen = ("", {})  # what the page was last given: its version, and id -> (path, size, modified time)
+        self.seen = {}  # what the page was given lately, version -> {id: (path, size, modified time)}
         self.found = None  # the last tidy-up suggestions
         self.on_phone = self.off_phone = None  # what is new on the phone, and what could be cleared from it
         self.originals = None  # what the last look at a drive with originals said
@@ -147,19 +147,19 @@ class App:
                 cams.append(c)
             cam.append(cam_ids[c])
         version = secrets.token_hex(8)
-        self.seen = (version, seen)
+        self.seen = {**dict(list(self.seen.items())[-3:]), version: seen}  # a page may still be asking with the one before
         return {"id": ids, "day": days, "video": kinds, "camera": cam, "cameras": cams, "favorite": fav, "hidden": hid,
                 "v": ver, "version": version}
 
     def _chosen(self, b):
         """Rows of the photos the user picked. Ids can be given out again after a scan, so the page also sends which
         version of the library it was showing, and each id must still be the same file."""
-        version, seen = self.seen
+        seen = self.seen.get(b.get("lib"))
         ids = b.get("ids")
         if not isinstance(ids, list) or not ids:
             raise ValueError("Select something first")
         rows = [self.file_row(i) for i in dict.fromkeys(int(i) for i in ids)]
-        if b.get("lib") != version or any(r is None or seen.get(r["id"]) != (r["path"], r["size"], r["mtime"]) for r in rows):
+        if seen is None or any(r is None or seen.get(r["id"]) != (r["path"], r["size"], r["mtime"]) for r in rows):
             raise LookupError("The library has changed. Select again.")
         return rows
 

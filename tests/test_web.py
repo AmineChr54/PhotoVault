@@ -280,6 +280,24 @@ def test_wrong_faces_can_be_taken_out(faces):
     assert ask("/api/take_out", "POST", {"id": pid, "faces": "x"})[0].status == 400
 
 
+def test_a_list_from_a_moment_ago_still_counts(site):
+    """The page takes over a new list in the background, so a click can still come with the one before."""
+    ask, app, conn, lib = site
+    old = ask("/api/timeline")[1]
+    new = ask("/api/timeline")[1]
+    pid = old["id"][0]
+    for d in (old, new):
+        assert ask("/api/mark", "POST", {"lib": d["version"], "ids": [pid], "favorite": True})[0].status == 200
+    conn.execute("UPDATE files SET path=path || 'x' WHERE id=?", (pid,))  # the id now means another file
+    conn.commit()
+    assert ask("/api/mark", "POST", {"lib": old["version"], "ids": [pid], "favorite": True})[0].status >= 400
+    for _ in range(5):
+        ask("/api/timeline")
+    other = old["id"][1]
+    assert ask("/api/mark", "POST", {"lib": old["version"], "ids": [other], "favorite": True})[0].status >= 400
+    assert ask("/api/mark", "POST", {"ids": [other], "favorite": True})[0].status >= 400
+
+
 def test_one_face_taken_out_can_still_be_named(faces):
     ask, ai, conn = faces
     got = ask("/api/group?cluster=1")[1]["faces"]
