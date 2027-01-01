@@ -188,6 +188,22 @@ def test_reject_and_assign_face(conn):
     assert conn.execute("SELECT rejected FROM face WHERE id=?", (f,)).fetchone()[0] == 0
 
 
+def test_what_is_typed_for_a_group(conn):
+    for n in range(1, 8):
+        add_photo(conn, f"p{n}", unit(1, 0))
+        add_face(conn, f"p{n}", unit(1, 0, 0), cluster=n)
+    sam, n = people.name_group(conn, 1, " Samuel  Stone, Sammy ,, sam; SAMMY")
+    assert n == 1 and people.also_called(conn, sam) == ["Sammy", "sam"]
+    assert people.name_group(conn, 2, "samuel stone, Uncle S, samuel STONE")[0] == sam  # joins, and learns one more
+    assert people.also_called(conn, sam) == ["Sammy", "sam", "Uncle S"] and people.name_group(conn, 3, "uncle s")[0] == sam
+    one, two = people.name_group(conn, 4, "Forgot")[0], people.name_group(conn, 5, "forgot ")[0]  # two people, not one
+    assert [r["name"] for r in conn.execute("SELECT name FROM person WHERE id IN (?,?) ORDER BY id", (one, two))] == ["Forgot 1", "Forgot 2"]
+    assert people.name_group(conn, 6, "forgot 1")[0] == one
+    with pytest.raises(ValueError):
+        people.name_group(conn, 7, " , ;")
+    assert conn.execute("SELECT person_id FROM face WHERE cluster=7").fetchone()[0] is None and not conn.in_transaction
+
+
 def test_reject_cluster_spares_named(conn):
     add_photo(conn, "a", unit(1, 0))
     pid = people.person_id(conn, "X")

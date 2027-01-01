@@ -3,6 +3,7 @@
 Safety: binds to 127.0.0.1 only, needs a random per-launch token, checks the Host header (so another web page
 cannot reach it), and only ever serves files that are in the library index, addressed by id and never by path."""
 import base64
+import contextlib
 import json
 import mimetypes
 import os
@@ -331,8 +332,8 @@ class App:
         name = str(b.get("name") or "").strip()
         if not name:
             raise ValueError("Type a name first")
-        n = people.name_cluster(self.ai, int(b["cluster"]), name, self._faces(b.get("without") or []))
-        who = self.ai.execute("SELECT name FROM person WHERE id=?", (people.find_person(self.ai, name),)).fetchone()
+        pid, n = people.name_group(self.ai, int(b["cluster"]), name, self._faces(b.get("without") or []))
+        who = self.ai.execute("SELECT name FROM person WHERE id=?", (pid,)).fetchone()
         return {"faces": n, "name": who["name"]}
 
     def hide_group(self, b):
@@ -344,13 +345,13 @@ class App:
 
     def rename_person(self, b):
         """A new name, or the name of someone who is already there: then both become one person. also: their other names."""
-        pid, name = int(b["id"]), str(b.get("name") or "").strip()
+        pid, (name, *more) = int(b["id"]), people.split_names(b.get("name") or "") or [""]
         if not name:
             raise ValueError("Type a name first")
         also = b.get("also")
         if also is not None and not isinstance(also, list):
             raise ValueError("Other names must be a list")
-        names = people.also_called(self.ai, pid) if also is None else also
+        names = (people.also_called(self.ai, pid) if also is None else also) + more
         other = self.ai.execute("SELECT id FROM person WHERE lower(name)=lower(?) AND id<>?", (name, pid)).fetchone()
         if other:  # only the main name: a shared nickname does not make two people one
             people.set_also_called(self.ai, pid, names)
@@ -506,11 +507,13 @@ class App:
             if out:
                 phone.leave_out(c, out)
             self.on_phone = None
-            r = phone.run(c, s, device, [i["id"] for i in seen["items"] if i["suggest"] not in leave], bool(b.get("partly")), p, x)
+            r = phone.run_on(c, s, device, [i["id"] for i in seen["items"] if i["suggest"] not in leave], bool(b.get("partly")), p, x)
             if r["status"] == "ok":
-                self._offer(phone.clearable(c, s, device, p, x))
+                with contextlib.suppress(phone.PhoneError):  # unplugged right after the last file: everything was copied
+                    self._offer(phone.clearable(c, s, device, p, x))
             return {"phone_copied": r["copied"], "bytes": r["bytes"], "after": r["after"], "only_here": r["only_here"],
-                    "left": len(r["skipped"]), "why": r["skipped"][0][1] if r["skipped"] else "", "status": r["status"]}
+                    "left": len(r["skipped"]), "why": r["skipped"][0][1] if r["skipped"] else "", "status": r["status"],
+                    "drives": [f"{d['name'] or d['path']}: {d['problem']}" for d in r["drives"] if d["problem"]]}
         return self._start("Copying from the phone", fn)
 
     def phone_clearable(self, b):

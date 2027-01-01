@@ -1024,6 +1024,114 @@ def test_phone_unplugged(env, on):
     assert env.imp()["copied"] == 3 - r["copied"] and sorted(read(p) for p in env.stored("E")) == raw
 
 
+@pytest.mark.parametrize("on", ["sums", "pull"])
+def test_goes_on_by_itself_when_the_phone_is_back(env, on):
+    env.target("E")
+    raw = [env.shoot(f"{n}.jpg", n.encode() * 99, mtime=T + i) for i, n in enumerate("abc")]
+    other = {"serial": "ANOTHER", "state": "device", "model": "Test 9"}
+    mine = {"serial": SERIAL, "state": "device", "model": "Test 9"}
+    env.set(faults=[(on, 2 if on == "pull" else 1, "unplug")])
+    said = []
+
+    def progress(done, total, text=""):
+        if "goes on by itself" not in text:
+            return
+        said.append(text)  # first another phone, then the right one still locked, then ready
+        env.set(faults=[], devices=[[other], [{**mine, "state": "unauthorized"}], [other, mine]][min(len(said), 3) - 1])
+    r = phone.run_on(env.conn, env.s, env.phone(), progress=progress)
+    assert (r["status"], r["lost"], r["copied"], r["skipped"]) == ("ok", None, 3, []) and len(said) == 3, (r, said)
+    assert "disconnected" in said[1] and "Unlock it" in said[2] and SERIAL not in json.dumps([r, said])
+    assert sorted(read(p) for p in env.stored("E")) == raw and [d["files"] for d in r["drives"]] == [3] and env.tidy()
+    assert not any(a[:2] == ["-s", "ANOTHER"] for a in env.log())
+
+
+def test_a_file_that_failed_is_reported_although_an_older_version_is_here(env):
+    env.target("E")
+    env.shoot("a.jpg", b"old" * 99)
+    assert phone.run_on(env.conn, env.s, env.phone())["copied"] == 1
+    env.shoot("a.jpg", b"edited" * 99, mtime=T + 9)
+    env.set(faults=[("pull", 0, "wrong")])
+    r = phone.run_on(env.conn, env.s, env.phone())
+    assert r["copied"] == 0 and [p for p, _ in r["skipped"]] == [CAMERA + "a.jpg"] and len(r["missed"]) == 1
+
+
+def test_a_restarted_phone_has_to_be_unlocked_first(env):
+    env.target("E", "F")
+    for i, n in enumerate("abc"):
+        env.shoot(f"{n}.jpg", n.encode() * 99, mtime=T + i)
+    ids = [i["id"] for i in env.look()["items"]]
+    env.set(faults=[("list", 1, "locked")])  # locked before the first file
+    said = []
+
+    def progress(done, total, text=""):
+        if "goes on by itself" in text:
+            said.append(text)
+            env.set(faults=[], devices=[{"serial": SERIAL, "state": "device", "model": "Test 9"}])
+            if len(said) == 1:  # adb is back before the phone is unlocked, and a drive was taken away
+                env.set(faults=[("list", 1, "locked")])
+                os.rename(env.tmp / "F", env.tmp / "away")
+        elif text.startswith("Copying from the phone 2/3"):
+            env.set(faults=[("pull", 1, "unplug")])
+    r = phone.run_on(env.conn, env.s, env.phone(), ids=ids, progress=progress)
+    assert (r["status"], r["copied"], r["skipped"]) == ("ok", 3, []), (r, said)
+    assert len(said) == 2 and "disconnected" in said[0] and "Unlock the phone once" in said[1]
+    assert {os.path.basename(os.path.dirname(d["path"])): d["problem"] for d in r["drives"]} == {"E": "", "F": phone.GONE} and len(env.stored("E")) == 3
+
+
+def test_an_error_after_the_phone_is_back_keeps_what_was_counted(env, monkeypatch):
+    env.target("E")
+    for i, n in enumerate("abc"):
+        env.shoot(f"{n}.jpg", n.encode() * 99, mtime=T + i)
+    ids = [i["id"] for i in env.look()["items"]]
+    env.set(faults=[("pull", 2, "unplug")])
+
+    def broken(*a):
+        raise OSError("the drive is gone")
+
+    def progress(done, total, text=""):
+        if "goes on by itself" in text:
+            env.set(faults=[], devices=[{"serial": SERIAL, "state": "device", "model": "Test 9"}])
+            monkeypatch.setattr(phone, "_goals", broken)
+    r = phone.run_on(env.conn, env.s, env.phone(), ids=ids, progress=progress)
+    assert (r["status"], r["copied"], r["lost"]) == ("stopped: the drive is gone", 1, None) and env.tidy()
+
+
+def test_restarted_between_two_checks(env, monkeypatch):
+    env.target("E")
+    env.shoot("a.jpg")
+    ids = [i["id"] for i in env.look()["items"]]
+    real, said = phone.Phone.checksum, []
+
+    def nothing(*a, **kw):  # the storage of a locked phone looks empty
+        monkeypatch.setattr(phone.Phone, "checksum", real)
+        env.set(faults=[("list", 1, "locked")])
+        return {}
+    monkeypatch.setattr(phone.Phone, "checksum", nothing)
+    r = phone.run_on(env.conn, env.s, env.phone(), ids=ids, progress=lambda d, t, x="": said.append(x))
+    assert (r["status"], r["copied"], r["skipped"]) == ("ok", 1, [])
+
+
+def test_does_not_wait_for_ever(env, monkeypatch):
+    env.target("E")
+    env.shoot("a.jpg")
+    env.set(faults=[("sums", 1, "unplug")])
+    device = env.phone()
+    r = phone.run_on(env.conn, env.s, device, wait=0)
+    assert r["status"] == "stopped: No phone is connected" and r["copied"] == 0 and env.tidy()
+    stop = threading.Event()  # Stop while it waits
+    r = phone.run_on(env.conn, env.s, device, progress=lambda d, t, x="": "by itself" in x and stop.set(), cancel=stop)
+    assert r["status"] == "cancelled" and env.tidy()
+    env.set(faults=[], devices=[{"serial": SERIAL, "state": "device", "model": "Test 9"}])
+    tries = []
+
+    def silent(*a, **kw):  # there, but it never answers
+        tries.append(1)
+        raise phone.PhoneError("silent")
+    monkeypatch.setattr(phone.Phone, "checksum", silent)
+    r = phone.run_on(env.conn, env.s, device)
+    assert r["status"] == "stopped: The phone stopped answering" and r["copied"] == 0 and 1 < len(tries) < 12
+
+
 @pytest.mark.parametrize("both", [False, True])
 def test_drive_unplugged_in_the_middle(env, monkeypatch, both):
     env.target("E", "F") if both else env.target("E")

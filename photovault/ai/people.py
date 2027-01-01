@@ -12,6 +12,10 @@ STOP = {"and", "with", "und", "et", "mit", "avec", "&", ","}
 
 
 # ---------- SQL only ----------
+
+FORGOT = {"forgot", "forgotten", "i forgot", "forgot name"}
+
+
 def _whole(fn):
     """All of it or nothing: an error takes back what was written and lets the others write again."""
     @functools.wraps(fn)
@@ -38,6 +42,31 @@ def find_person(conn, name: str) -> int | None:
 def person_id(conn, name: str) -> int:
     found = find_person(conn, name)
     return conn.execute("INSERT INTO person(name) VALUES (?)", (name.strip(),)).lastrowid if found is None else found
+
+
+def split_names(text: str) -> list:
+    """What was typed for one person: the name, then other names, separated by commas."""
+    return [" ".join(n.split()) for n in re.split(r"[,;]", str(text)) if n.strip()]
+
+
+def _typed(conn, text: str) -> int:
+    """The person meant by what was typed for a group. "Forgot" is no name: everyone whose name was forgotten stays their own
+    person, as Forgot 1, Forgot 2 and so on. Part of a larger change, so it does not commit."""
+    names = split_names(text)
+    if not names:
+        raise ValueError("Type a name first")
+    if names[0].casefold() in FORGOT:
+        have, n = {r["name"].casefold() for r in conn.execute("SELECT name FROM person")}, 1
+        while f"forgot {n}" in have:
+            n += 1
+        names[0] = f"Forgot {n}"
+    pid = person_id(conn, names[0])
+    known = {n.casefold() for n in also_called(conn, pid)} | {conn.execute("SELECT name FROM person WHERE id=?", (pid,)).fetchone()["name"].casefold()}
+    for n in names[1:]:
+        if n.casefold() not in known:
+            known.add(n.casefold())
+            conn.execute("INSERT INTO alias(person_id, name) VALUES (?,?)", (pid, n))
+    return pid
 
 
 def also_called(conn, pid: int) -> list:
@@ -96,13 +125,14 @@ def _unnamed(conn, cluster) -> list:
 
 
 @_whole
-def name_cluster(conn, cluster: int, name: str, without=()) -> int:
-    """without: ids of faces that are somebody else. They become an unnamed group of their own."""
+def name_group(conn, cluster: int, name: str, without=()) -> tuple:
+    """(person id, faces). name: see _typed(). without: ids of faces that are somebody else, they become an unnamed group of
+    their own."""
     without = {int(i) for i in without}
     ids = _unnamed(conn, cluster)
     if without.issuperset(ids):
         raise ValueError("Every face is taken out, so there is nobody to name")
-    pid, rest = person_id(conn, name), _new_groups(conn) if without & set(ids) else None  # an old page must not mean the rest
+    pid, rest = _typed(conn, name), _new_groups(conn) if without & set(ids) else None  # an old page must not mean the rest
     for i in ids:
         if i in without:
             conn.execute("UPDATE face SET cluster=? WHERE id=?", (rest, i))
@@ -112,7 +142,11 @@ def name_cluster(conn, cluster: int, name: str, without=()) -> int:
             conn.execute("UPDATE face SET person_id=?, manual=1 WHERE id=?", (pid, i))
     n = len(set(ids) - without)
     conn.commit()
-    return n
+    return pid, n
+
+
+def name_cluster(conn, cluster: int, name: str, without=()) -> int:
+    return name_group(conn, cluster, name, without)[1]
 
 
 @_whole
