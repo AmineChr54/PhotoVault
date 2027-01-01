@@ -4,6 +4,8 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 
 ## Unreleased
 ### Added
+- Import of a Google Photos export (#70), still without a page in the app: new pictures and videos go from the Takeout zips to the external drives in full and as lighter copies into the library, with the date and place Google knows if the file has none. A check then says for every file in the zips whether it is on two external drives. The zips are never changed or deleted.
+- Clearer folders when sorting: years at the top, a trip in its own folder (2026-04 Berlin), chats by app, own folders keep their name. Zip files are never moved.
 - Better pictures on Life (#70): a period named after a place shows photos from there, and blurry, dark and accidental pictures, screens and documents stay away. The pictures are spread over the whole time and change each time. Each one has a menu, also with a right click: "Use as cover", "Don't show here" (with Undo, the photo itself stays) and "Open photo". A button next to the name brings up other pictures.
 - Faces from the side (#70), on People: side views no longer end up in groups of different people. Photo Vault shows them one by one in the whole photo and suggests who it may be, also by who else was in your photos at that time.
 - Family and Friends at the top of People (#68). Friends are circles such as school or university: Photo Vault suggests who belongs together, you name them, and a circle shows the photos they are in together. Right click or the ... button on a person renames, joins, hides or adds them to a circle. Faces you cannot name have more answers under "Other", such as "Ask me later" and "These are different people". All of it has Undo.
@@ -57,6 +59,8 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 - Added docs/USER_GUIDE.md (linked from the README).
 
 ### Fixed
+- A photo keeps its people, tags and search results when its file is moved, also after Undo and for thousands at once, and is not read again by the AI. Photos of people you have hidden no longer come up on Life after a move (#73).
+- Backup (#33): folders that overlap the backup are refused, however their path is written, so no original can end up in the archive. Photo Vault asks before a large part of a backup goes to the archive. A folder listed twice is backed up once, the system folders of a whole drive are left out, links in the backup are never followed, an empty folder no longer counts as backed up, Preview lists the problems it found, and the message after a backup is right again (it spoke of lighter copies).
 - Family tree: when two people become partners, one click makes the children of one the children of both, and the line starts in the middle of them. A new child asks with which partner. Somebody unknown can be deleted, and the father's and the mother's families stand side by side instead of running into each other (#68).
 - A selection is never lost any more (#67): not by an error, Escape, a filter or another page, and not by closing Photo Vault. While lighter copies are made, what you do goes first.
 - Pressing Delete right after a photo was opened while the list was reloading could set aside a neighbouring photo (it could be brought back). Such a click now does nothing (#47).

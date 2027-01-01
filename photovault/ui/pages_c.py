@@ -32,7 +32,7 @@ class HealthPage(Page):
         "junk": "Thumbnail caches, .nomedia markers, shortcuts and other leftovers from phones. Safe to quarantine.",
         "tiny": "Very small images (under 160×160) - usually thumbnails, stickers or icons. Check before removing.",
         "no_date": "Photos/videos where no real date was found (no camera info, no date in the name). Organize puts "
-                   "them in Life\\_No date. You can set a date for selected files here.",
+                   "them in _No date. You can set a date for selected files here.",
         "empty_dirs": "Folders with nothing inside. Safe to remove.",
     }
 

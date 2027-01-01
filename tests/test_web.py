@@ -183,6 +183,25 @@ def test_backup_job_and_care(site):
     assert care["undated"] == 1 and care["ops"][0]["kind"] == "backup" and care["backup"]["last"]
 
 
+def test_backup_asks_before_a_large_part_is_archived(site):
+    ask, app, conn, lib = site
+
+    def back_up(body):
+        assert ask("/api/backup", "POST", body)[0].status == 200
+        app.jobs.thread.join(20)
+        job = ask("/api/job")[1]
+        assert not job["error"], job
+        return job["result"]
+    for i in range(30):
+        (lib / f"n{i}.jpg").write_bytes(b"%d" % i)
+    assert back_up({})["status"] == "ok"
+    for i in range(30):
+        (lib / f"n{i}.jpg").unlink()
+    r = back_up({"yes": True})  # not an answer to a question
+    assert r["ask"] and r["archived"] == 0
+    assert back_up({"yes": r["yes"]})["archived"] == 30
+
+
 def test_only_one_job_runs_and_errors_are_reported(site):
     import threading
     app, gate = site[1], threading.Event()

@@ -1,4 +1,10 @@
-"""Build a plan that sorts the library into a clean date-based structure, then apply it (undoable)."""
+"""Build a plan that sorts the library into clean folders, then apply it (undoable).
+
+    2026\\2026-04            camera photos by month
+    2026\\2026-04 Lisbon     those of a trip, see core/periods.py
+    2021\\2021-08 Summer     a folder the user made, with photos of one year
+    Collections\\Party       one with photos of several years
+    Chats\\WhatsApp\\2026    and so on for the rest"""
 import collections
 import os
 import re
@@ -21,7 +27,8 @@ CHAT_APPS = [
 ]
 SCREEN = re.compile(r"screenshot|screen[ _-]?record|screen[ _-]?capture|capture d", re.I)
 
-LIFE = "Life"
+CHATS = "Chats"
+PACKED = {".zip", ".rar", ".7z"}  # somebody put these together and knows where they are: never moved
 NO_DATE = "_No date"
 EVENT_YEAR_SHARE = 0.8  # a hand-picked folder is an event of year X if >= 80% of its photos are from X
 
@@ -55,7 +62,15 @@ def _dated(row) -> bool:
     return row["date_src"] not in (None, "mtime")
 
 
-def _raw_destination(row, top) -> str:
+def _trips(conn) -> list:
+    """(first day, last day, folder) of each trip. What comes after a comma in its name is only there to tell trips apart."""
+    rows = conn.execute("SELECT name, first_day, last_day FROM periods WHERE kind='trip' AND last_day IS NOT NULL ORDER BY first_day DESC").fetchall()
+    short = [(r["first_day"][:7], _safe_name(r["name"].split(",")[0])) for r in rows]
+    return [(r["first_day"], r["last_day"], os.path.join(ym[:4], f"{ym} {name if short.count((ym, name)) == 1 else _safe_name(r['name'])}"))
+            for r, (ym, name) in zip(rows, short)]
+
+
+def _raw_destination(row, top, trips=()) -> str:
     rel = row["rel"]
     year, ym = _year_month(row)
     dated = _dated(row)
@@ -65,16 +80,17 @@ def _raw_destination(row, top) -> str:
         return os.path.join("Other", _safe_name(top), _inner(rel))
     for app, rx in CHAT_APPS:
         if rx.search(low):
-            return os.path.join("Chat Media", app, year if dated else NO_DATE, row["name"])
+            return os.path.join(CHATS, app, year if dated else NO_DATE, row["name"])
     if SCREEN.search(low):
         return os.path.join("Screenshots & Recordings", year if dated else NO_DATE, row["name"])
     if kind == "audio":
         return os.path.join("Audio Recordings", year if dated else NO_DATE, row["name"])
     if not dated:
-        return os.path.join(LIFE, NO_DATE, _safe_name(top), _inner(rel))
+        return os.path.join(NO_DATE, _safe_name(top), _inner(rel))
     if row["rough"]:  # the month is only a guess
-        return os.path.join(LIFE, year, row["name"])
-    return os.path.join(LIFE, year, ym, row["name"])
+        return os.path.join(year, row["name"])
+    folder = next((f for first, last, f in trips if first <= row["date_taken"][:10] <= last), os.path.join(year, ym))
+    return os.path.join(folder, row["name"])
 
 
 def build_plan(conn, settings, progress=_noop, cancel=None) -> dict:
@@ -84,12 +100,15 @@ def build_plan(conn, settings, progress=_noop, cancel=None) -> dict:
 
     candidates = []
     skipped_junk = skipped_rule = 0
+    trips = _trips(conn)
     for r in rows:
         norm = os.path.normcase(os.path.abspath(r["path"]))
         if norm.startswith(org) and not norm.startswith(inbox):
             continue  # already organized
         if is_junk(r["rel"]):
             skipped_junk += 1
+            continue
+        if os.path.splitext(r["name"])[1].lower() in PACKED:
             continue
         candidates.append(r)
 
@@ -118,7 +137,7 @@ def build_plan(conn, settings, progress=_noop, cancel=None) -> dict:
             if main_year and n >= EVENT_YEAR_SHARE * len(dated):
                 in_year = sorted(d for d in dated if d.startswith(main_year))
                 median = in_year[len(in_year) // 2]
-                base = os.path.join(LIFE, main_year, f"{median[:4 if sure and guess else 7]} {name}")
+                base = os.path.join(main_year, f"{median[:4 if sure and guess else 7]} {name}")
             else:
                 base = os.path.join("Collections", name)
         elif cat.startswith("gaming:"):
@@ -136,12 +155,12 @@ def build_plan(conn, settings, progress=_noop, cancel=None) -> dict:
             elif cat.startswith("chat:"):
                 app = _safe_name(cat.split(":", 1)[1])
                 year = m["date_taken"][:4] if _dated(m) else NO_DATE
-                rel_dest = os.path.join("Chat Media", app, year, m["name"])
+                rel_dest = os.path.join(CHATS, app, year, m["name"])
             elif cat == "screenshots":
                 year = m["date_taken"][:4] if _dated(m) else NO_DATE
                 rel_dest = os.path.join("Screenshots & Recordings", year, m["name"])
             else:
-                rel_dest = _raw_destination(m, top)
+                rel_dest = _raw_destination(m, top, trips)
             dst = os.path.join(settings.organized_root, rel_dest)
             if os.path.normcase(dst) == os.path.normcase(m["path"]):
                 continue
@@ -157,9 +176,9 @@ def build_plan(conn, settings, progress=_noop, cancel=None) -> dict:
 
 
 def _group_label(rel_dest: str) -> str:
-    """Summary bucket for the preview, e.g. 'Life\\2021', 'Chat Media\\WhatsApp', 'Screenshots & Recordings'."""
+    """Summary bucket for the preview, e.g. '2021', 'Chats\\WhatsApp', 'Screenshots & Recordings'."""
     parts = rel_dest.split(os.sep)
-    if parts[0] in ("Screenshots & Recordings", "Audio Recordings") or len(parts) < 3:
+    if parts[0] in ("Screenshots & Recordings", "Audio Recordings", NO_DATE) or parts[0].isdigit() or len(parts) < 3:
         return parts[0]
     return os.sep.join(parts[:2])
 

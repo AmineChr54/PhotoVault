@@ -66,8 +66,8 @@ PHONE_FOLDERS = ["DCIM", "Pictures", "Movies", *("Android/media/com.whatsapp/Wha
 
 CATEGORY_HELP = {
     "curated": "Hand-picked folder, kept intact (event under its year, or Collections if it spans years)",
-    "raw": "Phone/camera dump, sorted into Life\\YYYY\\YYYY-MM by date",
-    "chat:<App>": "Chat media, sorted into Chat Media\\<App>\\YYYY",
+    "raw": "Phone/camera dump, sorted into YYYY\\YYYY-MM by date, trips in their own folder",
+    "chat:<App>": "Chat media, sorted into Chats\\<App>\\YYYY",
     "screenshots": "Screenshots & Recordings\\YYYY",
     "gaming:<Game>": "Gaming\\<Game>, kept intact",
     "projects": "Projects, kept intact",

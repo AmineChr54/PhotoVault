@@ -28,8 +28,8 @@ class OrganizePage(Page):
         self.set_margins(lay)
         lay.addWidget(header(
             "Organize",
-            "Sorts everything into a clean structure under the Photos folder: Life\\Year\\Year-Month for camera "
-            "photos, hand-picked folders kept intact as events or Collections, plus Chat Media, Screenshots, Gaming, "
+            "Sorts everything into a clean structure under the Photos folder: Year\\Year-Month for camera "
+            "photos, hand-picked folders kept intact as events or Collections, plus Chats, Screenshots, Gaming, "
             "Projects and Documents. Always shows a preview first, and can be undone."))
         self.plan_btn = button("1. Build plan (preview)", primary=True)
         self.plan_btn.clicked.connect(self.build)
@@ -256,7 +256,7 @@ class BackupPage(Page):
         self.preview_btn = button("Preview")
         self.preview_btn.clicked.connect(self.preview)
         self.run_btn = button("Back up now", primary=True)
-        self.run_btn.clicked.connect(self.backup_now)
+        self.run_btn.clicked.connect(lambda: self.backup_now())
         self.qv_btn = button("Quick verify")
         self.qv_btn.clicked.connect(lambda: self.verify(False))
         self.fv_btn = button("Full verify (slow)")
@@ -301,6 +301,9 @@ class BackupPage(Page):
             parts.append(f"<span style='color:{GOOD}'>● Backup disk connected</span> - {human(u.free)} free of {human(u.total)}")
         else:
             parts.append(f"<span style='color:{BAD}'>● {msg}</span> - plug in your external disk")
+        layout = backup.layout_problem(s) if ok else ""
+        if layout:
+            parts.append(f"<span style='color:{BAD}'>{layout}</span>")
         if missing:
             parts.append(f"<span style='color:{WARN}'>Not found, will NOT be backed up: {', '.join(missing)}</span>")
         uncovered = backup.uncovered_roots(s)
@@ -355,6 +358,7 @@ class BackupPage(Page):
                                     f"moved to the archive · {human(p['bytes'])} to copy.{per}",
                        WARN if p["new"] + p["changed"] + p["removed"] or p["problems"] else GOOD)
             self.result.setTextFormat(Qt.RichText)
+            self._show_details(p["problems"] + p["notices"] + ([backup.question(p["ask"])] if p["ask"] else []))
 
         ok, msg = backup.target_ready(self.ctx.settings)
         if not ok:
@@ -362,7 +366,11 @@ class BackupPage(Page):
             return
         self.run("Comparing with backup", lambda conn, prog, cancel: backup.plan(self.ctx.settings, prog, cancel, conn), done)
 
-    def backup_now(self):
+    def _show_details(self, lines):
+        self.details.setPlainText("\n".join(lines))
+        self.details.setVisible(bool(lines))
+
+    def backup_now(self, yes=None):
         self._save()
         ok, msg = backup.target_ready(self.ctx.settings)
         if not ok:
@@ -370,19 +378,22 @@ class BackupPage(Page):
             return
 
         def done(r):
+            if r.get("ask"):
+                if confirm(self, "Backup", r["ask"]):
+                    self.backup_now(r["yes"])
+                else:
+                    big_result(self.result, "Nothing was backed up.", WARN)
+                    self._show_details([])
+                return
             color = GOOD if r["status"] == "ok" else WARN if r["status"] in ("done with errors", "cancelled") else BAD
             big_result(self.result, f"Backup {r['status']}: {r['copied']:,} new, {r['updated']:,} updated, "
                                     f"{r['archived']:,} archived, {human(r['bytes'])} copied in "
                                     f"{r['seconds'] // 60}m {r['seconds'] % 60}s. Errors: {r['errors']:,}", color)
-            if r["error_list"]:
-                self.details.setPlainText("\n".join(r["error_list"]))
-                self.details.show()
-            else:
-                self.details.hide()
+            self._show_details(r["error_list"] + r["notices"])
             self.refresh_history()
             self.refresh_status()
 
-        self.run("Backing up", lambda conn, prog, cancel: backup.run(conn, self.ctx.settings, prog, cancel), done)
+        self.run("Backing up", lambda conn, prog, cancel: backup.run(conn, self.ctx.settings, prog, cancel, yes), done)
 
     def verify(self, full):
         self._save()

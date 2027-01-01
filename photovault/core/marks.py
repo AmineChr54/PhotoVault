@@ -148,6 +148,16 @@ def _follow(conn, key, here) -> list:
     return sorted(seen & here) or [key]
 
 
+def with_lighter(conn, files) -> frozenset:
+    """files: a set with keys in it, and maybe paths. Adds the keys of their lighter copies and of their originals."""
+    files = set(files)
+    if files:
+        pairs = [tuple(r) for r in conn.execute("SELECT key, was FROM lightened")]
+        while more := {x for two in pairs if (two[0] in files) != (two[1] in files) for x in two} - files:
+            files |= more
+    return frozenset(files)
+
+
 def put_back(conn, was, now) -> int:
     """Undo of set_rough. was, now: dates_of() before and after it. A photo that got yet another date since then keeps that,
     also if it is the same day, which is then no longer a guess. Returns how many photos have their old date again. If there

@@ -16,6 +16,13 @@ CREATE TABLE IF NOT EXISTS photo (
 );
 CREATE INDEX IF NOT EXISTS ix_photo_path ON photo(path);
 CREATE TABLE IF NOT EXISTS seen (path TEXT PRIMARY KEY, size INTEGER, mtime REAL, hash TEXT);
+-- What `seen` knew before about a path: that file may be in quarantine, or on its way to another folder (moved.py).
+CREATE TABLE IF NOT EXISTS seen_before (size INTEGER NOT NULL, mtime REAL NOT NULL, hash TEXT NOT NULL, PRIMARY KEY (size, mtime, hash)) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS seen_replaced BEFORE INSERT ON seen BEGIN
+    INSERT OR IGNORE INTO seen_before SELECT size, mtime, hash FROM seen WHERE path=NEW.path AND size IS NOT NULL AND mtime IS NOT NULL
+    AND hash IS NOT NULL AND (size, mtime, hash) IS NOT (NEW.size, NEW.mtime, NEW.hash); END;
+CREATE TRIGGER IF NOT EXISTS seen_forgotten AFTER DELETE ON seen WHEN OLD.size IS NOT NULL AND OLD.mtime IS NOT NULL AND OLD.hash IS NOT NULL
+BEGIN INSERT OR IGNORE INTO seen_before VALUES (OLD.size, OLD.mtime, OLD.hash); END;
 CREATE TABLE IF NOT EXISTS embedding (hash TEXT PRIMARY KEY, vec BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS person (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);
 CREATE TABLE IF NOT EXISTS alias (person_id INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY (person_id, name));
@@ -100,10 +107,10 @@ def _migrate(conn):
     conn.commit()
 
 
-def connect(path=None) -> sqlite3.Connection:
+def connect(path=None, timeout=60, **more) -> sqlite3.Connection:
     path = str(path or paths.AI_DB)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    conn = sqlite3.connect(path, timeout=60)
+    conn = sqlite3.connect(path, timeout=timeout, **more)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")

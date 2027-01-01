@@ -36,7 +36,7 @@ Explorer. **Not duplicates - ignore this group** hides a group for good. **Quara
 groups...** does it for every group under the current *Folder:* filter, after a confirmation.
 
 ## Organize
-Sorts everything under the organized folder (Life\Year\Year-Month, Chat Media, Screenshots, Gaming, Projects,
+Sorts everything under the organized folder (Year\Year-Month, trips in their own folder, Chats, Screenshots, Gaming, Projects,
 Documents...) according to the folder rules in Settings. Click **1. Build plan (preview)**, read it, then
 **2. Apply plan...**. **Undo last organize** moves files back. Back up first.
 
@@ -53,9 +53,9 @@ source:
 
 ## Backup
 Choose *What to back up* (**Add folder...**, **Remove selected**) and *Backup to:* (**Browse...**). The status line
-shows whether the disk is connected. **Preview** shows what would change. **Back up now** mirrors the library to the
+shows whether the disk is connected. **Preview** shows what would change and any problems. **Back up now** mirrors the library to the
 disk; every copied file is hash-verified. Files you deleted or changed are first moved to
-`_Deleted_Archive\<date>` on the backup disk; nothing on the backup is ever deleted. **Quick verify** and
+`_Deleted_Archive\<date>` on the backup disk; nothing on the backup is ever deleted. If that would be a large part of the backup, the app asks first. **Quick verify** and
 **Full verify (slow)** compare backup and library (green = all match, red = run **Back up now**). **Restore a
 file...** / **Restore a folder...** copy things back. *History* lists past backups.
 

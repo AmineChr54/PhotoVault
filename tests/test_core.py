@@ -7,7 +7,7 @@ import time
 import pytest
 from PIL import Image
 
-from photovault.core import (backup, config, db, dates, dupes, health, importer, joblock, journal, marks, organize,
+from photovault.core import (backup, config, db, dates, dupes, health, importer, joblock, journal, marks, organize, periods,
                              quarantine, scanner, stats)
 
 
@@ -178,27 +178,52 @@ def test_organize_plan_apply_undo(env):
     plan = organize.build_plan(conn, s)
     dst = {os.path.relpath(i["src"], lib): os.path.relpath(i["dst"], org) for i in plan["items"]}
     J = os.path.join
-    assert dst[J("Redmi 10 (3)", "DCIM", "Camera", "IMG_20210812_101010.jpg")] == J("Life", "2021", "2021-08", "IMG_20210812_101010.jpg")
-    assert dst[J("Redmi 10 (4)", "IMG_20210812_101010.jpg")] == J("Life", "2021", "2021-08", "IMG_20210812_101010_1.jpg")
-    assert dst[J("Redmi 10 (3)", "WhatsApp", "Media", "IMG-20200101-WA0001.jpg")] == J("Chat Media", "WhatsApp", "2020", "IMG-20200101-WA0001.jpg")
+    assert dst[J("Redmi 10 (3)", "DCIM", "Camera", "IMG_20210812_101010.jpg")] == J("2021", "2021-08", "IMG_20210812_101010.jpg")
+    assert dst[J("Redmi 10 (4)", "IMG_20210812_101010.jpg")] == J("2021", "2021-08", "IMG_20210812_101010_1.jpg")
+    assert dst[J("Redmi 10 (3)", "WhatsApp", "Media", "IMG-20200101-WA0001.jpg")] == J("Chats", "WhatsApp", "2020", "IMG-20200101-WA0001.jpg")
     assert dst[J("Redmi 10 (3)", "Pictures", "Screenshots", "Screenshot_2022-03-04-05-06-07.jpg")] == J("Screenshots & Recordings", "2022", "Screenshot_2022-03-04-05-06-07.jpg")
-    assert dst[J("sif 2020", "beach", "a.jpg")] == J("Life", "2020", "2020-08 sif 2020", "beach", "a.jpg")
+    assert dst[J("sif 2020", "beach", "a.jpg")] == J("2020", "2020-08 sif 2020", "beach", "a.jpg")
     assert dst[J("2016-2019 zebda", "c.jpg")] == J("Collections", "2016-2019 zebda", "c.jpg")
     assert dst[J("ScreenshotsWoW", "WoWScrnShot_1.jpg")] == J("Gaming", "World of Warcraft", "WoWScrnShot_1.jpg")
-    assert dst[J("Redmi 10 (3)", "DCIM", "IMG_A.jpg")] == J("Life", "_No date", "Redmi 10 (3)", "DCIM", "IMG_A.jpg")
+    assert dst[J("Redmi 10 (3)", "DCIM", "IMG_A.jpg")] == J("_No date", "Redmi 10 (3)", "DCIM", "IMG_A.jpg")
     assert J("Redmi 10 (3)", ".thumbnails", "t.jpg") not in dst
     assert plan["skipped_junk"] == 1
 
     out = organize.apply(conn, s, plan)
     assert out["moved"] == len(plan["items"])
-    assert os.path.exists(org / "Life" / "2021" / "2021-08" / "IMG_20210812_101010.jpg")
+    assert os.path.exists(org / "2021" / "2021-08" / "IMG_20210812_101010.jpg")
     assert not os.path.exists(lib / "sif 2020")  # emptied folders removed
     assert conn.execute("SELECT COUNT(*) FROM files WHERE path LIKE ?", (str(org) + "%",)).fetchone()[0] == len(plan["items"])
     assert organize.build_plan(conn, s)["items"] == []  # idempotent
 
     journal.undo(conn, out["op"], s.library_roots)
     assert os.path.exists(lib / "sif 2020" / "beach" / "a.jpg")
-    assert not os.path.exists(org / "Life" / "2021")
+    assert not os.path.exists(org / "2021")
+
+
+def test_trips_get_their_own_folder(env):
+    s, conn, lib, org, tmp = env
+    for name, day in (("before", "2026:04:13 23:59:59"), ("first", "2026:04:14 00:00:01"), ("last", "2026:04:16 23:59:59"), ("june", "2026:06:02 10:00:00"), ("lost", "2026:08:09 10:00:00")):
+        make_jpg(str(lib / "Phone" / f"{name}.jpg"), exif_date=day, color=(len(name), 9, day.count("0")))
+    make_jpg(str(lib / "Phone" / "Screenshots" / "Screenshot_2026-04-15-10-00-00.jpg"), color=(77, 1, 1))
+    make_jpg(str(lib / "sif 2026" / "mine.jpg"), exif_date="2026:04:15 10:00:00", color=(78, 1, 1))  # the user's own folder stays together
+    for z in (lib / "album.zip", lib / "sif 2026" / "more.RAR"):
+        write(str(z), b"packed")
+    for name, first, last in (("Lisbon", "2026-04-14", "2026-04-16"), ("Porto: early, summer", "2026-05-30", "2026-06-03"), ("Rome, by train", "2026-08-01", "2026-08-03"), ("Rome, by bus", "2026-08-08", "2026-08-10")):
+        periods.save(conn, name, first, last, "trip")
+    scanner.scan(s, conn=conn)
+    conn.execute(f"INSERT INTO rough_dates(key, date) SELECT {marks.KEY}, date_taken FROM files WHERE name='first.jpg'")
+    conn.commit()
+    J = os.path.join
+    plan = organize.build_plan(conn, s)
+    dst = {os.path.relpath(i["src"], lib): os.path.relpath(i["dst"], org) for i in plan["items"]}
+    assert dst == {J("Phone", "before.jpg"): J("2026", "2026-04", "before.jpg"), J("Phone", "first.jpg"): J("2026", "first.jpg"),  # only a guess
+                   J("Phone", "last.jpg"): J("2026", "2026-04 Lisbon", "last.jpg"), J("Phone", "june.jpg"): J("2026", "2026-05 Porto_ early", "june.jpg"),
+                   J("Phone", "lost.jpg"): J("2026", "2026-08 Rome, by bus", "lost.jpg"),  # two of that name in one month
+                   J("Phone", "Screenshots", "Screenshot_2026-04-15-10-00-00.jpg"): J("Screenshots & Recordings", "2026", "Screenshot_2026-04-15-10-00-00.jpg"),
+                   J("sif 2026", "mine.jpg"): J("2026", "2026-04 sif 2026", "mine.jpg")}
+    organize.apply(conn, s, plan)
+    assert (lib / "album.zip").exists() and (lib / "sif 2026" / "more.RAR").exists() and organize.build_plan(conn, s)["items"] == []
 
 
 # ---------- backup ----------
@@ -277,11 +302,11 @@ def test_backup_source_that_drops_out_while_listing(env, monkeypatch):
     before = db.get_meta(conn, "last_backup")
     real = backup._listing
 
-    def listing(root, cancel=None, errors=None):
+    def listing(root, cancel=None, errors=None, linked=None):
         if root == str(org):
             os.rename(org, tmp / "unplugged")
             return {}
-        return real(root, cancel, errors)
+        return real(root, cancel, errors, linked)
     monkeypatch.setattr(backup, "_listing", listing)
     r = backup.run(conn, s)
     assert r["status"] == "incomplete" and r["archived"] == 0 and str(org) in r["missing_sources"]
@@ -358,8 +383,8 @@ def test_backup_never_replaces_an_unlisted_target_file(env, monkeypatch):
     write(str(org / "a.jpg"), b"new")
     write(str(tmp / "Backup" / "Photos" / "a.jpg"), b"older")
     real = backup._listing
-    monkeypatch.setattr(backup, "_listing", lambda root, cancel=None, errors=None:
-                        {} if "Backup" in root else real(root, cancel, errors))
+    monkeypatch.setattr(backup, "_listing", lambda root, cancel=None, errors=None, linked=None:
+                        {} if "Backup" in root else real(root, cancel, errors, linked))
     backup.run(conn, s)
     kept = [p.read_bytes() for p in (tmp / "Backup" / backup.ARCHIVE).rglob("a.jpg")]
     assert kept == [b"older"]
@@ -432,7 +457,7 @@ def test_curated_event_tolerates_a_few_other_years(env):
         make_jpg(str(lib / "sif 2021" / f"{i}.jpg"), exif_date=f"2021:08:0{i + 1} 10:00:00", color=(i, 9, 9))
     make_jpg(str(lib / "sif 2021" / "old.jpg"), exif_date="2019:01:01 10:00:00", color=(50, 9, 9))
     scanner.scan(s, conn=conn)
-    dsts = {os.path.relpath(i["dst"], org).split(os.sep)[2] for i in organize.build_plan(conn, s)["items"]}
+    dsts = {os.path.relpath(i["dst"], org).split(os.sep)[1] for i in organize.build_plan(conn, s)["items"]}
     assert dsts == {"2021-08 sif 2021"}
 
 

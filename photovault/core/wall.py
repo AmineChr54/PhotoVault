@@ -107,7 +107,7 @@ class Pool:
         self._update(conn, frozenset(), True)
 
     def now(self, conn, hidden=frozenset(), files=True) -> "Pool":
-        """The same with the files, dates and marks of this moment, and without the paths in `hidden`. Itself if nothing changed.
+        """The same with the files, dates and marks of this moment, and without those in `hidden` (paths or marks.KEY). Itself if nothing changed.
         files: False if nothing was written to this database, then only `hidden` counts."""
         new = copy.copy(self)
         return new if new._update(conn, hidden, files) else self
@@ -124,7 +124,9 @@ class Pool:
             kept = _by_key(cur, "marks", "favorite=1 OR date IS NOT NULL OR COALESCE(caption,'')<>''")  # no longer odd, see junk.LOOKED_AFTER
             rough = {i for i in rough if cur.execute(f"SELECT 1 FROM files WHERE id=? AND {marks.ROUGH}", (i,)).fetchone()}
         # By the path of now and by that of the last thorough look: a file may have been moved since, and the AI may know either one.
-        theirs = {r[0] for p in hidden for r in cur.execute("SELECT id FROM files WHERE path=?", (p,))} | {self.id_of[p] for p in hidden if p in self.id_of}
+        # Size and time find it in any case.
+        theirs = {i for i, p, k in cur.execute(f"SELECT id, path, {marks.KEY} FROM files") if p in hidden or k in hidden} if hidden else set()
+        theirs |= {self.id_of[p] for p in hidden if p in self.id_of}
         marked = gone, dropped, kept, rough, hidden, theirs
         other = [] if rows == self.rows else [r for two in zip(rows, self.rows) if two[0] != two[1] for r in two] \
             if len(rows) == len(self.rows) else set(rows) ^ set(self.rows)
@@ -173,6 +175,11 @@ class Pool:
     def left_out(self) -> set:
         """Ids of those the user does not want to see on Life."""
         return self.marked[1]
+
+    @property
+    def theirs(self) -> set:
+        """Ids of the photos in `hidden`."""
+        return self.marked[5]
 
     def _add(self, conn, row, marked):
         i, path, day, size, mtime, kind, src, camera, wide, key = row

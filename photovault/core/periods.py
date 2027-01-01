@@ -4,7 +4,7 @@ import datetime as dt
 import random
 
 from . import wall
-from .marks import HIDDEN, ROUGH
+from .marks import HIDDEN, KEY, ROUGH
 
 KINDS = ("chapter", "trip")
 # Only photos and videos with a real date (a file's modified time says nothing about when it was taken).
@@ -54,14 +54,14 @@ def set_cover(conn, period_id, file_id) -> None:
 
 def on_this_day(conn, today=None, without=frozenset(), no_cover=frozenset(), odd=frozenset(), pool=None) -> list:
     """Photos taken on this day of the year in earlier years, newest year first: day, years ago, count and a cover, any of its photos.
-    `without` are paths to leave out, for example photos of people the user has hidden. `no_cover` are paths
+    `without` are paths or marks.KEY to leave out, for example photos of people the user has hidden. `no_cover` are paths
     that only are the cover if there is nothing else. `odd` are ids (junk.no_memories): a day with nothing else is no memory.
     pool: a wall.Pool that knows which ones are good."""
     today = today or dt.date.today()
     days = {}
-    for r in conn.execute(f"SELECT id, path, kind, camera, date_taken FROM files WHERE {DATED} AND NOT {ROUGH} AND substr(date_taken,6,5)=? "
+    for r in conn.execute(f"SELECT id, path, kind, camera, date_taken, {KEY} AS key FROM files WHERE {DATED} AND NOT {ROUGH} AND substr(date_taken,6,5)=? "
                           "AND date_taken<? ORDER BY date_taken", (today.strftime("%m-%d"), today.isoformat())):
-        if r["path"] not in without:
+        if r["path"] not in without and r["key"] not in without and not (pool and r["id"] in pool.theirs):
             days.setdefault(r["date_taken"][:10], []).append(r)
     out = []
     for day, rows in sorted(days.items(), reverse=True):

@@ -13,7 +13,7 @@ import xxhash
 from PIL import Image, ImageOps
 
 from ..core import config
-from . import autotag, paths, sides, store
+from . import autotag, moved, paths, sides, store
 
 DECODE_MAX = 1600
 MIN_FACE = 28  # px on the decoded image; smaller faces are unreliable
@@ -152,6 +152,7 @@ def run(limit=None, use_faces=True, prefer_gpu=True, cancel=None, workers=4, sam
     conn = store.connect()
     t0 = time.time()
     emit(event="listing")
+    moved.catch_up(conn)  # a file that is only somewhere else now is not read again
     items = list_photos()
     done = {r["path"]: (r["size"], r["mtime"]) for r in conn.execute("SELECT path,size,mtime FROM seen")}
     todo = [i for i in items if done.get(i[0]) != (i[1], i[2])]
@@ -256,5 +257,6 @@ def run(limit=None, use_faces=True, prefer_gpu=True, cancel=None, workers=4, sam
                 break
         if batch:
             flush()
+    moved.catch_up(conn)  # some may have been moved while they were being read
     emit(event="done", processed=n, faces=nfaces, seconds=round(time.time() - t0, 1))
     look_back()

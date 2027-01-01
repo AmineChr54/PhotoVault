@@ -563,7 +563,7 @@ const draw = {
     const home = view, c = await api("care"), b = c.backup; if (view !== home) return;
     const row = (title, text, btn, warn) => h("div", {}, h("div", {}, h("b", {}, title), h("p", { class: warn ? "warn" : "" }, text)), btn);
     const run = (name, label, cls = "btn", off = false) => h("button", { class: cls, disabled: off, onclick: act(async () => { await api(name, {}); poll(); }) }, label);
-    const problem = !b.ready ? b.message : b.missing.length ? `Folder not found: ${b.missing.join(", ")}` : b.uncovered.length ? `Not in the backup yet: ${b.uncovered.join(", ")}` : "";
+    const problem = !b.ready ? b.message : b.layout ? b.layout : b.missing.length ? `Folder not found: ${b.missing.join(", ")}` : b.uncovered.length ? `Not in the backup yet: ${b.uncovered.join(", ")}` : "";
     const last = b.last ? `Last backup ${new Date(b.last * 1000).toLocaleDateString("en", { day: "numeric", month: "long", year: "numeric" })}` : "Never backed up";
     main.replaceChildren(h("div", { class: "page narrow" }, h("div", { class: "rows" },
       row("Phone", "Get new photos onto this PC and your drives, then make room on the phone", h("button", { class: "main-btn", onclick: () => go("phone") }, "Open")),
@@ -581,6 +581,11 @@ const draw = {
 };
 const noPhotos = p => h("div", { class: "none" }, h("p", {}, "No photos from this time yet."), p.others?.length ? h("p", { class: "dim" }, `${count(p.others.length, "picture looks", "pictures look")} like a screenshot, a wallpaper or something from the web.`, view.period ? "" : " ", view.period ? "" : h("button", { class: "btn", onclick: () => go("periods", p.id) }, "Look at them")) : "", ...(p.childhood ? [h("p", { class: "dim" }, "Old prints and pictures your family sent you are often filed under a much later date."), h("button", { class: "main-btn", onclick: () => go("childhood") }, "Find childhood photos")] : []));
 const learned = r => `Learned from your answers. ${[r.named && `${count(r.named, "more face has", "more faces have")} a name`, r.forgotten && `${count(r.forgotten, "wrong looking one", "wrong looking ones")} taken out`].filter(Boolean).join(", ") || "Nothing new for now"}.`;
+function askBackup(r) {  // a large part of the backup would go to its archive: only after a yes
+  dialog.replaceChildren(h("h1", {}, "Is this right?"), ...r.ask.split("\n").map(t => h("p", {}, t)),
+    h("div", { class: "end" }, h("button", { class: "btn", onclick: () => dialog.close() }, "Cancel"), h("button", { class: "main-btn", onclick: act(async () => { dialog.close(); await api("backup", { yes: r.yes }); poll(); }) }, "Yes, back up")));
+  dialog.showModal();
+}
 function confirmUndo(o) {
   dialog.replaceChildren(h("h1", {}, "Undo this?"), h("p", {}, o.summary), h("p", { class: "dim" }, "The files go back to where they were."),
     h("div", { class: "end" }, h("button", { class: "btn", onclick: () => dialog.close() }, "Cancel"), h("button", { class: "main-btn", onclick: act(async () => { dialog.close(); await api("undo", { id: o.id }); poll(); }) }, "Undo")));
@@ -664,12 +669,12 @@ function outcome(j) {
   if ("phone_clearable" in r) return `${count(r.phone_clearable, "file is", "files are")} safely stored`;
   if ("phone_cleared" in r) return `${count(r.phone_cleared, "file", "files")} moved to the phone's trash` + rest();
   if ("caught_up" in r) return `${count(r.caught_up, "original", "originals")} copied to the drives`;
+  if ("copied" in r) return r.status === "ok" ? `Backup finished: ${count(r.copied + r.updated, "file", "files")} copied${(r.notices || []).map(n => `. ${n}`).join("")}` : `Backup ${r.status}. ${(r.error_list || [])[0] || ""}`;
   if ("lighter" in r) return `${count(r.lighter, "lighter copy", "lighter copies")} made, ${gb(r.before - r.after)} smaller` + (r.left ? `. ${count(r.left, "file was", "files were")} left as they are` : "") + (r.status.startsWith("stopped") ? `. ${r.status}` : "");
   if ("originals" in r) return `${count(r.originals, "file has", "files have")} a known original on a drive` + (r.unreadable ? `. ${count(r.unreadable, "file", "files")} on the drive could not be read` : "");
   if ("series" in r) return r.series || r.kinds ? "Suggestions are ready" : "Nothing to tidy up";
   if ("exported" in r) return `${r.exported < r.asked ? `${num(r.exported)} of ` : ""}${count(r.asked, "file", "files")} copied to ${r.folder}`;
   if ("moved" in r) return `${count(r.moved, "file", "files")} set aside` + (r.skipped ? `, ${num(r.skipped)} could not be moved` : "") + ". Undo is in Care.";
-  if ("copied" in r) return r.status === "ok" ? `Backup finished: ${count(r.copied + r.updated, "file", "files")} copied` : `Backup ${r.status}. ${(r.error_list || [])[0] || ""}`;
   return `${j.title}: done`;
 }
 let soon = 0;
@@ -687,7 +692,7 @@ async function poll() {
     for (;;) {
       const j = await api("job");
       if (!j.running) {
-        document.body.classList.remove("working"); const news = told >= 0 && j.n !== told; told = j.n; box.hidden = true; if (news) { toast(j.error ? `${j.title}: ${j.error}` : outcome(j)); refreshSoon(); }
+        document.body.classList.remove("working"); const news = told >= 0 && j.n !== told; told = j.n; box.hidden = true; if (news) { if (!j.error && j.result?.ask && !dialog.open) askBackup(j.result); else toast(j.error ? `${j.title}: ${j.error}` : outcome(j)); refreshSoon(); }
         break;
       }
       if (told < 0) told = j.n - 1; showJob(j, {}); document.body.classList.add("working");

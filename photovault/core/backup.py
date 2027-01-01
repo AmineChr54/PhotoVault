@@ -4,6 +4,7 @@ The backup folder ends up identical to the library, but nothing on the backup di
 files that were removed or changed on the laptop are moved into _Deleted_Archive\\<date> first.
 Where the laptop only has a lighter copy (core/lighten.py), the original on the backup disk stays exactly where it is.
 """
+import functools
 import itertools
 import os
 import re
@@ -17,22 +18,35 @@ ARCHIVE = "_Deleted_Archive"
 DB_DIR = "_PhotoVault_Database"
 RESTORED = os.path.join(config._pictures(), "_Restored")
 MTIME_SLACK = originals.MTIME_SLACK
+SYSTEM = {"system volume information", "$recycle.bin"}  # at the top of every drive, belongs to Windows and can't be read
+ASK_FILES, ASK_SHARE = 20, 0.2  # ask first if more files than both of these would go from a mirror to the archive
 
 
 def _noop(*a):
     pass
 
 
-def _listing(root, cancel=None, errors=None):
-    """{relative path: (size, mtime)}. Whatever could not be read is added to `errors`: a file that is
-    merely unreadable must never be mistaken for a deleted one."""
+def _listing(root, cancel=None, errors=None, linked=None):
+    """{relative path: (size, mtime)}. Whatever could not be read is added to `errors` ({relative path: why}): a file that is
+    merely unreadable must never be mistaken for a deleted one. `linked(folder)`: why a link must not be entered, or nothing."""
     out = {}
-    errors = [] if errors is None else errors
-    if not os.path.isdir(root):
+    errors = {} if errors is None else errors
+
+    def left_out(p, why):
+        if why:
+            errors[os.path.relpath(p, root)] = why
+        return bool(why)
+
+    def closed(p):
+        return linked and (os.path.isjunction(p) or os.path.islink(p)) and left_out(p, linked(p))
+    if closed(root) or not os.path.isdir(root):
         return out
-    for dp, dns, fns in os.walk(root, onerror=lambda e: errors.append(str(e))):
+    for dp, dns, fns in os.walk(root, onerror=lambda e: left_out(e.filename or root, f"Could not read: {e}")):
         if cancel is not None and cancel.is_set():
             raise InterruptedError
+        if dp == root and _whole_drive(root):
+            dns[:] = [d for d in dns if d.lower() not in SYSTEM]
+        dns[:] = [d for d in dns if not closed(os.path.join(dp, d))]
         for n in fns:
             if n.lower() in config.IGNORE_NAMES or n.endswith(".pvtmp"):
                 continue
@@ -40,10 +54,21 @@ def _listing(root, cancel=None, errors=None):
             try:
                 st = os.stat(p)
             except OSError as e:
-                errors.append(str(e))
+                left_out(p, f"Could not read: {e}")
                 continue
             out[os.path.relpath(p, root)] = (st.st_size, st.st_mtime)
     return out
+
+
+def _whole_drive(p) -> bool:
+    return any(not os.path.splitdrive(x)[1].strip("\\/") for x in (os.path.abspath(p), os.path.realpath(p)))
+
+
+def _mirror_listing(src, dst, cancel=None, errors=None):
+    """_listing of a mirror. Nobody knows whose files are behind a link in there, so it is never entered. What is not backed
+    up (any more) from a whole drive is left alone there too."""
+    t = _listing(dst, cancel, errors, lambda p: f"{p} is a link, so nothing was backed up there. Remove the link, then back up again")
+    return {r: x for r, x in t.items() if r.split(os.sep)[0].lower() not in SYSTEM} if _whole_drive(src) else t
 
 
 def _known(conn, settings, progress=_noop, cancel=None):
@@ -103,24 +128,96 @@ def _norm(p):
     return os.path.normcase(os.path.abspath(p)).rstrip("\\/") + os.sep
 
 
+class _Place:
+    """Where a folder really is, however its path is written: upper case, links, subst drives, \\\\?\\, network paths."""
+
+    def __init__(self, path):
+        p = os.path.normcase(os.path.realpath(path))
+        p = "\\\\" + p[8:] if p.startswith("\\\\?\\unc\\") else p.removeprefix("\\\\?\\")
+        self.path = p.rstrip("\\/") + os.sep
+
+    @functools.cached_property
+    def ids(self) -> list:
+        """What Windows calls this folder and those above it, this one first. The same for \\\\this-pc\\C$\\x and C:\\x."""
+        p, up = self.path if _whole_drive(self.path) else self.path[:-1], []
+        while p not in up:
+            up.append(p)
+            p = os.path.dirname(p)
+        out = []
+        for p in reversed(up):
+            st = originals.stat_of(p)
+            out.append((st.st_dev, st.st_ino) if st and st.st_ino else (out[-1] if out else "", os.path.basename(p) or p))
+        return out[::-1]
+
+    def inside(self, other) -> bool:
+        """Is this the other folder or somewhere in it?"""
+        return self.path.startswith(other.path) or \
+            ("\\\\" in (self.path[:2], other.path[:2]) and other.ids[0] in self.ids)
+
+
+def _sources(settings) -> list:
+    """The folders to back up, without those that are listed twice or are in another one that brings them along."""
+    places = [(s, _Place(s)) for s in settings.backup_sources]
+
+    def extra(i, src, p):
+        for j, (other, o) in enumerate(places):
+            if i == j or not p.inside(o):
+                continue
+            if o.inside(p):  # the same folder: the first one counts
+                if j < i:
+                    return True
+            elif os.path.isdir(src) and os.path.isdir(other):  # one that is not there is still reported
+                return True
+        return False
+    return [src for i, (src, p) in enumerate(places) if not extra(i, src, p)]
+
+
+def _into_backup(settings):
+    """For _listing of a source: a link in it that leads to the backup, which would copy itself again on every run."""
+    target = settings.backup_target
+    places = [_Place(p) for p in [*(dest_for(settings, s) for s in _sources(settings)), *(os.path.join(target, d) for d in (ARCHIVE, DB_DIR)),
+                                  *([] if _whole_drive(target) else [target])]]
+
+    def linked(p):
+        here = _Place(p)
+        if os.path.isjunction(p) and any(here.inside(x) or x.inside(here) for x in places):  # other links are not entered anyway
+            return f"{p} is a link that leads to the backup, so it was left out. Remove the link"
+    return linked
+
+
 def layout_problem(settings) -> str:
     """Why these folders can't be backed up together safely, or an empty string."""
-    seen = {}
-    target = _norm(settings.backup_target)
-    for src in settings.backup_sources:
-        dst = _norm(dest_for(settings, src))
-        if dst in (_norm(os.path.join(settings.backup_target, d)) for d in (ARCHIVE, DB_DIR)):
+    if not settings.backup_target.strip():
+        return ""
+    target = _Place(settings.backup_target)
+    own = [_Place(os.path.join(settings.backup_target, d)) for d in (ARCHIVE, DB_DIR)]
+    mirrors = []
+    for src in _sources(settings):
+        s, dst = _Place(src), dest_for(settings, src)
+        m = _Place(dst)
+        if any(m.inside(o) or o.inside(m) for o in own):
             return f"{src} has a name the backup uses itself. Rename that folder first"
-        if target.startswith(_norm(src)):
-            return f"The backup folder is inside {src}, so it would back up itself"
-        if _norm(src).startswith(dst) or dst.startswith(_norm(src)):
-            return f"{src} is part of the backup itself"
-        if dst in seen and seen[dst] != _norm(src):
-            return f"Two backup folders are both called {os.path.basename(dst.rstrip(os.sep))}. Rename one of them first"
-        seen[dst] = _norm(src)
-    mirrors = [*seen, *(os.path.join(settings.backup_target, d) for d in (ARCHIVE, DB_DIR))]
+        if s.inside(m) or any(s.inside(o) for o in own):
+            return f"{src} is part of the backup itself. Take it off the backup list"
+        if target.inside(s) or m.inside(s):
+            return f"The backup folder is inside {src}, so it would back up itself. Choose another backup folder"
+        if s.inside(target) and not _whole_drive(target.path):  # a whole drive may also hold other things
+            return f"{src} is inside the backup folder. Choose another backup folder"
+        for other, o in mirrors:
+            if m.inside(o) or o.inside(m):
+                name = os.path.basename(dst)
+                if os.path.normcase(name) == os.path.normcase(os.path.basename(dest_for(settings, other))):
+                    return f"Two backup folders are both called {name}. Rename one of them first"
+                return f"{other} and {src} would be backed up into the same folder. Choose another backup folder"
+        mirrors.append((src, m))
+    # A backup archives what its source does not have. So nobody's originals may be in there
+    for folder in [*settings.backup_sources, *settings.library_roots, settings.organized_root, settings.quarantine_dir]:
+        for src, m in mirrors if folder else ():
+            if _Place(folder).inside(m):
+                return f"{folder} is inside the backup of {src}, which would move its files away. Choose another backup folder"
     for store in _phone_stores(settings):
-        if any(originals.inside(store, [m]) or originals.inside(m, [store]) for m in mirrors):  # also through links
+        p = _Place(store)
+        if any(p.inside(m) or m.inside(p) for m in [*(m for _, m in mirrors), *own]):
             return f"The originals from the phone are in {store}, where this backup puts its own files. " \
                    "Choose another backup folder"
     return ""
@@ -154,51 +251,76 @@ def uncovered_roots(settings) -> list:
 def plan(settings, progress=_noop, cancel=None, conn=None, known=None) -> dict:
     """What a backup would do. `lighter` counts originals of lighter copies on the backup disk, they are left alone. `beside`
     counts files that are backed up under another name because such an original has theirs. Always pass conn: without
-    it, lighter copies are only known by the marker in the files."""
+    it, lighter copies are only known by the marker in the files. `ask`: mirrors of which a large part would be archived.
+    `problems` make a backup incomplete, `notices` don't."""
     known = known or _known(conn, settings, progress, cancel)
     result = {"sources": [], "new": 0, "changed": 0, "removed": 0, "bytes": 0, "lighter": 0, "beside": 0,
-              "missing_sources": [], "problems": [], "uncovered": uncovered_roots(settings)}
+              "missing_sources": [], "problems": [], "notices": [], "ask": [], "uncovered": uncovered_roots(settings)}
     problem = layout_problem(settings)
     if problem:
         raise RuntimeError(problem)
-    for src in settings.backup_sources:
+    going, linked = [], _into_backup(settings)
+    for src in _sources(settings):
         if not os.path.isdir(src):
             result["missing_sources"].append(src)
             result["problems"].append(f"Folder not found, not backed up: {src}")
             continue
         progress(0, 0, f"Comparing {src} with backup...")
         dst = dest_for(settings, src)
-        unreadable = []
-        s = _listing(src, cancel, unreadable)
-        t = _listing(dst, cancel)
+        unreadable, closed = {}, {}
+        s = _listing(src, cancel, unreadable, linked)
+        t = _mirror_listing(src, dst, cancel, closed)
         if not os.path.isdir(src):  # the drive dropped out while it was being listed
             result["missing_sources"].append(src)
             result["problems"].append(f"Folder disappeared, not backed up: {src}")
             continue
+        result["problems"] += [*unreadable.values()][:50] + [*closed.values()][:50]
         if not s and t:
             result["problems"].append(f"{src} is empty but its backup is not, so the backup was left as it is. "
                                       "If you emptied it on purpose, take it off the backup list")
+        elif not s:
+            result["notices"].append(f"{src} is empty, so there was nothing to back up. "
+                                     "Check that it is the right folder, or take it off the backup list")
+        if not s or "." in closed:
             continue
         c = _compare(known, src, dst, s, t)
         new, changed, removed = c["new"], c["changed"], c["removed"]
         if unreadable:  # can't tell deleted from unreadable: archive nothing this time
             removed = []
-            result["problems"] += [f"Could not read: {u}" for u in unreadable[:50]]
+        if closed:  # what is there is not known, so nothing may be written there
+            shut = tuple(os.path.normcase(x) + os.sep for x in closed)
+            new = [r for r in new if not (os.path.normcase(c["beside"].get(r, r)) + os.sep).startswith(shut)]
         result["lighter"] += len(c["stay"])
         result["beside"] += len(c["beside"])
         nbytes = sum(s[r][0] for r in new + changed)
         result["sources"].append({"src": src, "dst": dst, "new": new, "changed": changed,
                                   "removed": removed, "beside": c["beside"], "bytes": nbytes, "files": len(s)})
+        going.append({"src": src, "files": len(removed) + len(changed), "of": len(t)})
         result["new"] += len(new)
         result["changed"] += len(changed)
         result["removed"] += len(removed)
         result["bytes"] += nbytes
+
+    def large(files, of):
+        return files > ASK_FILES and files > ASK_SHARE * of
+    everywhere = large(sum(g["files"] for g in going), sum(g["of"] for g in going))
+    result["ask"] = [g for g in going if g["files"] and (everywhere or large(g["files"], g["of"]))]
     if conn:
         conn.commit()
     return result
 
 
-def run(conn, settings, progress=_noop, cancel=None) -> dict:
+def question(ask) -> str:
+    """What to ask before a large part of a backup goes to the archive."""
+    return "\n".join([*(f"{a['files']:,} of {a['of']:,} files in the backup of {a['src']} are missing or different on this PC."
+                        for a in ask),
+                      f"The backup would move them to {ARCHIVE} on the backup disk. Nothing is deleted.",
+                      "Did you move, change or remove that many files yourself? If not, cancel and check the folder first."])
+
+
+def run(conn, settings, progress=_noop, cancel=None, yes=None) -> dict:
+    """If a large part of a mirror would be archived, nothing happens: the result has the question in `ask`. To go on, call
+    again with its `yes` ({source: number of files}). If it would be more files by then, it asks again."""
     ok, msg = target_ready(settings)
     if not ok:
         raise RuntimeError(msg)
@@ -207,12 +329,18 @@ def run(conn, settings, progress=_noop, cancel=None) -> dict:
     known = _known(conn, settings, progress, cancel)
     p = plan(settings, progress, cancel, conn, known)
     if not p["sources"]:
-        raise RuntimeError("Nothing was backed up. " + ". ".join(p["problems"]))
+        raise RuntimeError("Nothing was backed up. " + ". ".join(p["problems"] + p["notices"]))
     os.makedirs(settings.backup_target, exist_ok=True)
     free = shutil.disk_usage(settings.backup_target).free
     if p["bytes"] > free - 512 * 1024**2:
         raise RuntimeError(f"Not enough space on the backup disk: need {p['bytes'] / 1024**3:.1f} GB, "
                            f"free {free / 1024**3:.1f} GB")
+    ask = [a for a in p["ask"] if a["files"] > (yes or {}).get(a["src"], 0)]
+    if ask:
+        return {"copied": 0, "updated": 0, "archived": 0, "errors": 0, "error_list": [question(ask)], "bytes": 0,
+                "status": "is waiting for your answer", "lighter": p["lighter"], "beside": p["beside"], "seconds": 0,
+                "missing_sources": p["missing_sources"], "uncovered": p["uncovered"], "notices": p["notices"],
+                "ask": question(ask), "yes": {a["src"]: a["files"] for a in p["ask"]}}
 
     t0 = time.time()
     bid = conn.execute("INSERT INTO backups(ts_start, target, status) VALUES (?,?,?)",
@@ -225,8 +353,15 @@ def run(conn, settings, progress=_noop, cancel=None) -> dict:
     error_list = []
     status = "ok"
 
+    @functools.cache
+    def check(folder, dst_root):
+        """Links were left out of the list. This is the last look before anything there is moved or written."""
+        if not _Place(folder).inside(_Place(dst_root)):
+            raise OSError("a link in the backup leads somewhere else, so nothing was changed there. Remove the link")
+
     def archive(dst_root, src_name, rel):
         old = os.path.join(dst_root, rel)
+        check(os.path.dirname(old), dst_root)
         st = os.stat(old)
         if known.keep(old, (st.st_size, st.st_mtime)):  # looked at again: this is the moment that counts
             raise OSError("the original of a lighter copy is there, it was left alone")
@@ -256,6 +391,7 @@ def run(conn, settings, progress=_noop, cancel=None) -> dict:
                 tmp = f"{dst}.{os.getpid()}.pvtmp"
                 try:
                     st = os.stat(src)
+                    check(os.path.dirname(dst), dst_root)
                     os.makedirs(os.path.dirname(dst), exist_ok=True)
                     h = hashing.copy_with_hash(src, tmp, cancel)
                     if hashing.full_hash(tmp, cancel) != h:
@@ -319,7 +455,7 @@ def run(conn, settings, progress=_noop, cancel=None) -> dict:
     conn.commit()
     return {"copied": copied, "updated": updated, "archived": archived, "errors": errors,
             "error_list": error_list[:200], "bytes": done_bytes, "status": status, "lighter": p["lighter"], "beside": p["beside"],
-            "missing_sources": p["missing_sources"], "uncovered": p["uncovered"],
+            "missing_sources": p["missing_sources"], "uncovered": p["uncovered"], "notices": p["notices"],
             "seconds": round(time.time() - t0)}
 
 
@@ -353,19 +489,20 @@ def verify(settings, full=False, progress=_noop, cancel=None, conn=None) -> dict
     ok, msg = target_ready(settings)
     if not ok:
         raise RuntimeError(msg)
-    missing, different, extra, problems = [], [], [], []
+    missing, different, extra = [], [], []
+    problems, linked = [x for x in [layout_problem(settings)] if x], _into_backup(settings)
     checked = lighter = 0
     known = _known(conn, settings, progress, cancel)
-    for src in settings.backup_sources:
+    for src in _sources(settings):
         if not os.path.isdir(src):
             problems.append(f"Folder not found: {src}")
             continue
         dst = dest_for(settings, src)
         progress(0, 0, f"Listing {src}...")
-        unreadable = []
-        s = _listing(src, cancel, unreadable)
-        t = _listing(dst, cancel, unreadable)
-        problems += [f"Could not read: {u}" for u in unreadable[:50]]
+        unreadable, closed = {}, {}
+        s = _listing(src, cancel, unreadable, linked)
+        t = _mirror_listing(src, dst, cancel, closed)
+        problems += [*unreadable.values()][:50] + [*closed.values()][:50]
         if not s:
             problems.append(f"{src} is empty, so there was nothing to check")
         c = _compare(known, src, dst, s, t)
@@ -407,7 +544,7 @@ def restore(settings, backup_path: str) -> str:
     original location is taken, it goes to <Pictures>\\_Restored instead. Returns where it went."""
     bp = os.path.abspath(backup_path)
     original = None
-    for src in settings.backup_sources:
+    for src in _sources(settings):
         dst_root = os.path.abspath(dest_for(settings, src))
         if os.path.normcase(bp) == os.path.normcase(dst_root) or os.path.normcase(bp).startswith(os.path.normcase(dst_root) + os.sep):
             original = os.path.join(src, os.path.relpath(bp, dst_root))

@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QCompleter, QFrame,
                                QProgressBar, QPushButton, QScrollArea, QSplitter, QTabWidget, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from ..ai import paths, people, setup_env, store
+from ..ai import moved, paths, people, setup_env, store
 from ..ai.client import AiClient
 from .common import button, confirm, header, hrow, info, open_file, px, show_in_explorer, square_pixmap
 from .pages_a import Page
@@ -143,7 +143,9 @@ def get_client(ctx) -> AiClient:
 
 def ai_conn(ctx):
     if not hasattr(ctx, "ai_conn"):
-        ctx.ai_conn = store.connect()
+        ctx.ai_conn, ctx.ai_moved = store.connect(), moved.Follower()
+    if not ctx.ai_conn.in_transaction:
+        ctx.ai_moved.catch_up(True)
     return ctx.ai_conn
 
 

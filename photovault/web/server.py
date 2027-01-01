@@ -25,7 +25,7 @@ from .. import __version__
 from ..core import (backup, bestshot, config, db, edits, export, feedback, joblock, junk, lighten, marks, periods, phone, places,
                     quarantine, scanner, wall)
 from ..ai import paths as ai_paths
-from ..ai import childhood, circles, family, learn, people, pets, sides, store
+from ..ai import childhood, circles, family, learn, moved, people, pets, sides, store
 from ..ai import wall as ai_wall
 from ..ai import undo as people_log
 from . import speech, thumbs
@@ -125,6 +125,7 @@ class App:
         self.on_phone = self.off_phone = None  # what is new on the phone, and what could be cleared from it
         self.originals = None  # what the last look at a drive with originals said
         self.learning = threading.Lock()
+        self.moved = moved.Follower()  # tells ai.db where files are now
         self.said = people_log.Log()  # the last changes to people, to take them back
         self.encoder = Encoder()
         self.finder = Search(self.encoder, places)
@@ -288,11 +289,10 @@ class App:
                     files, names = now[1] != was[1], now[2] != was[2]
                 else:
                     last, files, names = {"pool": found["pool"]}, True, True
-                # like people.hidden_paths, which takes too long for this
-                hidden = frozenset(r["path"] for r in self.ai.execute("SELECT path FROM seen WHERE hash IN (SELECT hash FROM face WHERE rejected=0 "
-                                   "AND person_id IN (SELECT id FROM person WHERE hidden=1))")) if names else last["hidden"]
+                theirs = people.hidden_files(self.ai) if names else last["theirs"]
+                hidden = marks.with_lighter(self.conn, theirs) if names or files else last["hidden"]
                 pool = last["pool"].now(self.conn, hidden, files)
-                self.odd.update(now={**found, "odd": pool.odd, "hidden": hidden, "pool": pool}, shown=(found["pool"], now))
+                self.odd.update(now={**found, "odd": pool.odd, "theirs": theirs, "hidden": hidden, "pool": pool}, shown=(found["pool"], now))
             return self.odd["now"]
 
     def _written(self) -> list:
@@ -315,6 +315,7 @@ class App:
 
     def _look_again(self, *paths):
         time.sleep(max(0, self.odd["at"] + self.LOOK_AGAIN - time.monotonic()))
+        self.moved.catch_up(self.jobs.state["running"])
         conns = []
         try:
             for p in paths:  # only for reading
@@ -385,6 +386,7 @@ class App:
         def fn(c, p, x):
             # taken first: whatever changes while this runs is left out later
             was = {r[0]: tuple(r)[1:] for r in c.execute("SELECT id, path, size, mtime FROM files")}
+            self.moved.catch_up()
             ai = store.connect()
             try:
                 faces, tags = {}, {}
@@ -460,7 +462,7 @@ class App:
         last = db.get_meta(c, "last_backup")
         return {
             "backup": {"ready": ok, "message": msg, "target": s.backup_target, "last": float(last) if last else None,
-                       "missing": backup.missing_sources(s), "uncovered": backup.uncovered_roots(s)},
+                       "missing": backup.missing_sources(s), "layout": backup.layout_problem(s) if ok else "", "uncovered": backup.uncovered_roots(s)},
             "files": one("SELECT COUNT(*) FROM files WHERE kind IN ('image','video')"),
             "undated": one("SELECT COUNT(*) FROM files WHERE kind IN ('image','video') AND (date_src IS NULL OR date_src='mtime')"),
             "quarantine": one("SELECT COUNT(*) FROM quarantine WHERE state='in'"),
@@ -472,6 +474,8 @@ class App:
     def ai(self):
         if not hasattr(self.local, "ai"):
             self.local.ai = store.connect()
+        if not self.local.ai.in_transaction:  # it would wait for itself
+            self.moved.catch_up(self.jobs.state["running"])
         return self.local.ai
 
     def people(self, q):
@@ -954,7 +958,12 @@ class App:
 
     def _start_short(self, title, fn):
         """What the user does is never refused because something long is running: it waits for its turn."""
-        if not self.short.start(title, fn, wait=86400):
+        def run(*a):
+            try:
+                return fn(*a)
+            finally:
+                self.moved.soon()  # a long job may be going on
+        if not self.short.start(title, run, wait=86400):
             raise ValueError("Something else is still running")
         return {}
 
@@ -975,8 +984,10 @@ class App:
             return r
         return self._start("Looking for new photos", fn)
 
-    def backup(self, _b):
-        return self._start("Backing up", lambda c, p, x: backup.run(c, self.settings, p, x))
+    def backup(self, b):
+        """If a large part would go to the archive, the result only has a question. The page asks it and sends `yes` back."""
+        yes = b.get("yes") if isinstance(b.get("yes"), dict) else None
+        return self._start("Backing up", lambda c, p, x: backup.run(c, self.settings, p, x, yes))
 
     # ----- phone
     def phone(self, _q):

@@ -8,6 +8,7 @@ Things the AI cannot verify. Tick only after trying it yourself on a real machin
 - [ ] Duplicates: review exact + similar groups on real photos; quarantine; restore via Activity log undo
 - [ ] Organize: preview then apply on a copy of a library; undo restores every file to its original path
 - [ ] Backup to an external disk: first run, incremental run, change/delete files on source, confirm `_Deleted_Archive\<date>` holds them; unplug mid-copy and re-run
+- [ ] Backup on real hardware (#33): a drive with exFAT and a folder on a NAS: the second run copies nothing and asks nothing. Pull the drive out while it copies: the app says so, and the next run finishes the backup
 - [ ] "Send to Recycle Bin" really lands in the Windows Recycle Bin
 - [ ] Health check flags a genuinely corrupt photo
 - [ ] Import from a camera card / phone folder

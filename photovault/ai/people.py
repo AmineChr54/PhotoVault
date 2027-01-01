@@ -429,6 +429,18 @@ def hidden_paths(conn) -> set:
         "WHERE p.hidden=1 AND f.rejected=0")}
 
 
+def hidden_files(conn) -> frozenset:
+    """The same, and also the size and time (marks.KEY) of each of these files, now and before: that stays the same when a file is
+    moved, so it is left out at once, also before the AI knows its new path."""
+    cur = conn.cursor()
+    cur.row_factory = None
+    # one list of contents, not a JOIN: Life asks for this each time it opens
+    return frozenset(x for r in cur.execute("""WITH h AS MATERIALIZED (SELECT DISTINCT hash FROM face WHERE rejected=0 AND person_id IN (SELECT id FROM person WHERE hidden=1)),
+        f AS (SELECT path, size, mtime FROM seen WHERE hash IN h UNION ALL SELECT NULL, size, mtime FROM seen_before WHERE hash IN h
+              UNION ALL SELECT NULL, size, mtime FROM photo WHERE hash IN h)
+        SELECT path, size || '|' || CAST(mtime * 100 + 0.00005 AS INTEGER) FROM f""") for x in r if x)
+
+
 def in_photo(conn, path: str) -> list:
     """The named people in one photo, without hidden ones."""
     return [dict(r) for r in conn.execute(

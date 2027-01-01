@@ -3,3 +3,4 @@ Pillow>=11.2
 xxhash>=3.6
 Send2Trash>=1.8
 pywebview>=6.2,<7
+tzdata>=2025.2  # local time of a place for pictures from a Google export
