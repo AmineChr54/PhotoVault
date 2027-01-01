@@ -263,6 +263,23 @@ def test_other_names(faces):
     assert ask("/api/rename_person", "POST", {"id": pid, "name": "Sam", "also": "x"})[0].status == 400
 
 
+def test_wrong_faces_can_be_taken_out(faces):
+    ask, ai, conn = faces
+    got = ask("/api/group?cluster=1")[1]["faces"]
+    assert len(got) == 8 and ask("/api/people?show=1")[1]["all_groups"] == 2 and len(ask("/api/people?show=1")[1]["groups"]) == 1
+    assert ask("/api/name_group", "POST", {"cluster": 1, "name": "Sam", "without": got[:4]})[1]["faces"] == 4
+    d = ask("/api/people")[1]
+    assert {(g["cluster"], g["size"]) for g in d["groups"]} == {(1, 4), (2, 4)}  # the others can still be named
+    pid = d["people"][0]["id"]
+    mine = ask(f"/api/group?person={pid}")[1]["faces"]
+    assert sorted(mine) == sorted(got[4:])
+    other = ask("/api/group?cluster=2")[1]["faces"][0]
+    assert ask("/api/take_out", "POST", {"id": pid, "faces": mine + [other]})[1] == {"faces": 4}  # only faces of this person
+    d = ask("/api/people")[1]
+    assert sorted(g["size"] for g in d["groups"]) == [4, 4, 4] and d["people"][0]["photos"] == 0
+    assert ask("/api/take_out", "POST", {"id": pid, "faces": "x"})[0].status == 400
+
+
 def test_nicknames_of_hidden_and_deleted_people(faces):
     from photovault.ai import people
     ask, ai, conn = faces

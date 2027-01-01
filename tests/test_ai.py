@@ -242,12 +242,13 @@ def test_parse_query(conn):
 # ---------- people: clustering ----------
 def blob_faces(conn, centers, per=6, noise=0.02, seed=0):
     rng = np.random.default_rng(seed)
-    add_photo(conn, f"p{seed}", unit(1, 0))
     ids = []
-    for c in centers:
-        for _ in range(per):
+    for k, c in enumerate(centers):
+        for i in range(per):
+            photo = f"p{seed}-{k}-{i}"
+            add_photo(conn, photo, unit(1, 0))
             v = np.asarray(c, np.float32) + rng.normal(0, noise, len(c)).astype(np.float32)
-            ids.append(add_face(conn, f"p{seed}", v / np.linalg.norm(v)))
+            ids.append(add_face(conn, photo, v / np.linalg.norm(v)))
     return ids
 
 
@@ -257,6 +258,33 @@ def test_recluster_separates_identities(conn):
     lab = {r["id"]: r["cluster"] for r in conn.execute("SELECT id, cluster FROM face")}
     a, b = {lab[i] for i in ids[:6]}, {lab[i] for i in ids[6:]}
     assert len(a) == len(b) == 1 and a != b and -1 not in a | b
+
+
+def test_two_faces_of_one_photo_are_two_people(conn):
+    """Brothers who look alike: eight photos with both of them, and some of one alone."""
+    rng = np.random.default_rng(3)
+    a, b = np.array([1, .9] + [0] * 30, np.float32), np.array([.9, 1] + [0] * 30, np.float32)
+
+    def face(photo, c):
+        v = c + rng.normal(0, .004, len(c)).astype(np.float32)
+        return add_face(conn, photo, v / np.linalg.norm(v))
+    both = []
+    for i in range(8):
+        add_photo(conn, f"b{i}", unit(1, 0))
+        both.append((face(f"b{i}", a), face(f"b{i}", b)))
+    for i in range(5):
+        add_photo(conn, f"a{i}", unit(1, 0))
+        both.append((face(f"a{i}", a), None))
+    assert people.recluster(conn, min_cluster_size=4) == 2
+    lab = {r["id"]: r["cluster"] for r in conn.execute("SELECT id, cluster FROM face")}
+    assert len({lab[x] for x, _ in both}) == 1 and len({lab[y] for _, y in both if y}) == 1
+    assert lab[both[0][0]] != lab[both[0][1]]
+
+
+def test_recluster_leaves_strangers_alone(conn):
+    ids = blob_faces(conn, [np.eye(16, dtype=np.float32)[i] for i in range(12)], per=1)
+    assert people.recluster(conn, min_cluster_size=4) == 0
+    assert {r["cluster"] for r in conn.execute("SELECT cluster FROM face")} == {-1} and len(ids) == 12
 
 
 def test_recluster_too_few_faces_and_keeps_named(conn):

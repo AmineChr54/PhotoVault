@@ -1,9 +1,11 @@
 """People: cluster unnamed faces, name clusters, assign known people. SQL-only helpers are numpy-free
 (used by the GUI); clustering functions import numpy/sklearn lazily (worker venv)."""
+import heapq
 import re
 
 from . import store
 
+GROUP_THRESHOLD = 0.45    # groups of unnamed faces are joined if they are at least this alike on average
 ASSIGN_THRESHOLD = 0.42   # cosine similarity needed to auto-assign a face to a named person
 STOP = {"and", "with", "und", "et", "mit", "avec", "&", ","}
 
@@ -59,10 +61,13 @@ def called(conn) -> list:
     return out
 
 
-def name_cluster(conn, cluster: int, name: str) -> int:
-    pid = person_id(conn, name)
-    n = conn.execute("UPDATE face SET person_id=?, manual=1 WHERE cluster=? AND person_id IS NULL AND rejected=0",
-                     (pid, cluster)).rowcount
+def name_cluster(conn, cluster: int, name: str, without=()) -> int:
+    """without: ids of faces that are somebody else. They stay behind as an unnamed group."""
+    pid, without = person_id(conn, name), {int(i) for i in without}
+    ids = [r["id"] for r in conn.execute("SELECT id FROM face WHERE cluster=? AND person_id IS NULL AND rejected=0", (cluster,))]
+    ids = [i for i in ids if i not in without]
+    conn.executemany("UPDATE face SET person_id=?, manual=1 WHERE id=?", [(pid, i) for i in ids])
+    n = len(ids)
     conn.commit()
     return n
 
@@ -95,6 +100,25 @@ def merge_persons(conn, src: int, dst: int) -> None:
     conn.execute("UPDATE face SET person_id=? WHERE person_id=?", (dst, src))
     conn.execute("DELETE FROM person WHERE id=?", (src,))
     set_also_called(conn, dst, names)
+
+
+def cluster_faces(conn, cluster: int, limit=300) -> list:
+    return [r["id"] for r in conn.execute("SELECT id FROM face WHERE cluster=? AND person_id IS NULL AND rejected=0 "
+                                          "ORDER BY score DESC LIMIT ?", (cluster, limit))]
+
+
+def take_out(conn, pid: int, faces) -> int:
+    """These faces are not this person. They become an unnamed group of their own."""
+    new = (conn.execute("SELECT COALESCE(MAX(cluster),0) FROM face").fetchone()[0] or 0) + 1
+    n = sum(conn.execute("UPDATE face SET person_id=NULL, manual=0, cluster=? WHERE id=? AND person_id=?", (new, int(i), pid)).rowcount
+            for i in faces)
+    conn.commit()
+    return n
+
+
+def count_clusters(conn, min_size=2) -> int:
+    return conn.execute("SELECT COUNT(*) FROM (SELECT 1 FROM face WHERE cluster>=0 AND person_id IS NULL AND rejected=0 "
+                        "GROUP BY cluster HAVING COUNT(*)>=?)", (min_size,)).fetchone()[0]
 
 
 def clusters(conn, limit=60, min_size=2):
@@ -186,23 +210,79 @@ def _load_faces(conn, where):
     return [r["id"] for r in rows], np.stack([store.blob_to_vec(r["emb"], np.float32) for r in rows])
 
 
-def recluster(conn, min_cluster_size=4):
-    """Cluster all unnamed faces with HDBSCAN. Named faces are untouched, so names survive re-runs."""
+def _neighbours(x, count=60):
+    """(first, second, similarity) for every face and the faces most like it, each pair once."""
     import numpy as np
-    from sklearn.cluster import HDBSCAN
+    n, k = len(x), min(count, len(x) - 1)
+    near, sims = np.empty((n, k), np.int64), np.empty((n, k), np.float32)
+    for s in range(0, n, 2000):
+        part = x[s:s + 2000] @ x.T
+        part[np.arange(len(part)), np.arange(s, s + len(part))] = -2  # not itself
+        near[s:s + 2000] = np.argpartition(-part, k - 1, axis=1)[:, :k]
+        sims[s:s + 2000] = np.take_along_axis(part, near[s:s + 2000], axis=1)
+    a, b, w = np.repeat(np.arange(n), k), near.ravel(), sims.ravel()
+    _, once = np.unique(np.minimum(a, b) * n + np.maximum(a, b), return_index=True)
+    return a[once], b[once], w[once]
+
+
+def group_faces(x, photos, threshold=GROUP_THRESHOLD):
+    """A label for every face. x: normalised vectors, photos: where each face is from. The most alike are joined first, as long
+    as two groups are alike on average, and never two faces of one photo: those are different people."""
+    import numpy as np
+    n = len(x)
+    label, total, size, inside = list(range(n)), x.astype(np.float64), [1] * n, [{p} for p in photos]
+    near, version, queue = [set() for _ in range(n)], [0] * n, []
+    for a, b, w in zip(*_neighbours(x)):
+        if w >= threshold:
+            a, b = int(a), int(b)
+            near[a].add(b)
+            near[b].add(a)
+            queue.append((-float(w), a, b, 0, 0))
+    heapq.heapify(queue)
+    while queue:
+        _, a, b, va, vb = heapq.heappop(queue)
+        if version[a] != va or version[b] != vb or inside[a] & inside[b]:
+            continue
+        if len(near[a]) < len(near[b]):
+            a, b = b, a
+        total[a] += total[b]
+        size[a] += size[b]
+        inside[a] |= inside[b]
+        label[b] = a
+        version[a] += 1
+        version[b] = -1
+        for c in near[b]:
+            near[c].discard(b)
+            if c != a:
+                near[a].add(c)
+                near[c].add(a)
+        near[b] = set()
+        others = list(near[a])
+        if others:
+            alike = total[others] @ total[a] / (np.array([size[c] for c in others]) * size[a])
+            for c, w in zip(others, alike):
+                if w >= threshold:
+                    heapq.heappush(queue, (-float(w), a, c, version[a], version[c]))
+    for i in range(n):
+        while label[i] != label[label[i]]:
+            label[i] = label[label[i]]
+    return np.array(label)
+
+
+def recluster(conn, min_cluster_size=4):
+    """Group all unnamed faces. Named faces are untouched, so names survive re-runs."""
+    import numpy as np
     ids, x = _load_faces(conn, "person_id IS NULL")
     if len(ids) < min_cluster_size:
         return 0
+    photo = {r["id"]: r["hash"] for r in conn.execute("SELECT id, hash FROM face")}
     x = x / (np.linalg.norm(x, axis=1, keepdims=True) + 1e-9)
-    # Search trees don't help in 512 dimensions: comparing all pairs takes seconds instead of minutes. It needs about
-    # 16 bytes per pair, so very large libraries stay with the tree.
-    labels = HDBSCAN(min_cluster_size=min_cluster_size, min_samples=2, metric="euclidean", copy=True,
-                     algorithm="brute" if len(ids) <= 25_000 else "auto").fit_predict(x)
+    _, labels, sizes = np.unique(group_faces(x, [photo[i] for i in ids]), return_inverse=True, return_counts=True)
     base = (conn.execute("SELECT COALESCE(MAX(cluster),0) FROM face").fetchone()[0] or 0) + 1
-    conn.executemany("UPDATE face SET cluster=? WHERE id=?",
-                     [(int(l) + base if l >= 0 else -1, int(i)) for i, l in zip(ids, labels)])
+    conn.executemany("UPDATE face SET cluster=? WHERE id=? AND person_id IS NULL",  # named in the meantime
+                     [(int(g) + base if sizes[g] >= min_cluster_size else -1, int(i)) for i, g in zip(ids, labels)])
     conn.commit()
-    return int(labels.max()) + 1 if labels.size else 0
+    return int((sizes >= min_cluster_size).sum())
 
 
 def assign_known(conn, threshold=ASSIGN_THRESHOLD):
