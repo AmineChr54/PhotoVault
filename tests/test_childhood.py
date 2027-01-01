@@ -438,12 +438,12 @@ def test_sorting_into_folders_takes_only_the_year_of_a_rough_date(tmp_path):
 
     def folders():
         return {os.path.relpath(os.path.dirname(x["dst"]), org).replace(os.sep, "/") for x in organize.build_plan(conn, s)["items"]}
-    assert folders() == {"Life/_No date/DCIM", "Life/2022/2022-07 Lisbon trip"}
+    assert folders() == {"_No date/DCIM", "2022/2022-07 Lisbon trip"}
     marks.set_rough(conn, ids("p%"), "2005-07-02")
     marks.set_rough(conn, ids("t%")[:4], "2005-07-02")  # the one with a real date says where the folder goes
-    assert folders() == {"Life/2005", "Life/2022/2022-07 Lisbon trip"}
+    assert folders() == {"2005", "2022/2022-07 Lisbon trip"}
     marks.set_rough(conn, ids("t%"), "2005-07-02")
-    assert folders() == {"Life/2005", "Life/2005/2005 Lisbon trip"}
+    assert folders() == {"2005", "2005/2005 Lisbon trip"}
     conn.close()
 
 
