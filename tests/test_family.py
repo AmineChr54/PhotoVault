@@ -282,3 +282,46 @@ def test_asking_again_keeps_relatives_without_photos(conn):
             family.name(conn, karl, bad)
         with pytest.raises(ValueError):
             family.add(conn, ben, "child", bad)
+
+
+def test_children_of_both_partners(conn):
+    a = people.person_id(conn, "Anna")
+    conn.commit()
+    family.set_me(conn, a)
+    kids = [family.add(conn, a, "child", n)["id"] for n in ("Ben", "Cleo")]
+    r = family.add(conn, a, "partner", "Dan")
+    dan = r["id"]
+    assert r["share"] == [[a, dan, 2]] and all(family._parents(conn, k) == [a] for k in kids)
+    s = family.share(conn, a, dan)
+    assert s["children"] == 2 and all(set(family._parents(conn, k)) == {a, dan} for k in kids)
+    with pytest.raises(ValueError, match="already"):
+        family.share(conn, a, dan)
+    family.undo(conn, s["change"])
+    assert all(family._parents(conn, k) == [a] for k in kids)
+
+
+def test_a_child_with_one_of_several_partners(conn):
+    a = people.person_id(conn, "Anna")
+    conn.commit()
+    family.set_me(conn, a)
+    dan, eli = (family.add(conn, a, "partner", n)["id"] for n in ("Dan", "Eli"))
+    one = family.add(conn, a, "child", "Ben", other=eli)["id"]
+    two = family.add(conn, a, "child", "Cleo", other=0)["id"]
+    assert set(family._parents(conn, one)) == {a, eli} and family._parents(conn, two) == [a]
+    with pytest.raises(ValueError, match="partners"):
+        family.add(conn, a, "child", "Finn", other=one)
+    with pytest.raises(ValueError, match="partners"):
+        family.share(conn, a, one)
+    assert family.share(conn, a, dan)["children"] == 1 and set(family._parents(conn, two)) == {a, dan} and set(family._parents(conn, one)) == {a, eli}
+
+
+def test_a_known_second_parent_replaces_the_unknown_one(conn):
+    a = people.person_id(conn, "Anna")
+    conn.commit()
+    family.set_me(conn, a)
+    kid = family.add(conn, a, "child", "Ben")["id"]
+    family.add(conn, kid, "parent")
+    assert len(family._parents(conn, kid)) == 2
+    dan = family.add(conn, a, "partner", "Dan")["id"]
+    assert family.share(conn, a, dan)["children"] == 1 and set(family._parents(conn, kid)) == {a, dan}
+    assert not [p for p in family.tree(conn)["people"] if p["unknown"]]  # nobody needs the question mark any more

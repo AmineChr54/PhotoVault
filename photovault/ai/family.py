@@ -298,7 +298,13 @@ def _as_sibling(conn, pid, other) -> None:
                 _connect(conn, p, c, "parent")
 
 
-def _put(conn, pid, to, role) -> int:
+def _of_one(conn, pid, other) -> list:
+    """The children of pid who have no second parent, or an unknown one, and could be children of `other` too."""
+    return [c for c in _children(conn, pid) if c != other and c not in _above(conn, other) and c not in _partners(conn, other) and other not in _parents(conn, c)
+            and len([p for p in _parents(conn, c) if not _is_unknown(conn, p)]) < 2]
+
+
+def _put(conn, pid, to, role, other=None) -> int:
     if role == "parent":
         return _as_parent(conn, pid, to)
     if role == "partner":
@@ -307,6 +313,10 @@ def _put(conn, pid, to, role) -> int:
         _as_sibling(conn, pid, to)
     elif role == "child":
         partners, have = _partners(conn, to), _parents(conn, pid)
+        if other is not None:
+            if other and other not in partners:
+                raise ValueError("They are not partners any more")
+            partners = [other] if other else []  # 0: with somebody else
         if to in have:
             raise ValueError(f"{_name(conn, pid)} is a child of {_name(conn, to)} already")
         if have and _is_unknown(conn, have[0]):
@@ -348,10 +358,27 @@ def unlink(conn, a: int, b: int, kind: str) -> dict:
 
 
 @_whole
-def add(conn, to: int, role: str, name: str = "", person: int | None = None) -> dict:
+def share(conn, pid: int, other: int) -> dict:
+    """The children of pid who have only this one parent are children of `other` as well. Returns also "children": how many."""
+    n = _begin(conn)
+    _name(conn, pid), _name(conn, other)
+    if other not in _partners(conn, pid):
+        raise ValueError("They are not partners any more")
+    kids = _of_one(conn, pid, other)
+    if not kids:
+        raise ValueError("All their children have two parents already")
+    for c in kids:
+        conn.execute("DELETE FROM family WHERE b=? AND kind='parent' AND a<>? AND a IN (SELECT id FROM person WHERE name GLOB '[?] [0-9]*')", (c, pid))
+        _connect(conn, other, c, "parent")
+    _tidy(conn)
+    return {"change": n, "children": len(kids)}
+
+
+@_whole
+def add(conn, to: int, role: str, name: str = "", person: int | None = None, other: int | None = None) -> dict:
     """Put somebody next to `to`, as their parent, partner, child or sibling: `person`, or whoever has this name, or somebody new.
     A parent without both is somebody whose name is not known. Returns also "id" and "others": brothers and sisters who got the same
-    parent."""
+    parent. other: for a child, which partner of `to` is the other parent, 0 for none of them. Without it a single partner is."""
     if role not in ROLES:
         raise ValueError("Unknown kind of relation")
     n, name = _begin(conn), " ".join(str(name or "").split())
@@ -369,9 +396,10 @@ def add(conn, to: int, role: str, name: str = "", person: int | None = None) -> 
     elif person is not None:
         _name(conn, person)
     pid = person if person is not None else _make(conn, name if name and name != "?" else None)
-    others = _put(conn, pid, to, role)
+    others = _put(conn, pid, to, role, other)
     _tidy(conn)
-    return {"change": n, "id": pid, "others": others}
+    return {"change": n, "id": pid, "others": others,
+            "share": [[a, b, len(_of_one(conn, a, b))] for a, b in ((to, pid), (pid, to)) if _of_one(conn, a, b)] if role == "partner" else []}
 
 
 @_whole

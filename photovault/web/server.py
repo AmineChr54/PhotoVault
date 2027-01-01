@@ -490,7 +490,11 @@ class App:
 
     def family_add(self, b):
         person = b.get("person")
-        return family.add(self.ai, int(b["to"]), str(b.get("role")), str(b.get("name") or ""), None if person is None else int(person))
+        return family.add(self.ai, int(b["to"]), str(b.get("role")), str(b.get("name") or ""), None if person is None else int(person),
+                          None if b.get("other") is None else int(b["other"]))
+
+    def family_share(self, b):
+        return family.share(self.ai, int(b["id"]), int(b["other"]))
 
     def family_unlink(self, b):
         return family.unlink(self.ai, int(b["a"]), int(b["b"]), str(b.get("kind")))
@@ -842,7 +846,7 @@ POST = {"save_period", "remove_period", "cover", "reveal", "scan", "backup", "un
         "name_group", "this_is", "label_group", "ask_again", "take_out", "move_faces", "learn", "answer", "undo_answer", "same_person", "undo_same", "hide_group", "hide_person", "rename_person", "send_note", "remove_note",
         "mark", "set_date", "set_aside", "copy_to", "caption", "find_suggestions", "keep", "auto_edit",
         "save_edit", "say", "save_picks", "follow", "find_originals", "lighten",
-        "family_add", "family_unlink", "family_me", "family_off", "family_start", "family_name", "family_undo",
+        "family_add", "family_share", "family_unlink", "family_me", "family_off", "family_start", "family_name", "family_undo",
         "add_drive", "phone_look", "phone_copy", "phone_clearable", "phone_clear", "catch_up"}
 
 

@@ -104,6 +104,8 @@ const FamilyTree = (() => {
       settle(14); let sum = 0;
       const lines = []; for (const g of groups) { const t = mean(g.parents.map(p => x.get(p))), l = level.get(g.parents[0]); for (const k of g.kids) { sum += Math.abs(x.get(k) - t); lines.push([l, t, x.get(k)]); } }
       for (const g of groups) { const s = g.kids.map(k => x.get(k)); sum += .6 * (Math.max(...s) - Math.min(...s)); }
+      const bars = groups.map(g => { const s = [...g.kids.map(k => x.get(k)), mean(g.parents.map(p => x.get(p)))]; return [level.get(g.kids[0]), Math.min(...s), Math.max(...s)]; });
+      for (let i = 0; i < bars.length; i++) for (let j = 0; j < i; j++) if (bars[i][0] === bars[j][0]) { const o = Math.min(bars[i][2], bars[j][2]) - Math.max(bars[i][1], bars[j][1]); if (o > 0) sum += 500 + 3 * o; }  // two families side by side, not through each other
       for (let i = 0; i < lines.length; i++) for (let j = 0; j < i; j++) if (lines[i][0] === lines[j][0] && (lines[i][1] - lines[j][1]) * (lines[i][2] - lines[j][2]) < -1) sum += 900;
       return sum;
     };
@@ -314,17 +316,26 @@ const FamilyTree = (() => {
         el("div", { class: "grid" }, up.get(id).filter(i => !this.by.get(i).unknown).length < 2 && act("Add parent", () => this.ask(null, id, "parent")), act("Add partner", () => this.ask(null, id, "partner")), act("Add child", () => this.ask(null, id, "child")), act("Add brother or sister", () => this.ask(null, id, "sibling"))),
         p.photos ? act("Photos", () => this.onOpen(id), true) : null, p.hidden ? null : act(p.unknown ? "Type the name" : "Rename", () => this.rename(id), true),
         id === this.data.me || p.unknown || p.hidden ? null : act("This is me", () => this.run(() => this.change("family_me", { id }, `The tree now starts from ${who}`, id)), true),
-        id === this.data.me ? null : act("Take off the tree", () => this.run(() => this.change("family_off", { id }, p.unknown ? "Taken off the tree" : `${who} is off the tree. Their photos stay`)), true),
+        ...with_.get(id).map(o => { const k = down.get(id).filter(c => !up.get(c).includes(o) && up.get(c).filter(i => !this.by.get(i).unknown).length < 2); return k.length ? act(`${this.kids(k.length, k[0])} also of ${n(o)}`, () => this.share(id, o), true) : null; }),
+        id === this.data.me ? null : act(p.photos ? "Take off the tree" : "Delete from the tree", () => this.run(() => this.change("family_off", { id }, p.unknown ? "Deleted" : `${who} is off the tree${p.photos ? ". Their photos stay" : ""}`)), true),
         ...up.get(id).map(i => line(`Child of ${n(i)}`, i, id, "parent")), ...with_.get(id).map(i => line(`Partner of ${n(i)}`, id, i, "partner")), ...down.get(id).map(i => line(`Parent of ${n(i)}`, id, i, "parent")));
+    }
+    kids(n, one) { return n === 1 ? `${this.name(this.by.get(one))} is` : `The ${n} children are`; }
+    share(id, o) { const a = this.name(this.by.get(id)), b = this.name(this.by.get(o)); return this.run(async () => { await this.change("family_share", { id, other: o }, `Children of ${a} and ${b}`, id); }); }
+    joint(r) {  // two became partners: the children of one may be the children of both
+      const s = (r.share || []).find(([a, b]) => this.by.has(a) && this.by.has(b)); if (!s || this.dead) return; const [a, b, n] = s, A = this.name(this.by.get(a)), B = this.name(this.by.get(b)), one = this.f.down.get(a).find(c => !this.f.up.get(c).includes(b));
+      this.open(a, n === 1 ? `Is ${this.name(this.by.get(one))} also ${B}'s child?` : `Are the ${n} children of ${A} also ${B}'s?`, el("p", {}, "Then the line comes from the middle of both."), el("div", { class: "end" }, el("button", { type: "button", class: "btn", onclick: () => this.shut() }, "No"), el("button", { type: "button", class: "main-btn", onclick: () => this.share(a, b) }, "Yes")));
     }
     ask(w, id, role) {  // w: who gets a place, or null for somebody to be typed
       const to = this.by.get(id), of = id === this.data.me ? "you" : this.name(to), whose = id === this.data.me ? "your" : `${this.name(to)}'s`;
       if (w) return this.open(id, w.name, el("p", {}, `${w.note ? `You wrote “${w.note}”. ` : ""}Who are they to ${of}?`), ...["child", "partner", "parent", "sibling"].map(r =>
-        el("button", { type: "button", class: "do wide", onclick: () => this.run(() => this.change("family_add", { to: id, role: r, person: w.id }, `${w.name} is ${whose} ${ROLE[r]}`, w.id)) }, ROLE[r].charAt(0).toUpperCase() + ROLE[r].slice(1))),
+        el("button", { type: "button", class: "do wide", onclick: () => this.run(() => this.change("family_add", { to: id, role: r, person: w.id }, `${w.name} is ${whose} ${ROLE[r]}`, w.id).then(x => this.joint(x))) }, ROLE[r].charAt(0).toUpperCase() + ROLE[r].slice(1))),
         el("div", { class: "end" }, el("button", { type: "button", class: "btn", onclick: () => { this.shut(); this.hold(null); } }, "Cancel")));
       const input = el("input", { class: "field", placeholder: role === "parent" ? "Name, or empty if not known" : "Name", "aria-label": "Name", list: "fam-names", autocomplete: "off" }), names = el("datalist", { id: "fam-names" });
-      const form = el("form", {}, names, input, el("div", { class: "end" }, el("button", { type: "button", class: "btn", onclick: () => this.menu(id) }, "Back"), el("button", { class: "main-btn" }, "Add")));
-      form.onsubmit = e => { e.preventDefault(); this.run(async () => { const text = input.value.trim(), r = await this.change("family_add", { to: id, role, name: text }, `${text || "Somebody unknown"} is ${whose} ${ROLE[role]}`, true); return r; }); };
+      const mates = role === "child" ? this.f.with_.get(id) : [], other = mates.length > 1 && el("select", { class: "field", "aria-label": "With whom" }, el("option", { value: "", selected: true, disabled: true }, "With whom?"), ...mates.map(i => el("option", { value: i }, `With ${this.name(this.by.get(i))}`)), el("option", { value: 0 }, "With somebody else, or not known"));
+      if (other) other.required = true;
+      const form = el("form", {}, names, input, other, el("div", { class: "end" }, el("button", { type: "button", class: "btn", onclick: () => this.menu(id) }, "Back"), el("button", { class: "main-btn" }, "Add")));
+      form.onsubmit = e => { e.preventDefault(); this.run(async () => { const text = input.value.trim(), r = await this.change("family_add", { to: id, role, name: text, other: other ? +other.value : undefined }, `${text || "Somebody unknown"} is ${whose} ${ROLE[role]}`, true); this.joint(r); return r; }); };
       this.open(id, `${whose.charAt(0).toUpperCase() + whose.slice(1)} ${ROLE[role]}`, el("p", {}, "Type a name. People you named in photos come up by themselves."), form); this.everybody(names);
     }
     everybody(list) { this.api("people?show=1").then(d => list.replaceChildren(...d.people.filter(p => !/^(\?|Forgot) \d+$/.test(p.name)).map(p => el("option", { value: p.name })))).catch(() => {}); }
