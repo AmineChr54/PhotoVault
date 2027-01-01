@@ -1,6 +1,7 @@
 """Swapping originals for lighter copies, on generated files only. The "external drive" is a folder that is said to be on
 another disk."""
 import os
+import pathlib
 import random
 import shutil
 import subprocess
@@ -1272,6 +1273,39 @@ def test_a_photo_changed_after_its_lighter_version_was_made(env, monkeypatch, ca
     else:
         assert r["lighter"] == 1 and [p for p, _ in r["skipped"]] == [b] and read(b) == new and tried.count(b) == 1
     assert env.row(a)["size"] < os.path.getsize(env.drive / "a.jpg") and env.staged() == [] and not helpers()
+
+
+@pytest.mark.parametrize("when", ["while it waits", "during the comparison"])
+@pytest.mark.parametrize("damage", ["cut in half", "one byte", "empty", "also its date"])
+def test_a_lighter_version_that_was_damaged_is_never_used(env, monkeypatch, damage, when):
+    a, b = env.add("a.jpg"), env.add("b.jpg")
+    raw, verified, created = read(b), lighten._verified, lighten.dates.mp4_created
+    bad = []
+
+    def spoil():
+        p, = pathlib.Path(env.s.quarantine_dir, lighten.STAGE).rglob(f"{env.row(b)['id']}.jpg")
+        p = str(p)
+        data = bytearray(read(p))
+        data[len(data) // 2] ^= 255
+        with open(p, "wb") as f:
+            f.write(data[:len(data) // 2] if damage == "cut in half" else b"" if damage == "empty" else data)
+        bad.append(p)
+
+    def compare(conn, path, *x):
+        r = verified(conn, path, *x)
+        if path == b and not bad:
+            spoil()
+        return r
+    if damage == "also its date":
+        monkeypatch.setattr(lighten.dates, "mp4_created", lambda p: "lost" if p in bad else created(p))
+    if when == "while it waits":
+        made_ahead(env, monkeypatch, 2, spoil)
+    else:
+        monkeypatch.setattr(lighten, "_verified", compare)
+    r = env.run()
+    assert r["lighter"] == 1 and r["status"] == "ok" and r["skipped"] == [(b, "its lighter version was damaged before it was used")]
+    assert read(b) == raw and env.staged() == [] and not env.conn.execute("SELECT 1 FROM lighten_kept").fetchone()
+    assert env.run()["lighter"] == 1 and env.row(b)["size"] < len(raw)  # the next time it works
 
 
 def test_stop_while_several_are_ready(env, monkeypatch):

@@ -380,7 +380,7 @@ class _Made:
 
     def __init__(self, fid, video, cancel, path=None, size=0, stage=None):
         self.fid, self.video, self.cancel, self.path, self.size, self.stage = fid, video, cancel, path, size, stage
-        self.was = self.why = self.error = None
+        self.was = self.why = self.error = self.hash = None
         self.stopped, self.done = False, threading.Event()
 
     def is_set(self) -> bool:
@@ -392,6 +392,8 @@ class _Made:
             st = os.stat(self.path)
             self.was = st.st_size, st.st_mtime_ns  # before anything is read
             self.why = lighter.shrink(self.path, self.stage, self, still_only=True)
+            if not self.why:
+                self.hash = hashing.full_hash(self.stage, self)  # it may wait for minutes now, see _swap()
         except BaseException as e:  # whatever it was: it is tried again on its own, and then it counts
             self.error = e
 
@@ -405,8 +407,8 @@ class _Made:
     def drop(self) -> None:
         """Only once `done`. A staged file that was handed over is not ours any more."""
         if self.stage:
-            with contextlib.suppress(OSError):  # else settle() does it
-                _drop(self.stage)
+            with contextlib.suppress(OSError):  # only one try, somebody may be waiting: else settle() does it
+                os.remove(self.stage)
             self.stage = None
 
 
@@ -427,6 +429,8 @@ class _Ahead:
         # Not a ThreadPoolExecutor: Python finishes everything in its queue before the app can close
         self.threads = [threading.Thread(target=self._loop, args=(self.work[v],), daemon=True)
                         for v, n in ((True, VIDEOS), (False, PHOTOS)) for _ in range(min(n, len(self.left[v])))]
+
+    def start(self) -> None:
         for t in self.threads:
             t.start()
 
@@ -514,7 +518,15 @@ class _Ahead:
             for _ in self.threads:
                 work.put(None)
         for t in self.threads:
-            t.join()
+            if t.ident:  # started
+                t.join()
+
+
+def _sound(stage, light_hash, cancel) -> None:
+    """Is the lighter version still what it was when lighter.shrink() had checked it? It may have waited for minutes."""
+    m = originals.read_marker(stage)
+    if not m or not m.intact or hashing.full_hash(stage, cancel) != light_hash:
+        raise _Skip("its lighter version was damaged before it was used")
 
 
 def _swap(conn, settings, row, op, cancel, made, ahead) -> dict:
@@ -531,7 +543,7 @@ def _swap(conn, settings, row, op, cancel, made, ahead) -> dict:
         if not _room(path, folder, size):
             raise _Stop("There is not enough free space on this PC")
     stage = made.take(path, st) if made.stage else None
-    why = made.why
+    why, light_hash = made.why, made.hash
     r, moved = None, False
     try:
         if not stage:
@@ -541,20 +553,23 @@ def _swap(conn, settings, row, op, cancel, made, ahead) -> dict:
             ahead.quiet(cancel)
             stage = journal.unique_dest(os.path.join(folder, f"{row['id']}{row['ext']}"))
             why = lighter.shrink(path, stage, cancel, still_only=True)
+            light_hash = None if why else hashing.full_hash(stage, cancel)
         if not why and dates.mp4_created(stage) != dates.mp4_created(path):
+            _sound(stage, light_hash, cancel)  # else it is no news about the file
             why = "it would lose its date"
         if why:
             if why not in _PASSING:
                 conn.execute("INSERT OR REPLACE INTO lighten_kept(hash, why) VALUES (?,?)", (row["hash"], why))
                 conn.commit()
             return {"why": why}
-        if originals.read_marker(stage)[:2] != (row["hash"], size):
+        m = originals.read_marker(stage)
+        if m and m[:2] != (row["hash"], size):
             raise _Skip("changed since the last look for new photos")
         with open(stage, "r+b") as f:
             os.fsync(f.fileno())
-        light_hash = hashing.full_hash(stage, cancel)
 
         drive = _verified(conn, path, drives, cancel)
+        _sound(stage, light_hash, cancel)
         now = os.stat(path)
         if (now.st_size, now.st_mtime_ns) != (st.st_size, st.st_mtime_ns):
             raise _Skip("it was just changed by another program")
@@ -653,6 +668,7 @@ def run(conn, settings, progress=_noop, cancel=None, ids=None, ai=None) -> dict:
     locked_before = joblock.held()
     ahead = _Ahead(conn, settings, op, todo, cancel)
     try:
+        ahead.start()
         for i in range(1, len(todo) + 1):
             made = None
             try:
