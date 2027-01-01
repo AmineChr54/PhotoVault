@@ -254,6 +254,12 @@ def test_brackets_tell_two_people_apart(conn):
     assert one != two and [p["name"] for p in people.persons(conn)] == ["Max", "Max (cousin)"] and people.also_called(conn, one) == ["uncle"]
     assert people.read_name(conn, "Max (friend), Maxi", one) == ["Max", "friend", "Maxi"]
     assert people.name_group(conn, 3, "Max (uncle)")[0] == one  # the same words: the same Max
+    conn.execute("INSERT INTO person(name) VALUES ('Ann (my cousin)')")
+    ann = people.find_person(conn, "Ann (my cousin)")
+    f = add_face(conn, "p3", unit(1, 0, 0), cluster=8)
+    assert people.read_name(conn, "ann (my cousin)") == ["ann (my cousin)"] and people.name_group(conn, 8, "Ann (my cousin)")[0] == ann
+    people.this_is(conn, f, "Ann (my cousin)")  # saved without a change
+    assert conn.execute("SELECT person_id FROM face WHERE id=?", (f,)).fetchone()[0] == ann
     people.set_also_called(conn, two, ["Sam"])
     assert people.read_name(conn, "Sam (my nephew)") == ["Sam (my nephew)"]  # Sam is a nickname of somebody else
 

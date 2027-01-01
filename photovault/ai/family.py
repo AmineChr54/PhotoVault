@@ -242,11 +242,15 @@ def _replace(conn, unknown, pid) -> None:
 
 def _tidy(conn) -> None:
     """Question marks nobody hangs on, and people without photos who lost their place, go away."""
+    def holds(pid):  # somebody without photos whose only place is next to this question mark would be lost with it
+        near = [p for p in _parents(conn, pid) + _partners(conn, pid) if not _is_unknown(conn, p) and conn.execute("SELECT 1 FROM family_new WHERE id=?", (p,)).fetchone()]
+        return any(conn.execute("SELECT COUNT(*) FROM family WHERE ? IN (a, b)", (p,)).fetchone()[0] == 1 for p in near)
+
     while True:
         gone = [r["id"] for r in conn.execute(
             "SELECT p.id, p.name FROM family_new n JOIN person p ON p.id=n.id WHERE NOT EXISTS (SELECT 1 FROM face WHERE person_id=p.id) "
             "AND p.id<>CAST(COALESCE((SELECT value FROM meta WHERE key='family_me'),'0') AS INTEGER)")
-                if (not _children(conn, r["id"]) if UNKNOWN.fullmatch(r["name"]) else not conn.execute("SELECT 1 FROM family WHERE ? IN (a, b)", (r["id"],)).fetchone())]
+                if (not _children(conn, r["id"]) and not holds(r["id"]) if UNKNOWN.fullmatch(r["name"]) else not conn.execute("SELECT 1 FROM family WHERE ? IN (a, b)", (r["id"],)).fetchone())]
         if not gone:
             return
         conn.executemany("DELETE FROM person WHERE id=?", [(i,) for i in gone])
@@ -355,6 +359,8 @@ def add(conn, to: int, role: str, name: str = "", person: int | None = None) -> 
     if person is None and name and name != "?":
         if re.search(r"[,;]", name):
             raise ValueError("Type one name only. Other names go under People")
+        if UNKNOWN.fullmatch(name):
+            raise ValueError("Type a name first")
         person = _find(conn, name)
         if person is not None and conn.execute("SELECT hidden FROM person WHERE id=?", (person,)).fetchone()["hidden"]:
             raise ValueError("A hidden person has this name. Show them again under People first")
@@ -387,8 +393,8 @@ def start(conn, who: int, parents=(), siblings=()) -> dict:
 def name(conn, pid: int, text: str) -> dict:
     """Another name for somebody in the tree. A question mark with the name of somebody who is there already becomes them."""
     n, text, old = _begin(conn), " ".join(str(text or "").split()), _name(conn, pid)
-    if not text or re.search(r"[,;]", text):
-        raise ValueError("Type one name only. Other names go under People" if text else "Type a name first")
+    if not text or re.search(r"[,;]", text) or UNKNOWN.fullmatch(text):
+        raise ValueError("Type one name only. Other names go under People" if re.search(r"[,;]", text) else "Type a name first")
     other = _find(conn, text)
     if other == pid and conn.execute("SELECT 1 FROM person WHERE id=? AND lower(name)<>lower(?)", (pid, text)).fetchone():
         other = None  # their own nickname becomes the name
@@ -438,8 +444,9 @@ def undo(conn, change: int) -> None:
     for pid, (text, _) in was["names"].items():
         if UNKNOWN.fullmatch(text) and conn.execute("SELECT 1 FROM face WHERE person_id=?", (int(pid),)).fetchone():
             raise ValueError("There are photos of this person now, so the name stays")
-        if not conn.execute("SELECT 1 FROM person WHERE name=? AND id<>?", (text, int(pid))).fetchone():
-            conn.execute("UPDATE person SET name=? WHERE id=?", (text, int(pid)))
+        if conn.execute("SELECT 1 FROM person WHERE name=? AND id<>?", (text, int(pid))).fetchone():
+            raise ValueError(f"Somebody else is called {shown(text)} now")
+        conn.execute("UPDATE person SET name=? WHERE id=?", (text, int(pid)))
     old = {i for i, _ in was["new"]}
     for pid, text in was["new"]:
         if not conn.execute("SELECT 1 FROM person WHERE id=? OR name=?", (pid, text)).fetchone():
@@ -468,7 +475,6 @@ def leave(conn, pid: int) -> None:
         if me(conn) == pid:
             conn.execute("DELETE FROM meta WHERE key='family_me'")
         conn.execute("DELETE FROM meta WHERE key='family_before'")
-        _tidy(conn)
 
 
 def moved(conn, src: int, dst: int) -> None:

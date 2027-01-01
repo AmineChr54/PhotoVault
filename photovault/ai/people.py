@@ -59,7 +59,7 @@ def read_name(conn, text: str, pid=None) -> list:
     if names and re.fullmatch(EMPTY, names[0]):  # an empty place in the family tree is called that
         return []
     m = names and re.fullmatch(r"(.+?) ?\((.+)\)", names[0])
-    if m:
+    if m and not conn.execute("SELECT 1 FROM person WHERE lower(name)=lower(?) AND id IS NOT ?", (names[0], pid)).fetchone():
         name, note = m[1].casefold(), m[2].strip()
         others = {r["id"] for r in conn.execute("SELECT id, name FROM person UNION ALL SELECT person_id, name FROM alias") if r["name"].casefold() == name} - {pid}
         if not others or len(others) == 1 and note.casefold() in {n.casefold() for n in also_called(conn, *others)}:

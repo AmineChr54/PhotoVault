@@ -258,3 +258,20 @@ def test_asking_again_keeps_an_empty_place(conn):
     people.ask_again(conn, [(lost, "Forgot 1")])
     t = family.tree(conn)
     assert t["me"] == me and [p["unknown"] for p in t["people"]].count(True) == 1 and len(t["links"]) == 1
+
+
+def test_asking_again_keeps_relatives_without_photos(conn):
+    ben, lost = someone(conn, "Ben"), someone(conn, "Forgot 1", 5)
+    family.set_me(conn, ben)
+    family.link(conn, ben, lost, "partner")
+    karl = family.add(conn, lost, "parent", "Karl")["id"]
+    people.set_also_called(conn, karl, ["Grandpa Karl"])
+    people.ask_again(conn, [(lost, "Forgot 1")])
+    other = family.add(conn, ben, "child", "Kim")["id"]
+    family.take_off(conn, other)  # the next change tidies up too
+    assert people.find_person(conn, "Grandpa Karl") == karl and karl in {p["id"] for p in family.tree(conn)["people"]}
+    for bad in ("? 7", "? 1"):
+        with pytest.raises(ValueError, match="Type a name"):
+            family.name(conn, karl, bad)
+        with pytest.raises(ValueError):
+            family.add(conn, ben, "child", bad)
