@@ -23,7 +23,7 @@ from .. import __version__
 from ..core import (backup, bestshot, config, db, edits, export, feedback, joblock, junk, lighten, marks, periods, phone, places,
                     quarantine, scanner)
 from ..ai import paths as ai_paths
-from ..ai import family, people, store
+from ..ai import family, learn, people, store
 from . import speech, thumbs
 from .search import Encoder, Search
 
@@ -106,6 +106,7 @@ class App:
         self.found = self._read_found()  # the last tidy-up suggestions
         self.on_phone = self.off_phone = None  # what is new on the phone, and what could be cleared from it
         self.originals = None  # what the last look at a drive with originals said
+        self.learning = threading.Lock()
         self.encoder = Encoder()
         self.finder = Search(self.encoder, places)
         self.pick_folder = lambda: None  # the window puts its folder dialog here
@@ -326,6 +327,8 @@ class App:
                 **{k: [card(p) for p in people.persons(c, kind=k)] for k in people.LABELS},
                 "groups": people.clusters(c, limit=show, min_size=4), "all_groups": people.count_clusters(c, 4), "photos": total,
                 "scanned": c.execute("SELECT COUNT(*) FROM seen").fetchone()[0],
+                "questions": learn.count(c), "same": len(learn.same(c, 50)), "found": learn.state(c).get("found"),
+                "behind": learn.named_by_hand(c) - learn.state(c).get("faces", 0),
                 "faces": c.execute("SELECT COUNT(*) FROM face WHERE rejected=0").fetchone()[0]}
 
     def person(self, q):
@@ -335,7 +338,7 @@ class App:
             raise LookupError("That person is not there any more")
         want = set(people.person_paths(self.ai, p["id"]))
         return {"id": p["id"], "name": p["name"], "also": people.also_called(self.ai, p["id"]), "hidden": bool(p["hidden"]), "kind": p["kind"],
-                "files": [r["id"] for r in self.conn.execute("SELECT id, path FROM files WHERE kind='image'") if r["path"] in want]}
+                "questions": learn.count(self.ai, p["id"]), "files": [r["id"] for r in self.conn.execute("SELECT id, path FROM files WHERE kind='image'") if r["path"] in want]}
 
     def group(self, q):
         """Faces of an unnamed group, or of a person."""
@@ -344,6 +347,60 @@ class App:
             return {"faces": people.person_faces(self.ai, int(q["person"]), 300), "size": n}
         n = self.ai.execute("SELECT COUNT(*) FROM face WHERE cluster=? AND person_id IS NULL AND rejected=0", (int(q["cluster"]),)).fetchone()[0]
         return {"faces": people.cluster_faces(self.ai, int(q["cluster"])), "size": n}
+
+    # ----- learning from what is said about faces
+    def learn(self, _b):
+        """Takes some seconds. Not a job: it touches no photos, and a job can keep the others waiting for hours."""
+        if not self.learning.acquire(blocking=False):
+            return {"busy": True}
+        try:
+            return learn.learn(self.ai) or {"little": True}
+        finally:
+            self.learning.release()
+
+    def questions(self, q):
+        """Is this them? With the photo each face is from, if the library still has it."""
+        rows = learn.questions(self.ai, int(q["person"]) if q.get("person") else None, 40)
+        for r in rows:
+            r["photo"] = None
+            for s in self.ai.execute("SELECT s.path FROM face f JOIN seen s ON s.hash=f.hash WHERE f.id=?", (r["face"],)).fetchall():
+                f = self.conn.execute("SELECT * FROM files WHERE path=?", (s["path"],)).fetchone()
+                if f:
+                    r["photo"] = {"id": f["id"], "v": file_version(f)}
+                    break
+        return {"questions": rows, "same": [] if q.get("person") else learn.same(self.ai)}
+
+    def answer(self, b):
+        return learn.answer(self.ai, int(b["face"]), int(b["person"]), b.get("yes") is True)
+
+    def undo_answer(self, b):
+        learn.undo_answer(self.ai, b)
+        return {}
+
+    def same_person(self, b):
+        """Two people are one: b becomes a. Or they are not, and are not asked about again."""
+        a, c = int(b["a"]), int(b["b"])
+        if b.get("yes") is not True:
+            return {"score": learn.not_same(self.ai, a, c)}
+        return {"joined": learn.join(self.ai, a, c)}
+
+    def undo_same(self, b):
+        if b.get("joined") is None:
+            learn.undo_not_same(self.ai, int(b["a"]), int(b["b"]), float(b["score"]))
+        else:
+            learn.undo_join(self.ai, int(b["joined"]))
+        return {}
+
+    def move_faces(self, b):
+        """Faces of a person, or the photos they are in, belong to somebody else."""
+        pid = int(b["id"])
+        if b.get("faces") is not None:
+            faces = self._faces(b["faces"])
+        else:
+            paths = [r["path"] for r in self._chosen(b)]
+            faces = [f["id"] for p in paths for f in self.ai.execute(
+                "SELECT f.id FROM face f JOIN seen s ON s.hash=f.hash WHERE s.path=? AND f.person_id=? AND f.rejected=0", (p, pid))]
+        return people.move(self.ai, pid, faces, str(b.get("name") or ""), str(b.get("label") or ""))
 
     def take_out(self, b):
         return {"faces": people.take_out(self.ai, int(b["id"]), self._faces(b.get("faces")))}
@@ -703,9 +760,9 @@ class App:
         return {}
 
 
-GET = {"timeline", "periods", "item", "care", "job", "people", "person", "group", "notes", "search", "hints", "map", "suggestions", "light", "phone", "family"}
+GET = {"timeline", "periods", "item", "care", "job", "people", "person", "group", "notes", "search", "hints", "map", "suggestions", "light", "phone", "family", "questions"}
 POST = {"save_period", "remove_period", "cover", "reveal", "scan", "backup", "undo", "cancel", "classic",
-        "name_group", "this_is", "label_group", "ask_again", "take_out", "hide_group", "hide_person", "rename_person", "send_note", "remove_note",
+        "name_group", "this_is", "label_group", "ask_again", "take_out", "move_faces", "learn", "answer", "undo_answer", "same_person", "undo_same", "hide_group", "hide_person", "rename_person", "send_note", "remove_note",
         "mark", "set_date", "set_aside", "copy_to", "caption", "find_suggestions", "keep", "auto_edit",
         "save_edit", "say", "find_originals", "lighten",
         "family_add", "family_unlink", "family_me", "family_off", "family_start", "family_name", "family_undo",

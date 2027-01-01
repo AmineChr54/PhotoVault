@@ -41,6 +41,48 @@ draw.search = async start => {
 
 /* ---------- map ---------- */
 let there = null;
+/* ---------- is this them? yes or no, one face at a time ---------- */
+draw.ask = async id => {
+  const here = view, d = await api("questions" + (id ? `?person=${id}` : "")); if (view !== here) return;
+  const back = id ? () => go("people", id) : () => go("people"), todo = [...d.same.map(s => ({ same: s })), ...d.questions], done = []; let at = 0, busy = false;
+  const pic = (f, cls = "round") => h("div", { class: cls }, h("img", { src: `/face/${f}`, alt: "", onerror: e => e.target.remove() }));
+  const say = act(async yes => {  // true, false or null for later
+    if (busy || at >= todo.length) return; busy = true; const q = todo[at];
+    try {
+      if (yes !== null) {
+        if (q.same) { const { a, b } = q.same, r = await api("same_person", { a: a.id, b: b.id, yes });
+          if (yes) for (const t of todo) if (t.person === b.id) Object.assign(t, { person: a.id, name: a.name, was: b });  // asked about the one they are now
+          done.push(yes ? { ...r, b: b.id } : { no: { a: a.id, b: b.id, score: r.score } }); } else done.push(await api("answer", { face: q.face, person: q.person, yes }));
+      } else done.push({ later: true });
+      at++;
+    } catch (e) { toast(e.message); todo.splice(at, 1); } finally { busy = false; }
+    await show(yes);
+  });
+  const undo = act(async () => { if (busy || !done.length ) return; busy = true; try { const a = done.at(-1); if (a.joined) { await api("undo_same", { joined: a.joined }); for (const t of todo) if (t.was?.id === a.b) { Object.assign(t, { person: a.b, name: t.was.name }); delete t.was; } } else if (a.no) await api("undo_same", a.no); else if (!a.later) await api("undo_answer", a); done.pop(); at--; } finally { busy = false; } await show(); });
+  const show = async moved => {
+    if (view !== here) return;
+    if (at >= todo.length) {
+      const said = done.filter(a => !a.later).length;
+      main.replaceChildren(h("div", { class: "ask" }, h("h1", {}, todo.length ? "Learning from your answers" : "No questions"), h("p", { class: "dim" }, todo.length ? "This takes a few seconds." : "Every face I am unsure about has an answer.")));
+      const r = said ? await api("learn", {}).catch(() => ({})) : {}; if (view !== here) return; const left = said && (await api("questions" + (id ? `?person=${id}` : ""))).questions.length; if (view !== here) return;
+      main.replaceChildren(h("div", { class: "ask" }, h("h1", {}, said ? "Thank you" : "No more questions for now"), said ? h("p", { class: "dim" }, r.named === undefined ? "Your answers are saved." : `${learned(r)}${r.found ? ` Of 100 new faces of people I know, I now name about ${r.found} by myself.` : ""}`) : "",
+        h("div", { class: "answers" }, h("button", { class: left ? "btn" : "main-btn", onclick: back }, "Done"), left ? h("button", { class: "main-btn", onclick: route }, "Go on") : ""))); return;
+    }
+    const q = todo[at], s = q.same, next = todo[at + 1]; if (next?.face) new Image().src = `/face/${next.face}`;
+    const answers = h("div", { class: "answers" }, h("button", { class: "btn no", onclick: () => say(false) }, "No", h("kbd", {}, "N")), h("button", { class: "btn", onclick: () => say(null) }, "Not sure", h("kbd", {}, "Space")), h("button", { class: "main-btn", onclick: () => say(true) }, "Yes", s?.b.real ? "" : h("kbd", {}, "Y")));
+    const card = s ? h("div", { class: "ask" }, h("h1", {}, "Is this the same person?"), h("div", { class: "two" }, ...[s.a, s.b].map(p => h("div", {}, h("div", { class: "strip" }, ...p.faces.map(f => pic(f))), h("b", {}, p.name)))),
+        h("p", { class: "dim" }, s.b.real ? `With Yes, ${s.b.name} becomes another name of ${s.a.name}.` : `With Yes, all of them are ${s.a.name}.`), answers)
+      : h("div", { class: "ask" }, h("h1", {}, `Is this ${q.name}?`), h("div", { class: "look" }, pic(q.face, "round big"), q.photo ? h("img", { class: "whole", src: thumb(q.photo.id, q.photo.v, "l"), alt: "The whole photo", onerror: e => e.target.remove() }) : ""),
+        h("div", { class: "like" }, h("span", { class: "dim" }, `${q.name}, for comparison`), ...q.like.map(f => pic(f))), answers);
+    card.append(h("p", { class: "dim far" }, `${num(at + 1)} of ${num(todo.length)}`, done.length ? h("button", { class: "btn", onclick: undo }, "Back") : ""));
+    main.replaceChildren(card); if (moved !== undefined) card.animate([{ opacity: 0, translate: "24px 0" }, { opacity: 1, translate: "0 0" }], { duration: 220, easing: "cubic-bezier(.2,.8,.2,1)" });
+  };
+  tools.replaceChildren(h("button", { class: "btn", onclick: back }, id ? "Back to the photos" : "All people"));
+  here.keys = e => { const k = e.key.toLowerCase(); if (k === "y") { if (!todo[at]?.same?.b.real) say(true); }  // two names become one: only by clicking
+    else if (k === "n") say(false); else if (k === " ") { e.preventDefault(); say(null); } else if (k === "backspace") undo(); };
+  await show();
+};
+addEventListener("keydown", e => { if (view?.keys && !dialog.open && viewer.hidden && !e.repeat && !e.ctrlKey && !e.altKey && !e.metaKey && !/INPUT|TEXTAREA|SELECT/.test(e.target.tagName) && !(e.key === " " && e.target.tagName === "BUTTON")) view.keys(e); });
 draw.family = async () => {
   const box = h("div", { id: "family" }); main.replaceChildren(box); tools.replaceChildren(h("button", { class: "btn", onclick: () => go("people") }, "All people"));
   view.map = new FamilyTree(box, { api, toast, onOpen: id => go("people", id) });

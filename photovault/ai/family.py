@@ -63,7 +63,7 @@ def _partners(conn, pid) -> list:
                                          (pid,))]
 
 
-def _in_tree(conn) -> set:
+def in_tree(conn) -> set:
     out = {i for r in conn.execute("SELECT a, b FROM family") for i in (r["a"], r["b"])}
     return out | ({me(conn)} - {None})
 
@@ -134,7 +134,7 @@ def suggest_start(conn) -> dict | None:
         r = conn.execute("SELECT p.id FROM person p LEFT JOIN alias a ON a.person_id=p.id WHERE p.hidden=0 "
                          "AND (lower(p.name) IN ('me','myself') OR lower(a.name) IN ('me','myself')) ORDER BY p.id").fetchone()
         who = r["id"] if r else None
-    noted = [(r, n) for r, n in _noted(conn, _in_tree(conn) | {who}) if _means(n)]
+    noted = [(r, n) for r, n in _noted(conn, in_tree(conn) | {who}) if _means(n)]
     room = 2 - (len([p for p in _parents(conn, who) if not _is_unknown(conn, p)]) if who else 0)
 
     def pick(what, most=None):
@@ -149,7 +149,7 @@ def tree(conn) -> dict:
         "links": [[a, b, kind]], "waiting": [{id, name, note, face}]: not in the tree, but a note says they are family,
         "start": see suggest_start()}"""
     ready(conn)
-    ids, out = _in_tree(conn), []
+    ids, out = in_tree(conn), []
     for i in sorted(ids):
         r = conn.execute("SELECT p.name, p.hidden, COUNT(DISTINCT f.hash) photos FROM person p LEFT JOIN face f ON f.person_id=p.id AND f.rejected=0 "
                          "WHERE p.id=? GROUP BY p.id", (i,)).fetchone()
@@ -175,7 +175,7 @@ def _begin(conn) -> int:
         "links": [[r["a"], r["b"], r["kind"]] for r in conn.execute("SELECT a, b, kind FROM family ORDER BY rowid")], "me": _meta(conn, "family_me"),
         "new": [[r["id"], r["name"]] for r in conn.execute("SELECT p.id, p.name FROM family_new n JOIN person p ON p.id=n.id")], "names": {},
         "also": [[r["person_id"], r["name"]] for r in conn.execute("SELECT person_id, name FROM alias WHERE person_id IN (SELECT id FROM family_new) ORDER BY rowid")],
-        "people": {i: conn.execute("SELECT name FROM person WHERE id=?", (i,)).fetchone()["name"] for i in _in_tree(conn)}}))
+        "people": {i: conn.execute("SELECT name FROM person WHERE id=?", (i,)).fetchone()["name"] for i in in_tree(conn)}}))
     return n
 
 
@@ -471,7 +471,7 @@ def undo(conn, change: int) -> None:
 def leave(conn, pid: int) -> None:
     """This person is about to be an unnamed group again: an empty place stays in the tree. It does not commit."""
     ready(conn)
-    if pid in _in_tree(conn):
+    if pid in in_tree(conn):
         empty = _make(conn)
         _move(conn, pid, empty)
         if me(conn) == pid:

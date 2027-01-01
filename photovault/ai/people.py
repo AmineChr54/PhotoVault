@@ -14,7 +14,14 @@ STOP = {"and", "with", "und", "et", "mit", "avec", "&", ","}
 # ---------- SQL only ----------
 
 # What the user can say about a group instead of a name. Each group stays apart and is not asked about again.
-LABELS = {"stranger": "Stranger", "nobody": "No person"}  # somebody they don't know; no real person, too blurry or a mix of many
+LABELS = {"stranger": "Stranger",  # somebody they don't know
+          "nobody": "No person",  # no real person, or a mix of many
+          "unclear": "Can't tell"}  # the picture does not show who it is
+NO_FACE = ("nobody", "unclear")  # nothing to recognise anybody by
+# The same, typed as a name
+SAID = {"nobody": ("not a real person", "no person", "not a person", "no real person", "nobody", "blurry"),
+        "unclear": ("i dont know from the picture", "cant tell", "i cant tell", "unclear"),
+        "stranger": ("i dont know", "i dont know them", "i dont know this person", "dont know", "idk", "unknown", "stranger")}
 EMPTY = r"\? \d+"  # the name of an empty place in the family tree
 FORGOT = {"forgot", "forgotten", "i forgot", "forgot name"}
 
@@ -73,6 +80,12 @@ def _typed(conn, text: str) -> int:
     names = read_name(conn, text)
     if not names:
         raise ValueError("Type a name first")
+    said = re.sub(r"[^a-z ]", "", names[0].casefold())
+    for kind, words in SAID.items():
+        if said in words and find_person(conn, names[0]) is None:
+            pid = _labelled(conn, kind)
+            conn.executemany("INSERT OR IGNORE INTO alias(person_id, name) VALUES (?,?)", [(pid, n) for n in names[1:]])  # a note
+            return pid
     if names[0].casefold() in FORGOT:
         have, n = {r["name"].casefold() for r in conn.execute("SELECT name FROM person")}, 1
         while f"forgot {n}" in have:
@@ -233,6 +246,38 @@ def take_out(conn, pid: int, faces) -> int:
     return n
 
 
+@_whole
+def move(conn, pid: int, faces, name="", kind="") -> dict:
+    """These faces of pid are somebody else: whoever has this name, or one of LABELS. Without either they are asked about as an
+    unnamed group. Returns {"faces", "person", "name"}."""
+    from . import family
+    _write(conn)
+    faces = [int(i) for i in faces if conn.execute("SELECT 1 FROM face WHERE id=? AND person_id=? AND rejected=0", (int(i), pid)).fetchone()]
+    if not faces:
+        raise ValueError("The faces have changed. Open the person again")
+    to = _labelled(conn, kind) if kind else _typed(conn, name) if str(name or "").strip() else None
+    if to == pid:
+        raise ValueError("That is the same person")
+    new = _new_groups(conn)
+    for i in faces:
+        conn.execute("INSERT OR IGNORE INTO not_person(face_id, person_id) VALUES (?,?)", (i, pid))
+        if to is None:
+            conn.execute("UPDATE face SET person_id=NULL, manual=0, cluster=? WHERE id=?", (new, i))
+        else:
+            conn.execute("DELETE FROM not_person WHERE face_id=? AND person_id=?", (i, to))
+            conn.execute("UPDATE face SET person_id=?, manual=1 WHERE id=?", (to, i))
+    was = conn.execute("SELECT * FROM person WHERE id=?", (pid,)).fetchone()
+    if not real_name(was) and not conn.execute("SELECT 1 FROM face WHERE person_id=?", (pid,)).fetchone():  # an empty "Forgot 3"
+        family.leave(conn, pid)
+        conn.execute("DELETE FROM person WHERE id=?", (pid,))
+    who = to and conn.execute("SELECT name FROM person WHERE id=?", (to,)).fetchone()["name"]
+    return {"faces": len(faces), "person": to, "name": who}
+
+
+def real_name(p) -> bool:
+    return not p["kind"] and not re.fullmatch(rf"(Hidden|Forgot) \d+|{EMPTY}", p["name"])
+
+
 SHOWN = ("cluster>=0 AND person_id IS NULL AND rejected=0 GROUP BY cluster "  # small ones only if the user took them out
          "HAVING COUNT(*)>=? OR MAX(id IN (SELECT face_id FROM not_person))")
 
@@ -361,8 +406,8 @@ def faces_in(conn, path: str) -> list | None:
 
 @_whole
 def this_is(conn, face_id: int, name=None, kind="") -> dict:
-    """Name the person behind one face, or give them one of LABELS, or hide them if there is neither. The rest of an unnamed group comes along (not for "nobody"), and so do
-    faces nobody named by hand that look more like this one than like the person they were given to.
+    """Name the person behind one face, or give them one of LABELS, or hide them if there is neither. The rest of an
+    unnamed group comes along (not for NO_FACE), and so do faces nobody named by hand that look more like this one than like the person they were given to.
     Returns {"person", "name", "faces": how many, "more": how many of them were found by likeness}."""
     _write(conn)
     face = conn.execute("SELECT * FROM face WHERE id=? AND rejected=0", (face_id,)).fetchone()
@@ -373,14 +418,15 @@ def this_is(conn, face_id: int, name=None, kind="") -> dict:
     if old == pid:
         conn.execute("UPDATE face SET manual=1 WHERE id=?", (face_id,))
     else:
-        if kind != "nobody" and old is None and (face["cluster"] if face["cluster"] is not None else -1) >= 0:
+        kind = conn.execute("SELECT kind FROM person WHERE id=?", (pid,)).fetchone()["kind"]  # also if it was typed
+        if kind not in NO_FACE and old is None and (face["cluster"] if face["cluster"] is not None else -1) >= 0:
             ids += [r["id"] for r in conn.execute("SELECT id FROM face WHERE cluster=? AND person_id IS NULL AND rejected=0 AND id<>? "
                                                   "AND id NOT IN (SELECT face_id FROM not_person WHERE person_id=?)", (face["cluster"], face_id, pid))]
         if old is not None:
             conn.execute("INSERT OR IGNORE INTO not_person(face_id, person_id) VALUES (?,?)", (face_id, old))
         conn.execute("DELETE FROM not_person WHERE face_id=? AND person_id=?", (face_id, pid))
         conn.executemany("UPDATE face SET person_id=?, manual=1 WHERE id=?", [(pid, i) for i in ids])
-    more = [] if kind == "nobody" else _alike(conn, pid, ids)  # a blurry spot is like many others
+    more = [] if kind in NO_FACE else _alike(conn, pid, ids)  # a blurry spot is like many others
     conn.executemany("UPDATE face SET person_id=?, manual=0 WHERE id=?", [(pid, i) for i in more])
     who = conn.execute("SELECT name FROM person WHERE id=?", (pid,)).fetchone()["name"]
     return {"person": pid, "name": who, "faces": len(ids) + len(more), "more": len(more)}
@@ -537,7 +583,7 @@ def recluster(conn, min_cluster_size=4):
 def assign_known(conn, threshold=ASSIGN_THRESHOLD):
     """Give unnamed faces to the closest named person (cosine >= threshold, vote of the 5 nearest named faces)."""
     import numpy as np
-    kn_ids, kn = _load_faces(conn, "person_id IN (SELECT id FROM person WHERE kind<>'nobody')")
+    kn_ids, kn = _load_faces(conn, "person_id IN (SELECT id FROM person WHERE kind NOT IN ('nobody','unclear'))")
     if not kn_ids:
         return 0
     owner = {r["id"]: r["person_id"] for r in conn.execute(
