@@ -977,7 +977,7 @@ def run(conn, settings, phone, ids=None, partly=False, progress=_noop, cancel=No
         _stage(settings, clean=True)  # left by a crash
         stage = _stage(settings)
         if rows:
-            phone.files([])  # a phone that was restarted and is still locked would seem to be empty
+            phone.files([], cancel)  # a phone that was restarted and is still locked would seem to be empty
         meter, step, sums = _Meter(progress, total * (1 + len(goals))), 0, {}
         for i, row in enumerate(rows, 1):
             _check(cancel)
@@ -990,6 +990,8 @@ def run(conn, settings, phone, ids=None, partly=False, progress=_noop, cancel=No
                     batch.append(r)
                     size += r["size"]
                 got = phone.checksum([(r["path"], r["size"]) for r in batch], cancel)
+                if len(got) < len({r["path"] for r in batch}):
+                    phone.files([], cancel)  # missing, or restarted in between and locked?
                 sums.update({r["id"]: got.get(r["path"]) for r in batch})
             now = sums[row["id"]]
             try:
@@ -1035,7 +1037,7 @@ def _again(settings, phone_id, wait, progress, cancel) -> Phone | None:
         _check(cancel)
         try:
             phone = connect(settings, phone_id)
-            phone.files([])  # raises while it is locked
+            phone.files([], cancel)  # raises while it is locked
             return phone
         except PhoneError as e:
             if e.state in ("no_adb", "several") or time.monotonic() > end:

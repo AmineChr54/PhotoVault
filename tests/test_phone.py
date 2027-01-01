@@ -1078,6 +1078,39 @@ def test_a_restarted_phone_has_to_be_unlocked_first(env):
     assert {os.path.basename(os.path.dirname(d["path"])): d["problem"] for d in r["drives"]} == {"E": "", "F": phone.GONE} and len(env.stored("E")) == 3
 
 
+def test_an_error_after_the_phone_is_back_keeps_what_was_counted(env, monkeypatch):
+    env.target("E")
+    for i, n in enumerate("abc"):
+        env.shoot(f"{n}.jpg", n.encode() * 99, mtime=T + i)
+    ids = [i["id"] for i in env.look()["items"]]
+    env.set(faults=[("pull", 2, "unplug")])
+
+    def broken(*a):
+        raise OSError("the drive is gone")
+
+    def progress(done, total, text=""):
+        if "goes on by itself" in text:
+            env.set(faults=[], devices=[{"serial": SERIAL, "state": "device", "model": "Test 9"}])
+            monkeypatch.setattr(phone, "_goals", broken)
+    r = phone.run_on(env.conn, env.s, env.phone(), ids=ids, progress=progress)
+    assert (r["status"], r["copied"], r["lost"]) == ("stopped: the drive is gone", 1, None) and env.tidy()
+
+
+def test_restarted_between_two_checks(env, monkeypatch):
+    env.target("E")
+    env.shoot("a.jpg")
+    ids = [i["id"] for i in env.look()["items"]]
+    real, said = phone.Phone.checksum, []
+
+    def nothing(*a, **kw):  # the storage of a locked phone looks empty
+        monkeypatch.setattr(phone.Phone, "checksum", real)
+        env.set(faults=[("list", 1, "locked")])
+        return {}
+    monkeypatch.setattr(phone.Phone, "checksum", nothing)
+    r = phone.run_on(env.conn, env.s, env.phone(), ids=ids, progress=lambda d, t, x="": said.append(x))
+    assert (r["status"], r["copied"], r["skipped"]) == ("ok", 1, [])
+
+
 def test_does_not_wait_for_ever(env, monkeypatch):
     env.target("E")
     env.shoot("a.jpg")
