@@ -240,17 +240,19 @@ def _replace(conn, unknown, pid) -> None:
     people.take_over(conn, unknown, pid)
 
 
-def _tidy(conn) -> None:
-    """Question marks nobody hangs on, and people without photos who lost their place, go away."""
-    def holds(pid):  # somebody without photos whose only place is next to this question mark would be lost with it
-        near = [p for p in _parents(conn, pid) + _partners(conn, pid) if not _is_unknown(conn, p) and conn.execute("SELECT 1 FROM family_new WHERE id=?", (p,)).fetchone()]
-        return any(conn.execute("SELECT COUNT(*) FROM family WHERE ? IN (a, b)", (p,)).fetchone()[0] == 1 for p in near)
+def _tidy(conn, who=()) -> None:
+    """Question marks nobody hangs on go away, and those of `who` who have no photos and no place any more. Nobody else with a
+    name is ever removed."""
+    def holds(pid):  # somebody without photos may have no other place than next to this question mark
+        return any(not _is_unknown(conn, p) and conn.execute("SELECT 1 FROM family_new WHERE id=?", (p,)).fetchone()
+                   for p in _parents(conn, pid) + _partners(conn, pid))
 
     while True:
         gone = [r["id"] for r in conn.execute(
             "SELECT p.id, p.name FROM family_new n JOIN person p ON p.id=n.id WHERE NOT EXISTS (SELECT 1 FROM face WHERE person_id=p.id) "
-            "AND p.id<>CAST(COALESCE((SELECT value FROM meta WHERE key='family_me'),'0') AS INTEGER)")
-                if (not _children(conn, r["id"]) and not holds(r["id"]) if UNKNOWN.fullmatch(r["name"]) else not conn.execute("SELECT 1 FROM family WHERE ? IN (a, b)", (r["id"],)).fetchone())]
+            "AND p.id<>CAST(COALESCE((SELECT value FROM meta WHERE key='family_me'),'0') AS INTEGER)").fetchall()
+                if (not _children(conn, r["id"]) and not holds(r["id"]) if UNKNOWN.fullmatch(r["name"])
+                    else r["id"] in who and not conn.execute("SELECT 1 FROM family WHERE ? IN (a, b)", (r["id"],)).fetchone())]
         if not gone:
             return
         conn.executemany("DELETE FROM person WHERE id=?", [(i,) for i in gone])
@@ -341,7 +343,7 @@ def unlink(conn, a: int, b: int, kind: str) -> dict:
         a, b = sorted((a, b))
     if not conn.execute("DELETE FROM family WHERE a=? AND b=? AND kind=?", (a, b, kind)).rowcount:
         raise ValueError("They are not connected any more")
-    _tidy(conn)
+    _tidy(conn, (a, b))
     return {"change": n}
 
 
@@ -425,7 +427,7 @@ def take_off(conn, pid: int) -> dict:
     if kids and not _is_unknown(conn, pid) and (_parents(conn, pid) or len(kids) > 1):
         _move(conn, pid, _make(conn))
     conn.execute("DELETE FROM family WHERE ? IN (a, b)", (pid,))
-    _tidy(conn)
+    _tidy(conn, (pid,))
     return {"change": n}
 
 
