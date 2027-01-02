@@ -118,10 +118,10 @@ draw.ask = async id => {
     picks = []; on = -1; if (at >= todo.length) await line; if (view !== here) return;
     if (at >= todo.length) {
       const said = done.filter(a => !a.later).length;
-      main.replaceChildren(h("div", { class: "ask" }, h("h1", {}, todo.length ? "Learning from your answers" : "No questions"), h("p", { class: "dim" }, todo.length ? "This takes a few seconds." : side ? "No faces from the side are waiting." : "Every face I am unsure about has an answer."), !todo.length && others(d.rest)));
-      const r = said ? await api("learn", {}).catch(() => ({})) : {}; if (view !== here) return; const left = said && (await ask()).questions.length; if (view !== here) return;
+      main.replaceChildren(h("div", { class: "ask" }, h("h1", {}, todo.length ? "Learning from your answers" : "No questions"), h("p", { class: "dim" }, todo.length ? "This takes a few seconds." : side ? "No faces from the side are waiting." : "Every face I am unsure about has an answer."), todo.length ? "" : others(d.rest)));
+      const r = said ? await api("learn", {}).catch(() => ({})) : {}; if (view !== here) return; const now = said ? await ask() : d, left = said && now.questions.length; if (view !== here) return;
       main.replaceChildren(h("div", { class: "ask" }, h("h1", {}, said ? "Thank you" : "No more questions for now"), said ? h("p", { class: "dim" }, r.named === undefined ? "Your answers are saved." : `${learned(r)}${r.found ? ` Of 100 new faces of people I know, I now name about ${r.found} by myself.` : ""}`) : "",
-        h("div", { class: "answers" }, h("button", { class: left ? "btn" : "main-btn", onclick: back }, "Done"), left ? h("button", { class: "main-btn", onclick: route }, "Go on") : ""), !left && said && others(d.rest))); return;
+        h("div", { class: "answers" }, h("button", { class: left ? "btn" : "main-btn", onclick: back }, "Done"), left ? h("button", { class: "main-btn", onclick: route }, "Go on") : ""), left ? "" : others(now.rest))); return;
     }
     const q = todo[at], s = q.same, next = todo[at + 1]; if (next?.face) new Image().src = `/face/${next.face}`; if (next?.photo) new Image().src = thumb(next.photo.id, next.photo.v, "l");
     const here_ = s ? null : inPhoto(), p = !s && q.photo, about = p && [p.part, p.day && dayName(p.day), p.place, here_.all > 1 && `face ${at - here_.from + 1} of ${here_.all} in this photo`].filter(Boolean).join(" · ");
