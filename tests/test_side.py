@@ -215,9 +215,9 @@ def test_what_is_asked_and_in_which_order(conn):
     conn.commit()
     people.ask_later(conn, face=later)
     w = sides.waiting(conn)
-    assert w[:2] == [known, large] and w[-1] == small and set(w) == {small, large, known, *crowd} and front not in w and grouped not in w
+    assert w == [known, *crowd, large, small] and set(w) == {small, large, known, *crowd} and front not in w and grouped not in w
     assert large not in sides.waiting(conn, {"small.jpg", "known.jpg"})
-    assert [q["face"] for q in sides.questions(conn, limit=2)] == [known, large]
+    assert [q["face"] for q in sides.questions(conn, limit=2)] == [known, *crowd]
     learn.answer(conn, asked, ben, False)  # not Ben, so who is it?
     assert asked in sides.waiting(conn)
     people.this_is(conn, large, kind="unclear")

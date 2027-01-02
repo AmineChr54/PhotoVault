@@ -513,7 +513,7 @@ def test_questions_and_moving_faces(faces):
     q = ask(f"/api/questions?person={ben}")[1]
     known = conn.execute("SELECT id FROM files WHERE path=?", (path,)).fetchone()
     assert [x["face"] for x in q["questions"]] == [face] and (q["questions"][0]["photo"] or {}).get("id") == (known and known["id"])
-    assert ask(f"/api/face_photo?face={face}")[1]["photo"] == q["questions"][0]["photo"] and ask("/api/face_photo?face=999999")[1] == {"photo": None}
+    assert ask(f"/api/face_photo?face={face}")[1]["photo"].items() <= q["questions"][0]["photo"].items() and ask("/api/face_photo?face=999999")[1] == {"photo": None}
     assert ask(f"/api/person?id={ben}")[1]["questions"] == ask("/api/people")[1]["questions"] == 1
     a = ask("/api/answer", "POST", {"face": face, "person": ben, "yes": True})[1]
     assert ai.execute("SELECT person_id, manual FROM face WHERE id=?", (face,)).fetchone()[:] == (ben, 1)
@@ -540,6 +540,11 @@ def test_faces_from_the_side_are_asked_about(faces):
     assert ask("/api/people")[1]["sides"] == 1
     d = ask("/api/questions?side=1")[1]
     assert d["same"] == [] and [(q["face"], q["else"]) for q in d["questions"]] == [(face, [])] and d["questions"][0]["photo"]["at"] == [.1, .2, .3, .4]
+    assert {"part", "place", "also"} <= d["questions"][0]["photo"].keys()
+    r = ask("/api/strangers", "POST", {"faces": [face]})[1]
+    assert r["faces"] == 1 and ask("/api/questions?side=1")[1]["questions"] == []
+    ask("/api/people_undo", "POST", {"n": r["undo"]})
+    assert ask("/api/sides_rest", "POST", {})[0].status == 400  # too few names to tell
     r = ask("/api/this_is", "POST", {"face": face, "label": "unclear"})[1]
     assert ask("/api/questions?side=1")[1]["questions"] == []
     ask("/api/people_undo", "POST", {"n": r["undo"]})

@@ -558,7 +558,18 @@ class App:
         rows = sides.questions(self.ai, self._pictures()) if side else learn.questions(self.ai, int(q["person"]) if q.get("person") else None, 40, self._pictures())
         for r in rows:
             r["photo"] = self._photo_of(r["face"])
+            if r["photo"]:
+                r["photo"] |= self._about(r["photo"], r["face"])
         return {"questions": rows, "same": [] if side or q.get("person") else learn.same(self.ai)}
+
+    def _about(self, photo, face) -> dict:
+        """What helps to remember a photo: the section of life or the trip it belongs to, where it was, and who is named in it."""
+        day, at = photo["day"], places.place(self.conn, photo["id"])
+        part = day and self.conn.execute("SELECT name FROM periods WHERE first_day<=? AND (last_day IS NULL OR last_day>=?) ORDER BY kind='chapter', first_day DESC LIMIT 1",
+                                         (day, day)).fetchone()
+        also = self.ai.execute("SELECT DISTINCT p.name FROM face f JOIN person p ON p.id=f.person_id WHERE f.hash=(SELECT hash FROM face WHERE id=?1) AND f.id<>?1 AND f.rejected=0 "
+                               "AND p.hidden=0 AND p.kind='' AND p.name NOT GLOB 'Forgot [0-9]*' ORDER BY f.x1", (face,)).fetchall()
+        return {"part": part["name"] if part else "", "place": places.label(at["city"] or at["region"], at["country"]) if at else "", "also": [r["name"] for r in also]}
 
     def _photo_of(self, face: int):
         """The photo a face is from and where in it the face is, or None if the library does not have it any more."""
@@ -717,6 +728,22 @@ class App:
     def ask_later(self, b):
         people.ask_later(self.ai, b.get("cluster") and int(b["cluster"]), b.get("face") and int(b["face"]), b.get("on") is not False)
         return {}
+
+    @undoable
+    def strangers(self, b):
+        """The user knows none of these faces in a photo."""
+        return {"faces": people.strangers(self.ai, self._faces(b.get("faces")))}
+
+    def sides_rest(self, b):
+        """Nobody is asked any more about the faces from the side that look like nobody with a name. Only counts them until "sure"."""
+        if not self.learning.acquire(blocking=False):
+            raise ValueError("I am still learning from your answers. Try again in a moment")
+        try:
+            ids, left = sides.unlike(self.ai, self._pictures())
+        finally:
+            self.learning.release()
+        n, undo = self.said.run(self.ai, lambda: people.ask_never(self.ai, ids)) if b.get("sure") is True and ids else (len(ids), None)
+        return {"faces": n, "left": left, "undo": undo}
 
     @undoable
     def split_group(self, b):
@@ -1236,7 +1263,7 @@ GET = {"timeline", "pets", "pet", "periods", "item", "care", "job", "people", "p
 POST = {"pet_add", "pet_edit", "pet_remove", "pet_restore", "pet_more", "pet_say", "pet_undo", "pet_cover",
         "save_period", "remove_period", "cover", "wall_hide", "wall_show", "reveal", "scan", "backup", "undo", "cancel", "classic",
         "name_group", "this_is", "mark_face", "unmark_face", "label_group", "ask_again", "take_out", "move_faces", "learn", "answer", "undo_answer", "same_person", "undo_same", "hide_group", "hide_person", "rename_person",
-        "person_join", "ask_later", "split_group", "people_undo", "circle_make", "circle_add", "circle_out", "circle_rename", "circle_remove", "circle_merge", "circle_no", "send_note", "remove_note",
+        "person_join", "ask_later", "strangers", "sides_rest", "split_group", "people_undo", "circle_make", "circle_add", "circle_out", "circle_rename", "circle_remove", "circle_merge", "circle_no", "send_note", "remove_note",
         "mark", "set_date", "set_aside", "copy_to", "caption", "find_suggestions", "keep", "auto_edit",
         "save_edit", "say", "save_picks", "bar_size", "follow", "find_originals", "lighten",
         "family_add", "family_share", "family_unlink", "family_me", "family_off", "family_start", "family_name", "family_undo",

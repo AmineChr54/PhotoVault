@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-from photovault.ai import family, learn, people, sides, store
+from photovault.ai import eras, family, learn, people, sides, store, undo
 
 PEOPLE, DIM = 8, 64
 
@@ -387,7 +387,7 @@ def test_the_same_person_from_the_front_is_still_asked_about(world):
 
 
 def test_how_sure_the_first_suggestion_is(world):
-    assert learn._sure(.9, .3) == .96  # never more than what was measured
+    assert learn._sure(.9, .3) == .94  # never more than what was measured
     assert learn._sure(.6, .6) < .5 < learn._sure(.6, .5) < learn._sure(.6, .4)
     clear = world.face(unit(world.who[2]))
     between = world.face(unit(unit(world.who[0]) + unit(world.who[1])))
@@ -397,14 +397,68 @@ def test_how_sure_the_first_suggestion_is(world):
     assert got[clear][0]["sure"] > .9 > got[between][0]["sure"] and not any("sure" in e for v in got.values() for e in v[1:])
 
 
-def test_faces_from_the_side_with_a_sure_suggestion_come_first(world):
+def test_faces_of_one_photo_and_one_day_are_asked_about_together(world):
+    conn = world.conn
+    for photo, day in (("old", "2019-07-01"), ("new", "2024-05-05"), ("new2", "2024-05-05"), ("undated", "2020-01-01")):
+        for k in (2, 0, 1):
+            f = world.face(unit(world.who[k]), photo=photo, day=day)
+            conn.execute("UPDATE face SET side=.2, x1=?, y1=.2, x2=?, y2=.6 WHERE id=?", (k * .3, k * .3 + .2, f))
+    conn.execute("UPDATE photo SET date_taken=NULL WHERE hash='undated'")
+    conn.commit()
+    at = {r["id"]: (r["hash"], r["x1"]) for r in conn.execute("SELECT id, hash, x1 FROM face")}
+    asked = [at[q["face"]] for q in sides.questions(conn)]
+    assert asked == [(p, k * .3) for p in ("new", "new2", "old", "undated") for k in range(3)]  # left to right, the newest day first
+    assert [at[q["face"]][0] for q in sides.questions(conn, limit=4)] == ["new"] * 3 + ["new2"] * 3  # never in the middle of a photo
+
+
+def test_who_was_around_then_and_there(world):
+    conn, (a, b, c) = world.conn, world.ids[:3]
+    conn.execute("UPDATE photo SET lat=36.8, lon=10.18")  # Tunis, January 2024: everybody
+    for n in range(8):
+        world.face(world.look(1), b, 1, photo=f"g{n}", day=f"2025-03-{n + 1:02}")  # only b also came to Germany
+    conn.execute("UPDATE photo SET lat=52.52, lon=13.4 WHERE hash LIKE 'g%'")
+    for h, day in (("there", "2025-03-12"), ("home", "2024-01-15"), ("long", "2031-01-01"), ("when", "2025-03-12")):
+        world.face(unit(unit(world.who[0]) + unit(world.who[1])), photo=h, day=day)
+    conn.execute("UPDATE photo SET date_taken=NULL WHERE hash='when'")
+    conn.commit()
+    e = eras.Eras(conn)
+    assert e.country(e.day["there"]) == "Germany" and e.country(e.day["home"]) == "Tunisia" and e.country(e.day["long"]) is None
+    assert e.fits(b, "there") > e.fits(a, "there") + .05 and abs(e.fits(a, "home") - e.fits(c, "home")) < .01
+    assert -.4 < e.fits(a, "long") < e.fits(a, "home") <= 0 == e.fits(a, "when") == e.fits(9999, "there")
+    face = conn.execute("SELECT id FROM face WHERE hash='there'").fetchone()[0]
+    assert learn._others(conn, {face: None})[face][0]["person"] == b
+
+
+def test_nobody_is_asked_about_the_rest(world):
+    conn = world.conn
+    known, other = world.face(world.look(0)), world.face(unit(world.who[PEOPLE]))
+    conn.execute("UPDATE face SET side=.2 WHERE id IN (?,?)", (known, other))
+    conn.commit()
+    assert sides.unlike(conn) == ([other], 1)
+    log = undo.Log()
+    n, back = log.run(conn, lambda: people.ask_never(conn, [other, known]))
+    assert n == 2 and sides.waiting(conn) == []
+    conn.execute("INSERT INTO question VALUES (?,?,.8)", (known, world.ids[0]))  # it looks like somebody now: asked again
+    conn.commit()
+    assert [q["face"] for q in learn.questions(conn)] == [known] and learn.count(conn) == 1
+    people.ask_later(conn, face=known)
+    assert learn.questions(conn) == []
+    log = undo.Log()
+    n, back = log.run(conn, lambda: people.ask_never(conn, [other]))
+    log.undo(conn, back) if back else None
+    assert people.strangers(conn, [other, world.named[0], 99999]) == 1 and world.owner(world.named[0]) == world.ids[0]
+    assert conn.execute("SELECT kind FROM person WHERE id=?", (world.owner(other),)).fetchone()[0] == "stranger"
+
+
+def test_faces_from_the_side_with_a_sure_suggestion(world):
     unsure = [world.face(unit(unit(world.who[k]) + unit(world.who[k + 1]))) for k in range(3)]
     sure = [world.face(unit(world.who[k])) for k in range(3)]
     world.conn.execute(f"UPDATE face SET side=.2, x1=.2, y1=.2, x2=.5, y2=.6 WHERE id IN ({','.join(map(str, unsure + sure))})")
     world.conn.commit()
     asked = sides.questions(world.conn)
-    assert {q["face"] for q in asked[:3]} == set(sure) and {q["face"] for q in asked[3:]} == set(unsure)
-    assert [q["else"][0]["person"] for q in sorted(asked[:3], key=lambda q: q["face"])] == world.ids[:3]
+    first = {q["face"]: q["else"][0] for q in asked}
+    assert set(first) == {*sure, *unsure} and min(first[f]["sure"] for f in sure) > max(first[f]["sure"] for f in unsure)
+    assert [first[f]["person"] for f in sure] == world.ids[:3]
 
 
 def test_nobody_is_asked_about_a_face_without_its_photo(world):
@@ -414,8 +468,8 @@ def test_nobody_is_asked_about_a_face_without_its_photo(world):
     conn.executemany("INSERT INTO question(face_id, person_id, score) VALUES (?,?,?)", [(f, a, .5 - k / 10) for k, f in enumerate(faces)])
     conn.commit()
     have = {"p1.jpg", "p2.jpg"}  # p0 was set aside
-    assert [q["face"] for q in learn.questions(conn, have=have)] == faces[1:] and learn.count(conn, have=have) == learn.count(conn, a, have) == 2
-    assert [q["face"] for q in learn.questions(conn, limit=1, have=have)] == [faces[1]]
+    assert [q["face"] for q in learn.questions(conn, have=have)] == faces[:0:-1] and learn.count(conn, have=have) == learn.count(conn, a, have) == 2
+    assert [q["face"] for q in learn.questions(conn, limit=1, have=have)] == [faces[2]]  # the newest day first
     assert learn.questions(conn, have=set()) == [] and learn.count(conn, have=set()) == 0 and learn.count(conn) == 3
 
 

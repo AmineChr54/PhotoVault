@@ -12,7 +12,7 @@ import json
 import math
 from datetime import datetime
 
-from . import people
+from . import eras, people
 from .people import ASSIGN_THRESHOLD, _load_faces, _whole, _write
 
 SCHEMA = (
@@ -216,7 +216,7 @@ def _save(conn, limits, then, ids, who, sure, alike) -> dict:
 OPEN = ("FROM question q JOIN face f ON f.id=q.face_id JOIN person p ON p.id=q.person_id WHERE f.manual=0 AND f.rejected=0 AND p.hidden=0 AND p.kind='' "
         "AND NOT EXISTS (SELECT 1 FROM person h WHERE h.id=f.person_id AND h.hidden=1) "
         "AND NOT EXISTS (SELECT 1 FROM not_person n WHERE n.face_id=q.face_id AND n.person_id=q.person_id) "
-        f"AND q.face_id NOT IN ({people.LATER}) AND (?1 IS NULL OR q.person_id=?1)")
+        f"AND q.face_id NOT IN ({people.LATER} AND until<>{people.NEVER}) AND (?1 IS NULL OR q.person_id=?1)")
 
 
 def with_photo(conn, have) -> set:
@@ -224,14 +224,40 @@ def with_photo(conn, have) -> set:
     return {r["hash"] for r in conn.execute("SELECT path, hash FROM seen WHERE hash IS NOT NULL") if r["path"] in have}
 
 
+def by_moment(conn, rows, worth, easy) -> list:
+    """Faces to ask about, in an order that is easy to answer: all of one photo one after the other from left to right, then the other photos of
+    that day, the newest day first. Whoever remembers the place and the day knows the people. rows: with id, hash and x1. worth(row): a number.
+    Days where nothing reaches `easy` come at the end, and before them photos without a date, the best ones first."""
+    when = dict(conn.execute("SELECT hash, date_taken FROM photo").fetchall())
+    day, best = {}, {}
+    for r in rows:
+        d = eras.day_of(when.get(r["hash"]))
+        day[r["hash"]] = d
+        for k in {r["hash"], d or r["hash"]}:
+            best[k] = max(best.get(k, -math.inf), worth(r))
+
+    def key(r):
+        h, d = r["hash"], day[r["hash"]]
+        return best[d or h] < easy, d is None, -d if d else -best[h], (when[h] or "") if d else "", h, r["x1"] or 0, r["id"]
+    return sorted(rows, key=key)
+
+
+def first(rows, limit) -> list:
+    """The first `limit`, and the rest of the photo they end in."""
+    n = min(limit, len(rows))
+    while 0 < n < len(rows) and rows[n]["hash"] == rows[n - 1]["hash"]:
+        n += 1
+    return rows[:n]
+
+
 def questions(conn, pid=None, limit=30, have=None) -> list:
-    """Is this them? [{"face", "person", "name", "like": faces of them, "else": who it could be instead}], the most likely first,
-    people with a real name before those whose name was forgotten. "sure": how likely it is them, if nobody is more likely; otherwise
+    """Is this them? [{"face", "person", "name", "like": faces of them, "else": who it could be instead}], in the order of by_moment(),
+    photos with somebody who has a real name before those with only forgotten ones. "sure": how likely it is them, if nobody is more likely; otherwise
     the first one in "else" has it. have: the paths the library still has; without its photo nobody is asked."""
     ready(conn)
-    rows = conn.execute(f"SELECT q.face_id, q.person_id, p.name, f.hash {OPEN} ORDER BY p.name GLOB 'Forgot [0-9]*', q.score DESC", (pid,)).fetchall()
+    rows = conn.execute(f"SELECT q.face_id, q.face_id AS id, q.person_id, p.name, f.hash, f.x1, p.name GLOB 'Forgot [0-9]*' AS forgot {OPEN}", (pid,)).fetchall()
     there = None if have is None else with_photo(conn, have)
-    rows = [r for r in rows if there is None or r["hash"] in there][:limit]
+    rows = first(by_moment(conn, [r for r in rows if there is None or r["hash"] in there], lambda r: -r["forgot"], 0), limit)
     like = {p: people.person_faces(conn, p, 3) for p in {r["person_id"] for r in rows}}
     sure = {}
     other = _others(conn, {r["face_id"]: r["person_id"] for r in rows}, 3, sure)
@@ -272,7 +298,7 @@ def around(conn, photos) -> dict:
 
 def _others(conn, asked, n=3, sure=None) -> dict:
     """asked: {face: the person it is asked about, or None}. {face: [{"person", "name", "face": theirs that looks most like it}]}:
-    who else it may be, by likeness and by who was there at that time, without those who were ruled out or are in that photo
+    who else it may be, by likeness, by who was there at that time and who was around in those years and in that country, without those who were ruled out or are in that photo
     already. Tried on faces with a known name: for those hard to recognise, the right one is among three in 84 instead of 37 of 100.
     The most likely one of all also has "sure", how likely that is right, see _sure(). If that is the person it is asked about, it
     goes into the dictionary `sure`: {face: how likely}."""
@@ -292,11 +318,11 @@ def _others(conn, asked, n=3, sure=None) -> dict:
     never = {(r["face_id"], r["person_id"]) for r in conn.execute("SELECT face_id, person_id FROM not_person")}
     there = {(r["hash"], r["person_id"]) for r in conn.execute(
         f"SELECT hash, person_id FROM face WHERE rejected=0 AND person_id IS NOT NULL AND (manual=1 OR id NOT IN ({','.join(map(str, asked)) or 0}))")}
-    near_by = around(conn, {face[i]["hash"] for i in ids})
+    near_by, era = around(conn, {face[i]["hash"] for i in ids}), eras.Eras(conn)
     rows, out = {int(p): np.flatnonzero(own == p) for p in np.unique(own)}, {}
     for i, near in zip(map(int, ids), _unit(q) @ x.T):
         then = near_by[face[i]["hash"]]
-        fits = [(float(np.sort(near[r])[-3:].mean()) + _there(*then.get(p, (0, 0))), p, int(have[r[near[r].argmax()]])) for p, r in rows.items()
+        fits = [(float(np.sort(near[r])[-3:].mean()) + _there(*then.get(p, (0, 0))) + era.fits(p, face[i]["hash"]), p, int(have[r[near[r].argmax()]])) for p, r in rows.items()
                 if (i, p) not in never and (face[i]["hash"], p) not in there]
         out[i] = [{"person": p, "name": name[p], "face": f} for _, p, f in sorted(x for x in fits if x[1] != asked[i])[:-n - 1:-1]]
         if len(fits) > 1:
@@ -309,10 +335,10 @@ def _others(conn, asked, n=3, sure=None) -> dict:
 
 
 def _sure(first, second) -> float:
-    """How likely the first suggestion is right. Nearly all of it is how far it is ahead of the second. Fitted to 714 faces seen from
-    the side that were named by hand: where this says .6 to .7 it was right in 68 of 100, from .9 on in 96 of 100.
+    """How likely the first suggestion is right. Nearly all of it is how far it is ahead of the second. Fitted to 861 faces seen from
+    the side that were named by hand, with whole days hidden: where this says .6 to .7 it was right in 67 of 100, from .9 on in 94 of 100.
     So it never says more than that."""
-    return min(.96, round(1 / (1 + math.exp(1.2 * first - 10.9 * (first - second) - .5)), 2))
+    return min(.94, round(1 / (1 + math.exp(1.3 * first - 9.4 * (first - second) - .4)), 2))
 
 
 def _there(hour, day) -> float:
