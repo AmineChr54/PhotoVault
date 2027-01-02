@@ -177,7 +177,7 @@ def test_trash_is_left_out(env):
     assert env.imp()["copied"] == 2
     r = env.check()
     assert r["safe"] and r["trash"]["files"] == 3 and len(r["trash"]["missing"]) == 2  # d is safe anyway
-    assert r["warnings"] == ["2 files from Google's trash are only in these zips"]
+    assert r["warnings"] == ["2 files from Google's trash may be only in these zips"]
 
 
 def test_trash_counts_only_from_the_own_json(env):
@@ -418,7 +418,18 @@ def test_favourites(env):
     assert r["favorites"] == 3 and stars(env) == ["full.jpg", "light.jpg", "mine.jpg", "new.jpg", "plain.jpg"]  # none was taken away
     c = env.check()
     assert c["safe"] and env.imp()["favorites"] == 0 and c["notes"] == {"files": 6, "descriptions": 4, "people": 4}
-    assert c["warnings"] == ["4 descriptions and 4 names of people are only in these zips. Save the notes first"]
+    assert c["warnings"] == ["4 descriptions and 4 names of people are not saved on two drives yet. Save the notes first"]
+    drives = [str(env.tmp / d / "Mine") for d in "EF"]
+    assert takeout.save_notes(env.s, env.zips, drives[:1])["ok"] and env.check()["warnings"] == c["warnings"]
+    saved = takeout.save_notes(env.s, env.zips, drives[1:])["saved"][0]["path"]
+    assert env.check()["warnings"] == []
+    good = read(saved)
+    pathlib.Path(saved).write_bytes(good[:200] + b"?" + good[201:])
+    assert env.check()["warnings"] == c["warnings"]
+    pathlib.Path(saved).write_bytes(good)
+    env.zip(("later.jpg" + SIDE, note("later.jpg", description="New")), name="later.zip")  # not in the saved ones
+    assert "5 descriptions and 4 names of people are not saved on two drives yet. Save the notes first" in env.check()["warnings"]
+    env.zips = env.zips[:1]
     gone = [r["id"] for r in env.library().values() if r["name"] in ("full.jpg", "light.jpg", "new.jpg", "mine.jpg")]
     marks.mark(env.conn, gone, favorite=False)
     assert env.imp()["favorites"] == 0 and stars(env) == ["plain.jpg"]
@@ -482,6 +493,7 @@ def test_known_photos_get_date_and_place(env):
     assert c["safe"] and not c["warnings"]
     r = env.imp()
     assert (r["dates"], r["places"]) == (0, 0) and facts(env) == now
+    assert env.plan()["upload_dates"] == c["upload_dates"] == 1
     lighten.undo(env.conn, env.s, op)
     assert facts(env) == now  # also for the original, when it is back
     # what the user does later stays, also when the library has no date again
@@ -499,6 +511,74 @@ def test_new_ones_are_told_once_too(env):
     last = facts(env)
     r = env.imp()
     assert (r["dates"], r["places"]) == (0, 0) and facts(env) == last and last["a.jpg"][1] == "mtime"
+
+
+@pytest.mark.parametrize("days, name_wins", [(1, False), (-1, False), (3, True), (-3, True)])
+def test_a_date_in_the_name_of_a_new_one(env, days, name_wins):
+    """IMG_20190101: Google's is more exact if it is about the same day. Otherwise it may be the time of a copy."""
+    name, taken = "IMG_20190101_120000.jpg", int(dt.datetime(2019, 1, 1, 12).timestamp()) + days * 86400
+    env.zip((name, env.shot(date=None)), (name + SIDE, note(name, taken)), ("IMG_20150102_030405.jpg", env.shot(date=None)))
+    r = env.imp()
+    f = facts(env)
+    assert r["dates"] == (not name_wins) and f[name][:2] == (("2019-01-01 12:00:00", "filename") if name_wins else (local(taken), "manual"))
+    assert set(env.kept("E")) == {f"{f[name][0][:4]}/{name}", "2015/IMG_20150102_030405.jpg"}  # the folder says the same as the library
+
+
+def test_a_known_file_older_than_googles_date(env):
+    data = {n: env.shot(date=None) for n in ("old.jpg", "near.jpg", "zero.jpg")}
+    for (n, d), age in zip(data.items(), (3 * 86400, 86400, TAKEN - 1000)):
+        env.mine(n, d, on="EF")
+        os.utime(env.lib / n, (TAKEN - age, TAKEN - age))  # the last: no real time at all
+    scanner.scan(env.s, conn=env.conn)
+    env.zip(*(x for n, d in data.items() for x in ((n, d), (n + SIDE, note(n)))))
+    before = facts(env)
+    assert env.plan()["dates"] == 2 and env.imp()["dates"] == 2
+    now = facts(env)
+    assert now["old.jpg"] == before["old.jpg"] and now["near.jpg"][0] == now["zero.jpg"][0] == local(TAKEN) and not env.check()["warnings"]
+
+
+@pytest.mark.parametrize("what", ["date", "favourite"])
+def test_marks_of_a_second_copy_stay(env, what):
+    """A full copy that the user described is set aside while only the lighter one is here."""
+    a = env.shot(date=None)
+    env.mine("a.jpg", a, on="EF")
+    shutil.copy2(env.lib / "a.jpg", env.lib / "b.jpg")
+    scanner.scan(env.s, conn=env.conn)
+    ids = {r["name"]: r["id"] for r in env.library().values()}
+    assert lighten.run(env.conn, env.s, ids=[ids["b.jpg"]])["lighter"] == 1
+    marks.set_date(env.conn, [ids["a.jpg"]], "2001-02-03 04:05:06")
+    marks.set_caption(env.conn, ids["a.jpg"], "Sea")
+    os.rename(env.lib / "a.jpg", env.tmp / "aside.jpg")
+    scanner.scan(env.s, conn=env.conn)
+    env.zip(("a.jpg", a), ("a.jpg" + SIDE, note(at=TOKYO) if what == "date" else note(taken=0, favorited=True)))
+    r = env.imp()
+    assert (r["dates"], r["places"], r["favorites"]) == (0, 0, 0) and not env.check()["warnings"]
+    os.rename(env.tmp / "aside.jpg", env.lib / "a.jpg")
+    scanner.scan(env.s, conn=env.conn)
+    row = next(r for r in env.library().values() if r["name"] == "a.jpg")
+    assert row["date_taken"] == "2001-02-03 04:05:06" and marks.caption(env.conn, row["id"]) == "Sea"
+
+
+def test_json_files_that_disagree_are_named(env):
+    env.zip(("x(1).jpg", env.shot()), ("x.jpg.supplemental-metadata(1).json", note("x.jpg")),
+            ("x(1).jpg.supplemental-metadata.json", note("x(1).jpg", TAKEN + 5)))
+    env.imp()
+    assert env.check()["warnings"] == ["2 JSON files could not be matched to a photo in these zips"]
+
+
+def test_trash_with_a_damaged_copy(env):
+    a = env.shot()
+    p = env.tmp / "F" / "Old" / "a.jpg"
+    p.parent.mkdir()
+    p.write_bytes(a)
+    lighten.index_originals(env.conn, str(env.tmp / "F"))
+    env.zip(("c.jpg", env.shot()), ("a.jpg", a), ("a.jpg" + SIDE, note(trashed=True)))
+    env.imp()
+    assert env.check()["warnings"] == []  # one drive has it
+    st = p.stat()
+    p.write_bytes(a[:-1] + b"!")
+    os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert env.check()["warnings"] == ["1 files from Google's trash may be only in these zips"]
 
 
 def test_the_time_of_the_upload_is_no_date(env):
@@ -564,6 +644,9 @@ def test_save_notes(env, monkeypatch):
     assert again["ok"] and not {x["path"] for x in again["saved"]} & {x["path"] for x in r["saved"]} and [read(x["path"]) for x in r["saved"]] == first
     r = takeout.save_notes(env.s, zips, [str(env.tmp / "gone"), str(env.lib), goals[0]])
     assert not r["ok"] and len(r["failed"]) == 2 and len(r["saved"]) == 1
+    (env.tmp / "E" / "Two").mkdir()
+    r = takeout.save_notes(env.s, zips, [goals[0], str(env.tmp / "E" / "Two")])
+    assert not r["ok"] and len(r["saved"]) == 2 and r["disks"] == 1  # both on one disk
     real, n = phone._read, len(env.stored("F"))
     monkeypatch.setattr(phone, "_read", lambda *x: ("0" * 64, "0"))  # the drive gives back something else
     r = takeout.save_notes(env.s, zips, goals[1:])
@@ -675,7 +758,7 @@ def test_which_zips_it_speaks_for(env):
     c = env.check()
     assert c["safe"] and c["zips"] == ["takeout-20270101T000000Z-1-001.zip", "takeout-20270101T000000Z-1-004.zip"]
     assert c["warnings"] == ["takeout-20270101T000000Z-1-003.zip is in the same folder and was not looked at",
-                             "takeout-20270101T000000Z-1-002.zip is missing", "1 JSON files belong to photos that are not in these zips"]
+                             "takeout-20270101T000000Z-1-002.zip is missing", "1 JSON files could not be matched to a photo in these zips"]
 
 
 def test_no_zip(env):

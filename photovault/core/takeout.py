@@ -33,6 +33,7 @@ from .originals import stat_of
 PHONE, MODEL = "takeout", "Google Photos"  # in phone_files; MODEL is also the folder on the drives and in the Inbox
 NEED = 2  # external disks that must have a file before check() calls it safe
 HEAD = 256 << 10  # enough of a photo for its camera data
+APART = 2 * 86400  # seconds between two dates from which on only one can be right
 BATCH = 500  # photos that get their date or place in one commit
 IN_MEMORY = 512 << 20  # larger files are never looked for inside another one
 # Seconds between "taken" and the upload in which "taken" says nothing. Not more: a phone uploads many photos within a minute, and
@@ -43,6 +44,8 @@ MOTION = re.compile(r"\.mp(~\d+)?", re.I)  # the video of a motion photo, which 
 SIDE = ".supplemental-metadata"
 EDITED = ("-edited", "-effects", "-smile", "-mix", "-bearbeitet", "-modifié", "-modificato", "-bewerkt", "-edytowane", "-ha editado",
           "-editat", "-editado", "-編集済み")
+ONE_DRIVE, ONLY_PC = "only one external drive has it", "only the library on this PC has it"
+NOTES = "Google Photos notes"  # beginning of the name of the zip from save_notes()
 NO_DRIVE = "Connect a drive for the originals first"
 # Read members are remembered: a second look at 60 GB would take an hour. inside: this video is part of its motion photo
 SCHEMA = """CREATE TABLE IF NOT EXISTS takeout (zip TEXT NOT NULL, at INTEGER NOT NULL, size INTEGER NOT NULL, hash TEXT,
@@ -114,7 +117,7 @@ class _Note:
         self.base, self.title = base, d["title"] if isinstance(d.get("title"), str) else ""
         self.trashed, self.taken, self.at = d.get("trashed") is True, None, None
         self.favorite, self.text, self.people = d.get("favorited") is True, bool(d.get("description")), bool(d.get("people"))
-        self.kind, self.used, self.odd = None, False, False
+        self.kind, self.used, self.odd, self.upload = None, False, False, False
         self.created = self.time = None
         with contextlib.suppress(KeyError, TypeError, ValueError, OverflowError):
             self.created = int(d["creationTime"]["timestamp"])  # when it was uploaded
@@ -126,7 +129,7 @@ class _Note:
             self.taken = None
         self.time = self.taken  # good enough for the time of the file
         if self.taken and self.created is not None and abs(self.taken - self.created) <= UPLOAD:
-            self.taken = None  # where Google knows nothing it writes the time of the upload
+            self.taken, self.upload = None, True  # where Google knows nothing it writes the time of the upload
         for k in ("geoData", "geoDataExif"):  # the first may have been corrected by the user
             with contextlib.suppress(KeyError, TypeError):
                 self.at = self.at or places._ok(d[k]["latitude"], d[k]["longitude"])
@@ -229,10 +232,12 @@ class _Notes:
                         if look == self._stem:  # IMG_1.jpg and IMG_1.png can be two different photos
                             fit = [f for f in fit if (video and f.kind == "image" if x == name else video or f.kind == "image")]
                         found += [f for f in fit if f.base.startswith(form[0])] or ([] if own else fit)  # IMG.jpg and IMG.JPG
+                    if len({f.says() for f in found}) > 1:  # two that say different things: none is certain
+                        return None
                     for f in found:
                         f.used = True
-                    if found:  # two that say different things: none is certain
-                        return next((f for f in found if f.favorite), found[0]) if len({f.says() for f in found}) == 1 else None
+                    if found:
+                        return next((f for f in found if f.favorite), found[0])
         return None
 
 
@@ -242,6 +247,7 @@ class _Export:
     def __init__(self, zips, progress, cancel):
         self.zips, self.media, self.other, self.notes = [], [], [], []
         self.extras, self.unread = [], []  # unread: (JSON file, why)
+        self.sums = []  # [(name of a JSON file, its SHA-256)]
         found, jsons = _Notes(), []
         try:
             for path in zips:
@@ -267,7 +273,9 @@ class _Export:
                 try:
                     if m.size > 1 << 20:
                         raise ValueError
-                    d = json.loads(b"".join(m.zip.read(m.info, cancel)))
+                    data = b"".join(m.zip.read(m.info, cancel))
+                    self.sums.append((m.info.filename, hashlib.sha256(data).hexdigest()))
+                    d = json.loads(data)
                 except (_Damaged, ValueError, RecursionError) as e:
                     self.unread.append((m, str(e) if isinstance(e, _Damaged) else "it can't be understood"))
                     continue
@@ -311,7 +319,7 @@ class _Export:
         out += [f"{start}{n:03}.zip is missing" for start, have in parts.values() for n in range(1, max(have)) if n not in have]
         alone = sum(not n.used for n in self.notes)
         if alone:
-            out.append(f"{alone:,} JSON files belong to photos that are not in these zips")
+            out.append(f"{alone:,} JSON files could not be matched to a photo in these zips")
         return list(dict.fromkeys(out))
 
     def close(self):
@@ -375,14 +383,21 @@ def _stamp(m) -> int:
     return int(min(now, max(OLDEST, now if taken is None else taken)))
 
 
+def _from_google(m, at, named) -> datetime | None:
+    """When Google says it was taken. named: the date in the file name, which knows better if the two are far apart."""
+    d = _local_time(m.note.taken, at or m.note.at) if m.note and m.note.taken else None
+    return None if d and named and abs(d - named) > timedelta(seconds=APART) else d
+
+
 def _when(path, m) -> datetime | None:
-    """The capture date in the file, otherwise the one Google has."""
+    """The date the library will have for it: from the file, from Google or from the file name."""
     kind = config.kind_of(os.path.splitext(path)[1])
     with contextlib.suppress(OverflowError, ValueError, struct.error):  # a damaged video
         d, src = dates.best_date(path, kind, 0, dates.image_info(path)[0] if kind == "image" else None)
         if src in ("exif", "video"):
             return d
-    return _local_time(m.note.taken, places.read_gps(path) or m.note.at) if m.note and m.note.taken else None
+    named = dates.from_filename(m.clean())
+    return _from_google(m, places.read_gps(path), named) or named
 
 
 def _complete(conn, m, here, size, h) -> set:
@@ -390,12 +405,13 @@ def _complete(conn, m, here, size, h) -> set:
     as they are. Returns which of "date" and "place" it got."""
     told = set()
     path = phone._in_library(conn, size, h)
-    r = path and m.note and conn.execute(f"SELECT id, date_src, {marks.KEY} AS key FROM files WHERE path=?", (path,)).fetchone()
+    r = path and m.note and conn.execute(f"SELECT id, date_taken, date_src, {marks.KEY} AS key FROM files WHERE path=?", (path,)).fetchone()
     if not r:
         return told
-    if m.note.taken and r["date_src"] not in ("exif", "video", "manual"):
+    d = _from_google(m, here, datetime.fromisoformat(r["date_taken"]) if r["date_src"] == "filename" else None)
+    if d and r["date_src"] not in ("exif", "video", "manual"):
         with contextlib.suppress(ValueError):  # a date nobody could set by hand either
-            marks.set_date(conn, [r["id"]], _local_time(m.note.taken, here or m.note.at).strftime("%Y-%m-%d %H:%M:%S"))
+            marks.set_date(conn, [r["id"]], d.strftime("%Y-%m-%d %H:%M:%S"))
             told.add("date")
     if m.note.at and not here:
         if not conn.execute("SELECT 1 FROM geo WHERE key=? AND lat IS NOT NULL", (r["key"],)).fetchone():
@@ -589,6 +605,10 @@ def _sum(members) -> dict:
     return {"files": len(members), "bytes": sum(m.size for m in members)}
 
 
+def _uploads(ex) -> int:
+    return sum(bool(m.note and m.note.upload) for m in ex.media if not m.trashed and m.kind != "motion")
+
+
 def _lists(ex) -> dict:
     return {"other": [m.about() for m in ex.other if not _empty(m.info)], "extras": [m.about() for m in ex.extras],
             "empty": [m.about() for m in ex.media + ex.other if _empty(m.info)], "unread": [m.about(why=w) for m, w in ex.unread]}
@@ -629,6 +649,8 @@ def plan(conn, settings, zips, progress=_noop, cancel=None, read=True) -> dict:
         favorites        pictures and videos that are favourites in Google, twins counted once
         dates, places    photos that are here already and get their date or place from Google, because the library has none. Not over a
                          date from the camera, the file name or the user. Without read only those that were compared before
+        upload_dates     pictures and videos where Google's date is ignored, because it is only the time of the upload. Most of them have
+                         their own
         descriptions, people   number of JSON files with a description or names of people. They are not imported
         damaged, other, extras, empty, unread
                          [{"zip", "name", "size", "at"}]. other: unknown, neither picture nor video. extras: files Google adds that
@@ -646,27 +668,35 @@ def plan(conn, settings, zips, progress=_noop, cancel=None, read=True) -> dict:
                 "similar": _similar(conn, s["new"], progress, cancel) if read else None, "no_notes": sum(not m.note for m in mine),
                 "damaged": [m.about(why=w) for m, w in s["damaged"]], **_lists(ex), "notes": len(ex.notes),
                 "favorites": len({(m.size, m.info.CRC) for m in ex.media if m.favorite}),
-                "dates": facts["date"], "places": facts["place"],
+                "upload_dates": _uploads(ex), "dates": facts["date"], "places": facts["place"],
                 "descriptions": sum(n.text for n in ex.notes), "people": sum(n.people for n in ex.notes), "targets": phone.targets(settings, volumes),
                 "short": _short(conn, settings, s, goals) if goals else NO_DRIVE, "items": [m.about(kind=m.kind) for m in s["new"]]}
 
 
 # ---------- what Google knows about photos that are here ----------
-def _here(conn, size, h) -> list:
-    """Numbers of all library files with this content, in full or as its lighter copy. As phone._in_library(), which knows one."""
+def _apart(conn) -> set:
+    """Keys of lighter copies whose original has marks of its own, because it was there as a second copy when it got them. What is
+    marked on the lighter copy would overwrite those."""
+    return {r[0] for r in conn.execute("""SELECT l.key FROM lightened l JOIN marks o ON o.key=l.was LEFT JOIN marks m ON m.key=l.key
+        WHERE l.key<>l.was AND (o.favorite, o.hidden, o.date, o.caption) IS NOT (COALESCE(m.favorite, 0), COALESCE(m.hidden, 0), m.date, m.caption)""")}
+
+
+def _here(conn, size, h, apart) -> list:
+    """Numbers of all library files with this content, in full or as its lighter copy, without those in _apart()."""
     return [r["id"] for r in conn.execute(f"""SELECT id, path, size, mtime FROM files WHERE size=?1 AND hash=?2 UNION
                                               SELECT files.id, files.path, files.size, files.mtime FROM files
                                               JOIN lightened l ON l.key={marks.KEY} AND l.size=files.size
                                               WHERE l.orig_size=?1 AND l.orig_hash=?2""", (size, h)).fetchall()
-            if (st := stat_of(r["path"])) and st.st_size == r["size"] and abs(st.st_mtime - r["mtime"]) < 1]
+            if (st := stat_of(r["path"])) and st.st_size == r["size"] and abs(st.st_mtime - r["mtime"]) < 1
+            and originals.key_of(st) not in apart]
 
 
 def _open_favorites(conn, ex) -> dict:
     """{(size, hash): numbers in the library} of Google's favourites that were not passed on yet."""
-    done, out = {tuple(r) for r in conn.execute("SELECT size, hash FROM takeout_favorites")}, {}
+    done, out, apart = {tuple(r) for r in conn.execute("SELECT size, hash FROM takeout_favorites")}, {}, _apart(conn)
     for m in ex.media:
         row = m.favorite and _seen(conn, m)
-        if row and row["hash"] and (m.size, row["hash"]) not in done and (ids := _here(conn, m.size, row["hash"])):
+        if row and row["hash"] and (m.size, row["hash"]) not in done and (ids := _here(conn, m.size, row["hash"], apart)):
             out[m.size, row["hash"]] = ids
     return out
 
@@ -689,22 +719,24 @@ def _pass_on(conn, todo) -> int:
 
 def _open_facts(conn, ex) -> dict:
     """{(size, hash, "date" or "place"): {number in the library: what Google knows}}, where the library knows nothing itself: no date
-    but the time of the file, no place in the file or in the index. Never what was passed on once already."""
-    done, out = {tuple(r) for r in conn.execute("SELECT size, hash, what FROM takeout_told")}, {}
+    but the time of the file, and that is not much older than Google's; no place in the file or in the index. Never what was passed on
+    once already."""
+    done, out, apart = {tuple(r) for r in conn.execute("SELECT size, hash, what FROM takeout_told")}, {}, _apart(conn)
     for m in ex.media:
         row = not m.trashed and m.note and (m.note.taken or m.note.at) and _seen(conn, m)
         if not row or not row["hash"]:
             continue
         want = {k for k in ((m.size, row["hash"], "date"), (m.size, row["hash"], "place")) if k not in done and k not in out}
-        for i in _here(conn, m.size, row["hash"]) if want else ():
-            r = conn.execute(f"""SELECT path, date_src, geo.key AS looked, geo.lat, geo.lon, EXISTS(SELECT 1 FROM marks WHERE key={marks.KEY}
+        for i in _here(conn, m.size, row["hash"], apart) if want else ():
+            r = conn.execute(f"""SELECT path, files.mtime, date_src, geo.key AS looked, geo.lat, geo.lon, EXISTS(SELECT 1 FROM marks WHERE key={marks.KEY}
                                  AND date IS NOT NULL) OR EXISTS(SELECT 1 FROM rough_dates WHERE key={marks.KEY}) AS own
                                  FROM files LEFT JOIN geo ON geo.key={marks.KEY} WHERE files.id=?""", (i,)).fetchone()
             try:
                 at = (r["lat"], r["lon"]) if r["lat"] is not None else None if r["looked"] else places._read(r["path"])
             except OSError:
                 continue
-            if m.note.taken and not r["own"] and r["date_src"] in (None, "", "mtime") and (k := (m.size, row["hash"], "date")) in want:
+            older = OLDEST < r["mtime"] < (m.note.taken or 0) - APART  # the file was there before Google says it was taken
+            if m.note.taken and not older and not r["own"] and r["date_src"] in (None, "", "mtime") and (k := (m.size, row["hash"], "date")) in want:
                 with contextlib.suppress(ValueError, OverflowError):
                     d = _local_time(m.note.taken, at or m.note.at).strftime("%Y-%m-%d %H:%M:%S")
                     marks._parse(d)
@@ -962,8 +994,8 @@ def _prove(conn, settings, volumes, home, size, sha, h, cancel, tick) -> _Proof:
     path = phone._in_library(conn, size, h)
     out.why = "the copy on a drive is damaged" if out.damaged else "the copy on a drive could not be read" if unreadable else \
         "a drive that should have it is not connected" if away else \
-        "only one external drive has it" if out.good else \
-        "only the library on this PC has it" if path and os.path.getsize(path) == size else "no drive has it"
+        ONE_DRIVE if out.good else \
+        ONLY_PC if path and os.path.getsize(path) == size else "no drive has it"
     return out
 
 
@@ -980,11 +1012,11 @@ def check(conn, settings, zips, progress=_noop, cancel=None) -> dict:
         missing   [{"zip", "name", "size", "at", "why"}], everything else, also what is neither picture nor video. For run(also=...)
         trash     {"files", "missing": [...]}: left out by run() on purpose
         damaged   copies on the drives that are not what they were. The next run() puts good ones beside them
-        unread, extras, empty   as in plan()
+        unread, extras, empty, upload_dates   as in plan()
         notes     {"files", "descriptions", "people"}: JSON files about photos, and how many have a description or names of people.
                   The library only takes over date, place and favourite; save_notes() keeps all of it"""
     out = {"status": "ok", "safe": False, "zips": [], "warnings": [], "files": 0, "bytes": 0, "proved": [], "missing": [], "trash": {"files": 0, "missing": []},
-           "damaged": [], "unread": [], "extras": [], "empty": [], "notes": {"files": 0, "descriptions": 0, "people": 0}}
+           "damaged": [], "unread": [], "extras": [], "empty": [], "upload_dates": 0, "notes": {"files": 0, "descriptions": 0, "people": 0}}
     with _job(conn, cancel):
         try:
             with _Export(zips, progress, cancel) as ex:
@@ -1000,7 +1032,7 @@ def check(conn, settings, zips, progress=_noop, cancel=None) -> dict:
 def _prove_all(conn, settings, ex, progress, cancel, out) -> None:
     volumes, home = phone._volumes(conn), phone._home_disks(settings)
     members = sorted([m for m in ex.media + ex.other if not _empty(m.info)], key=lambda m: (ex.zips.index(m.zip), m.at))
-    out.update({k: v for k, v in _lists(ex).items() if k != "other"}, zips=[z.name for z in ex.zips], warnings=ex.warnings(),
+    out.update({k: v for k, v in _lists(ex).items() if k != "other"}, zips=[z.name for z in ex.zips], warnings=ex.warnings(), upload_dates=_uploads(ex),
                notes={"files": len(ex.notes), "descriptions": sum(n.text for n in ex.notes), "people": sum(n.people for n in ex.notes)})
     meter = phone._Meter(progress, sum(m.size for m in members) * (1 + NEED))
     proofs, results, step = {}, [], 0
@@ -1032,8 +1064,8 @@ def _prove_all(conn, settings, ex, progress, cancel, out) -> None:
         if facts[what]:
             out["warnings"].append(f"{facts[what]:,} photos in the library have no {what}, but Google knows it. Import again first")
     told = {"descriptions": out["notes"]["descriptions"], "names of people": out["notes"]["people"]}
-    if any(told.values()):
-        out["warnings"].append(" and ".join(f"{n:,} {k}" for k, n in told.items() if n) + " are only in these zips. Save the notes first")
+    if any(told.values()) and _notes_on(settings, ex, volumes, home, cancel) < NEED:
+        out["warnings"].append(" and ".join(f"{n:,} {k}" for k, n in told.items() if n) + " are not saved on two drives yet. Save the notes first")
     # It took hours: is everything still there, unchanged and on the disk it was on?
     _turn(conn, cancel)
     home = phone._home_disks(settings)
@@ -1062,9 +1094,9 @@ def _prove_all(conn, settings, ex, progress, cancel, out) -> None:
             out["proved"].append(m.about(on=[x[0] for x in proof.good.values()], **({"inside": True} if inside else {})))
         else:
             out["missing"].append(m.about(why=why or proof.why))
-    lost = sum(x["why"] == "no drive has it" for x in out["trash"]["missing"])
+    lost = sum(x["why"] not in (ONE_DRIVE, ONLY_PC) for x in out["trash"]["missing"])
     if lost:
-        out["warnings"].append(f"{lost:,} files from Google's trash are only in these zips")
+        out["warnings"].append(f"{lost:,} files from Google's trash may be only in these zips")
     meter.show(done=step)
 
 
@@ -1073,10 +1105,11 @@ def save_notes(settings, zips, folders, progress=_noop, cancel=None) -> dict:
     """Keep all JSON files of the zips: copies them, as they are, into one new zip in each of these folders on external drives. It is
     read back from the drive and every file in it compared. Nothing is ever overwritten. Returns
         files     how many JSON files there are; damaged: [{"zip", "name", "size", "at", "why"}], those can't be saved
-        saved     [{"folder", "path", "bytes"}]
+        saved     [{"folder", "path", "bytes"}]; disks: on how many different physical disks
         failed    [{"folder", "why"}]
-        ok        everything was saved in every folder"""
-    out = {"files": 0, "damaged": [], "saved": [], "failed": [], "ok": False}
+        ok        everything was saved in every folder, each on a disk of its own. check() finds these zips in the folders for the
+                  originals and directly on a drive"""
+    out = {"files": 0, "damaged": [], "saved": [], "disks": 0, "failed": [], "ok": False}
     with contextlib.nullcontext() if joblock.held() else joblock.hold(cancel=cancel):
         data, sums = _pack(zips, out, progress, cancel)
         for folder in folders:
@@ -1088,8 +1121,41 @@ def save_notes(settings, zips, folders, progress=_noop, cancel=None) -> dict:
                 raise
             except (_Skip, OSError) as e:
                 out["failed"].append({"folder": str(folder), "why": "The drive is full" if _full(e) else str(e)})
-    out["ok"] = bool(out["files"] and out["saved"]) and not out["damaged"] and not out["failed"]
+    out["disks"] = len({originals.disk_of(x["path"]) for x in out["saved"]} - {None})
+    out["ok"] = bool(out["files"] and out["saved"]) and not out["damaged"] and not out["failed"] and out["disks"] == len(out["saved"])
     return out
+
+
+def _notes_on(settings, ex, volumes, home, cancel) -> int:
+    """On how many external disks is a zip from save_notes() that has every JSON file of this export? Read just now."""
+    disks, want = set(), set(ex.sums)
+    for folder in dict.fromkeys([t["path"] for t in phone.targets(settings, volumes) if t["path"]] + [v for v in volumes.values() if v]):
+        try:
+            names = [n for n in os.listdir(folder) if n.startswith(NOTES) and n.lower().endswith(".zip")]
+        except OSError:  # not there, or it went away
+            continue
+        for path in (os.path.join(folder, n) for n in names):
+            disk = phone._external(path, home)
+            if disk and disk not in disks and _has_notes(path, want, cancel):
+                disks.add(disk)
+    return len(disks)
+
+
+def _has_notes(path, want, cancel) -> bool:
+    try:
+        if os.path.getsize(path) > IN_MEMORY:
+            return False
+        with open(path, "rb") as f:
+            data = f.read()
+        if phone._read(path, cancel)[0] != hashlib.sha256(data).hexdigest():  # past the cache: really from the drive
+            return False
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            have = {(i.filename.partition("/")[2], hashlib.sha256(z.read(i)).hexdigest()) for i in z.infolist()}
+    except InterruptedError:
+        raise
+    except Exception:  # damaged
+        return False
+    return want <= have
 
 
 @_says
@@ -1118,7 +1184,7 @@ def _pack(zips, out, progress, cancel) -> tuple:
                         continue
                     name = f"{os.path.splitext(z.name)[0]}/{i.filename}"  # two zips can have a file of the same name
                     while name in sums:
-                        name = f"{i.header_offset}/{name}"
+                        name = f"_{name}"
                     new.writestr(zipfile.ZipInfo(name, i.date_time if 1 <= i.date_time[1] <= 12 and 1 <= i.date_time[2] else (1980, 1, 1, 0, 0, 0)),
                                  data, zipfile.ZIP_DEFLATED)
                     sums[name] = len(data), hashlib.sha256(data).hexdigest()
@@ -1134,7 +1200,7 @@ def _save(settings, folder, data, sums, cancel) -> str:
         raise _Skip(problem)
     if shutil.disk_usage(folder).free < len(data) + RESERVE:
         raise _Skip("The drive is full")
-    dst = os.path.join(folder, f"Google Photos notes {time.strftime('%Y-%m-%d')}.zip")
+    dst = os.path.join(folder, f"{NOTES} {time.strftime('%Y-%m-%d')}.zip")
     tmp = f"{dst}.{os.getpid()}.pvtmp"
     try:
         with open(tmp, "xb") as f:
