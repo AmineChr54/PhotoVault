@@ -37,8 +37,8 @@ def person(c, name):
     return c.execute("INSERT INTO person(name) VALUES (?)", (name,)).lastrowid
 
 
-def near(k):
-    v = RNG.normal(size=32) * .3 / np.sqrt(32)
+def near(k, far=.3):
+    v = RNG.normal(size=32) * far / np.sqrt(32)
     v[k] += 1
     return v
 
@@ -238,9 +238,10 @@ def test_no_name_by_itself_without_eyes_nose_and_mouth(conn):
     for k in range(8):
         p = person(conn, f"Person {chr(65 + k)}")
         for j in range(40):
-            face(conn, f"{k}-{j}", near(k), .9, p, 1, date=f"2024-01-{j % 28 + 1:02} 10:00:00")
+            face(conn, f"{k}-{j}", near(k, .6), .9, p, 1, date=f"2024-01-{j % 28 + 1:02} 10:00:00")
     clear, blank = face(conn, "c", near(2), .2), face(conn, "b", near(2), sides.NOT_FOUND)
     conn.commit()
     learn.learn(conn)
     own = dict(conn.execute("SELECT id, person_id FROM face").fetchall())
-    assert own[clear] is not None and own[blank] is None and sides.waiting(conn) == [blank]
+    assert own[clear] is not None and own[blank] is None
+    assert [q["face"] for q in learn.questions(conn)] == [blank] and sides.waiting(conn) == []  # a likely one is asked about with the name
