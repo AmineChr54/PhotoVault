@@ -1118,6 +1118,44 @@ def test_lighter_copy_and_sorting_can_be_undone_in_any_order(env, first, back):
     assert [x[0] for x in env.conn.execute("SELECT undone FROM ops WHERE id IN (?, ?)", tuple(ops.values()))] == [1, 1]
 
 
+@pytest.mark.parametrize("moved", [("p.jpg", "twin.jpg"), ("p.jpg",), ("twin.jpg",)])
+def test_undo_after_sorting_with_the_same_photo_twice(env, moved):
+    """Both originals come home, whichever of the two identical lighter copies were sorted."""
+    a = env.add("Camera/p.jpg")
+    b = str(env.lib / "Copy" / "twin.jpg")
+    os.makedirs(os.path.dirname(b))
+    shutil.copy2(a, b)
+    env.index()
+    raw, op = read(a), env.run()["op"]
+    assert read(a) == read(b) != raw
+    env.s.library_roots = [str(env.lib), env.s.organized_root]
+    os.makedirs(env.s.organized_root, exist_ok=True)
+    plan = organize.build_plan(env.conn, env.s)
+    plan["items"] = [i for i in plan["items"] if os.path.basename(i["src"]) in moved]
+    sort = organize.apply(env.conn, env.s, plan)
+    assert sort["moved"] == len(moved)
+    u = env.undo(op)
+    assert (u["restored"], u["left"]) == (2, 0)
+    assert env.undo(sort["op"])["left"] == 0
+    assert read(a) == read(b) == raw and sorted(env.visible()) == sorted([a, b])
+
+
+def test_undo_of_a_sorted_lighter_copy_in_use_can_be_tried_again(env, monkeypatch):
+    a = env.add("Camera/a.jpg")
+    raw, op = read(a), env.run()["op"]
+    sort, real = _sort(env), hashing.full_hash
+
+    def used(path, *x):
+        if str(path).startswith(env.s.organized_root):
+            raise PermissionError(path)
+        return real(path, *x)
+    monkeypatch.setattr(hashing, "full_hash", used)
+    u = env.undo(op)
+    assert (u["restored"], u["left"]) == (0, 1) and len(env.visible()) == 1 and not os.path.exists(a)
+    monkeypatch.setattr(hashing, "full_hash", real)
+    assert env.undo(op)["restored"] == 1 and env.undo(sort)["left"] == 0 and read(a) == raw
+
+
 def test_undo_follows_only_the_lighter_copy_itself(env):
     """Another file with the same size and time is not it."""
     a = env.add("Camera/a.jpg")

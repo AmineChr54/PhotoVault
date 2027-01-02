@@ -910,21 +910,42 @@ def _list_again(conn, settings, q, out) -> None:
     out["listed"] += 1
 
 
-def _follow_moved(conn, op_id) -> None:
+def _follow_moved(conn, op_id, progress=_noop, cancel=None) -> set:
     """Lighter copies that were sorted into another folder since (or back): the swap is undone where they are now. So the original
-    takes exactly their place, and undoing the sorting, before or after, brings it home."""
-    for r in conn.execute("SELECT * FROM lightened WHERE op_id=? AND state='in'", (op_id,)).fetchall():
+    takes exactly their place, and undoing the sorting, before or after, brings it home. Of two identical ones each gets its own.
+    Returns the ids of those that are probably somewhere else but can't be read now."""
+    conn.commit()  # reading files takes long, and nobody else could write meanwhile
+    there, moved, found, unsure = set(), [], [], set()
+    for r in conn.execute("SELECT * FROM lightened WHERE state='in'").fetchall():
         st = stat_of(r["path"])
         if st and key_of(st) == r["key"]:
-            continue
+            there.add(os.path.normcase(r["path"]))
+        elif r["op_id"] == op_id:
+            moved.append(r)
+    for i, r in enumerate(moved, 1):
+        if cancel is not None and cancel.is_set():
+            break
+        progress(i, len(moved), f"Looking for moved files {i:,}/{len(moved):,}")
         for f in conn.execute(f"SELECT path FROM files WHERE size=? AND {marks.KEY}=?", (r["size"], r["key"])).fetchall():
             st = stat_of(f["path"])
-            if st and key_of(st) == r["key"] and hashing.full_hash(f["path"]) == r["hash"]:
-                conn.execute("UPDATE moves SET src=? WHERE op_id=? AND dst=?", (f["path"], op_id, r["qpath"]))
-                conn.execute("UPDATE moves SET dst=? WHERE op_id=? AND src=?", (f["path"], op_id, r["stage"]))
-                conn.execute("UPDATE lightened SET path=? WHERE id=?", (f["path"], r["id"]))
+            if os.path.normcase(f["path"]) in there or not st or key_of(st) != r["key"]:
+                continue
+            try:
+                same = hashing.full_hash(f["path"], cancel) == r["hash"]
+            except OSError:
+                unsure.add(r["id"])
+                continue
+            if same:
+                unsure.discard(r["id"])
+                there.add(os.path.normcase(f["path"]))
+                found.append((f["path"], r))
                 break
+    for path, r in found:
+        conn.execute("UPDATE moves SET src=? WHERE op_id=? AND dst=?", (path, op_id, r["qpath"]))
+        conn.execute("UPDATE moves SET dst=? WHERE op_id=? AND src=?", (path, op_id, r["stage"]))
+        conn.execute("UPDATE lightened SET path=? WHERE id=?", (path, r["id"]))
     conn.commit()
+    return unsure
 
 
 def undo(conn, settings, op_id, progress=_noop, cancel=None) -> dict:
@@ -936,6 +957,7 @@ def undo(conn, settings, op_id, progress=_noop, cancel=None) -> dict:
         _ready(conn)
         return journal.undo(conn, op_id, settings.library_roots, [settings.quarantine_dir], progress, cancel)
     settle(conn, settings)
+    unsure = _follow_moved(conn, op_id, progress, cancel)
     # A day that is sure by now is no guess any more. Another full copy in the library keeps its own
     conn.execute(f"""DELETE FROM rough_dates WHERE key IN (SELECT was FROM lightened WHERE op_id=? AND state='in')
                      AND key NOT IN (SELECT {marks.KEY} FROM files)""", (op_id,))
@@ -945,15 +967,14 @@ def undo(conn, settings, op_id, progress=_noop, cancel=None) -> dict:
                          [tuple(r["was"] if c == "key" else r[c] for c in cols)
                           for r in conn.execute(f"SELECT l.was, t.* FROM lightened l JOIN {t} t ON t.key=l.key "
                                                 "WHERE l.op_id=?", (op_id,)).fetchall()])
-    _follow_moved(conn, op_id)
     rows = conn.execute("""SELECT l.*, files.id AS file_id FROM lightened l LEFT JOIN files ON files.path=l.path
                            WHERE op_id=? AND state='in'""", (op_id,)).fetchall()
     try:
         for x in rows:
             st = stat_of(x["path"])
-            # Leave alone: the original is out of reach, or a different or changed file is there now. For now the moves of
+            # Leave alone: the original or the lighter copy is out of reach, or a different or changed file is there now. For now the moves of
             # these get a number journal.undo does not look for. settle() turns it round again, also after a crash.
-            if not os.path.exists(x["qpath"]) or (st and key_of(st) != x["key"]):
+            if x["id"] in unsure or not os.path.exists(x["qpath"]) or (st and key_of(st) != x["key"]):
                 conn.execute("UPDATE moves SET op_id=-op_id WHERE op_id=? AND (src=? OR dst=?)", (op_id, x["stage"], x["qpath"]))
         r = journal.undo(conn, op_id, settings.library_roots, [settings.quarantine_dir], progress, cancel)
     finally:
