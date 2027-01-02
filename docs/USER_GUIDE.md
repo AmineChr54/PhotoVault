@@ -52,6 +52,10 @@ source:
 - **Red** - some files failed to import; do NOT delete the source. See the details below the banner.
 
 ## Backup
+If you chose drives for the originals (Care > Phone), there is nothing to set up: **Back up now** in Care brings the originals, a copy of
+your sorted folders (`Photos`) and all names, faces and dates (`_PhotoVault_Database`) to each of these drives. Care shows every drive with
+its last backup. The rest of this part is for a backup to one folder without such drives; what it says about the archive counts for both.
+
 Choose *What to back up* (**Add folder...**, **Remove selected**) and *Backup to:* (**Browse...**). The status line
 shows whether the disk is connected. **Preview** shows what would change and any problems. **Back up now** mirrors the library to the
 disk; every copied file is hash-verified. Files you deleted or changed are first moved to

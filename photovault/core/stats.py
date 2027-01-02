@@ -4,7 +4,7 @@ import os
 import shutil
 import time
 
-from . import db
+from . import db, phone
 
 
 def _disk(path):
@@ -46,7 +46,8 @@ def collect(conn, settings) -> dict:
         "last_backup": float(last_backup) if last_backup else None,
         "last_scan": float(last_scan) if last_scan else None,
         "disk_library": _disk(roots[0]) if roots else None,
-        "disk_backup": _disk(settings.backup_target),
+        "disk_backup": next((d for t in phone.targets(settings) if t["path"] and (d := _disk(t["path"]))), None)
+        if settings.phone_targets else _disk(settings.backup_target),
     }
 
 

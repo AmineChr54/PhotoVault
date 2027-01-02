@@ -888,7 +888,7 @@ def test_protection_ends_once_the_original_is_back(env, monkeypatch):
     assert (p["removed"], p["lighter"]) == (0, 1)
     monkeypatch.setattr(originals, "disk_of", env.disk)
     b = backup.run(env.conn, env.s)
-    assert (b["copied"], b["archived"], b["lighter"]) == (1, 1, 0)
+    assert (b["moved"], b["copied"], b["archived"], b["lighter"]) == (1, 0, 0, 0) and read(in_mirror(env) / "New" / "a.jpg") == read(env.lib / "New" / "a.jpg")
 
 
 def test_another_photo_in_the_mirror_is_not_taken_for_the_original(env):

@@ -496,21 +496,17 @@ def _ours(conn, size, h):
     return conn.execute("SELECT * FROM phone_files WHERE phone=? AND size=? AND hash=?", (PHONE, size, h)).fetchone()
 
 
-def _not_there(conn, settings, size, h) -> list:
+def _not_there(conn, settings, size, h, folders) -> list:
     """Folders where a copy does not count, as in phone._on_disks(): the backup archive gets emptied, and what the library does
     not have any more goes there with the next backup."""
-    out = phone._own(settings)
-    if settings.backup_target.strip():
-        out.append(os.path.join(settings.backup_target, backup.ARCHIVE))
-        if not phone._in_library(conn, size, h):
-            out += [backup.dest_for(settings, s) for s in settings.backup_sources]
-    return out
+    mirrors, archives = backup.places(settings, folders)
+    return [*phone._own(settings), *archives, *(mirrors if not phone._in_library(conn, size, h) else [])]
 
 
 def _lacks(conn, settings, goal, size, h) -> bool:
     there = [r[0] for r in conn.execute("SELECT path FROM originals WHERE volume=? AND size=? AND hash=?", (goal["volume"], size, h))
              if (st := stat_of(r[0])) and st.st_size == size]
-    return not there or all(originals.inside(p, _not_there(conn, settings, size, h)) for p in there)
+    return not there or all(map(originals.within(_not_there(conn, settings, size, h, [goal["path"]])), there))
 
 
 def _hash_all(conn, size, cancel) -> None:
@@ -804,7 +800,7 @@ def _to_drives(conn, settings, goals, row, tmp, cancel, tick) -> list:
     for g in goals:
         if g["problem"] not in (phone.GONE, phone.FULL):  # what was wrong with another file
             g["problem"] = ""
-    skip = _not_there(conn, settings, row["size"], row["hash"])
+    skip = _not_there(conn, settings, row["size"], row["hash"], [g["path"] for g in goals])
     paths = [p for g in goals if (p := phone._to_drive(conn, settings, g, row, tmp, cancel, tick, skip))]
     if not paths:
         if all(g["problem"] in (phone.GONE, phone.FULL) for g in goals):
@@ -1070,7 +1066,7 @@ def _prove_all(conn, settings, ex, progress, cancel, out) -> None:
     _turn(conn, cancel)
     home = phone._home_disks(settings)
     for (size, _, h), p in proofs.items():
-        gone = _not_there(conn, settings, size, h) if p.good else []  # in the backup, and the library has lost it since
+        gone = _not_there(conn, settings, size, h, phone._folders(settings, volumes)) if p.good else []  # in the backup, and the library has lost it since
         for disk, (path, *was) in list(p.good.items()):
             st = stat_of(path)
             if not st or [st.st_size, st.st_mtime_ns] != was or phone._external(path, home) != disk or \

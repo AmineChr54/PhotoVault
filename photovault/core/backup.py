@@ -3,7 +3,10 @@
 The backup folder ends up identical to the library, but nothing on the backup disk is ever deleted:
 files that were removed or changed on the laptop are moved into _Deleted_Archive\\<date> first.
 Where the laptop only has a lighter copy (core/lighten.py), the original on the backup disk stays exactly where it is.
+This module knows one backup folder. core/drives.py does the same for every drive chosen for the originals.
 """
+import contextlib
+import dataclasses
 import functools
 import itertools
 import os
@@ -11,6 +14,7 @@ import re
 import shutil
 import sqlite3
 import time
+from pathlib import Path
 
 from . import config, db, hashing, journal, originals
 
@@ -122,6 +126,24 @@ def dest_for(settings, source):
     path = os.path.abspath(source)
     name = os.path.basename(path.rstrip("\\/")) or "Drive_" + re.sub(r"\W", "", os.path.splitdrive(path)[0])
     return os.path.join(settings.backup_target, name)
+
+
+def on_drive(settings, folder):
+    """The settings for a backup of the sorted library into this folder, one of settings.phone_targets on a connected drive."""
+    return dataclasses.replace(settings, backup_target=folder, backup_sources=[settings.organized_root])
+
+
+def places(settings, folders=()) -> tuple:
+    """(mirrors, archives) of every backup: the one in the settings and those in `folders`, see on_drive(). A file there is
+    no safe original for good. The archive gets emptied, and what the library loses goes there with the next backup."""
+    mirrors, archives = [], []
+    for s in [settings, *(on_drive(settings, f) for f in folders)]:
+        if s.backup_target.strip():
+            here = [dest_for(s, src) for src in s.backup_sources]
+            # A library called like the folder of the originals is refused by layout_problem(), so this is no mirror
+            mirrors += here if s is settings else [m for m in here if os.path.basename(m).lower() != originals.STORE.lower()]
+            archives.append(os.path.join(s.backup_target, ARCHIVE))
+    return mirrors, archives
 
 
 def _norm(p):
@@ -248,13 +270,32 @@ def uncovered_roots(settings) -> list:
     return out
 
 
+def _moves(s, t, new, removed) -> list:
+    """[(old, new name)] of files that seem to be only somewhere else in the library now: same size and time, and no other file
+    it could be. run() compares the contents before it believes that."""
+    size = {}
+    for r in removed:
+        size.setdefault(t[r][0], ([], []))[0].append(r)
+    for r in new:
+        if s[r][0] in size:
+            size[s[r][0]][1].append(r)
+    out = []
+    for n, (old, now) in size.items():
+        like = {o: [r for r in now if abs(s[r][1] - t[o][1]) <= MTIME_SLACK] for o in old} if n and now else {}
+        for o, rs in like.items():
+            if len(rs) == 1 and sum(rs[0] in x for x in like.values()) == 1:
+                out.append((o, rs[0]))
+    return out
+
+
 def plan(settings, progress=_noop, cancel=None, conn=None, known=None) -> dict:
     """What a backup would do. `lighter` counts originals of lighter copies on the backup disk, they are left alone. `beside`
-    counts files that are backed up under another name because such an original has theirs. Always pass conn: without
+    counts files that are backed up under another name because such an original has theirs. `moved`: files the backup only has to
+    move, too. Always pass conn: without
     it, lighter copies are only known by the marker in the files. `ask`: mirrors of which a large part would be archived.
     `problems` make a backup incomplete, `notices` don't."""
     known = known or _known(conn, settings, progress, cancel)
-    result = {"sources": [], "new": 0, "changed": 0, "removed": 0, "bytes": 0, "lighter": 0, "beside": 0,
+    result = {"sources": [], "new": 0, "changed": 0, "removed": 0, "moved": 0, "bytes": 0, "lighter": 0, "beside": 0,
               "missing_sources": [], "problems": [], "notices": [], "ask": [], "uncovered": uncovered_roots(settings)}
     problem = layout_problem(settings)
     if problem:
@@ -290,15 +331,19 @@ def plan(settings, progress=_noop, cancel=None, conn=None, known=None) -> dict:
         if closed:  # what is there is not known, so nothing may be written there
             shut = tuple(os.path.normcase(x) + os.sep for x in closed)
             new = [r for r in new if not (os.path.normcase(c["beside"].get(r, r)) + os.sep).startswith(shut)]
+        moved = _moves(s, t, [r for r in new if r not in c["beside"]], removed)
+        gone, come = {o for o, _ in moved}, {r for _, r in moved}
+        removed, new = [r for r in removed if r not in gone], [r for r in new if r not in come]
         result["lighter"] += len(c["stay"])
         result["beside"] += len(c["beside"])
         nbytes = sum(s[r][0] for r in new + changed)
         result["sources"].append({"src": src, "dst": dst, "new": new, "changed": changed,
-                                  "removed": removed, "beside": c["beside"], "bytes": nbytes, "files": len(s)})
+                                  "removed": removed, "moved": moved, "beside": c["beside"], "bytes": nbytes, "files": len(s)})
         going.append({"src": src, "files": len(removed) + len(changed), "of": len(t)})
         result["new"] += len(new)
         result["changed"] += len(changed)
         result["removed"] += len(removed)
+        result["moved"] += len(moved)
         result["bytes"] += nbytes
 
     def large(files, of):
@@ -318,8 +363,10 @@ def question(ask) -> str:
                       "Did you move, change or remove that many files yourself? If not, cancel and check the folder first."])
 
 
-def run(conn, settings, progress=_noop, cancel=None, yes=None) -> dict:
-    """If a large part of a mirror would be archived, nothing happens: the result has the question in `ask`. To go on, call
+def run(conn, settings, progress=_noop, cancel=None, yes=None, data=(), part=False) -> dict:
+    """Mirror the sources, then save the index, the settings and `data` (other SQLite files of the app, such as the names of
+    people). `part`: one of several drives, core/drives.py saves these and remembers when the last backup was.
+    If a large part of a mirror would be archived, nothing happens: the result has the question in `ask`. To go on, call
     again with its `yes` ({source: number of files}). If it would be more files by then, it asks again."""
     ok, msg = target_ready(settings)
     if not ok:
@@ -337,7 +384,7 @@ def run(conn, settings, progress=_noop, cancel=None, yes=None) -> dict:
                            f"free {free / 1024**3:.1f} GB")
     ask = [a for a in p["ask"] if a["files"] > (yes or {}).get(a["src"], 0)]
     if ask:
-        return {"copied": 0, "updated": 0, "archived": 0, "errors": 0, "error_list": [question(ask)], "bytes": 0,
+        return {"copied": 0, "updated": 0, "archived": 0, "moved": 0, "errors": 0, "error_list": [question(ask)], "bytes": 0,
                 "status": "is waiting for your answer", "lighter": p["lighter"], "beside": p["beside"], "seconds": 0,
                 "missing_sources": p["missing_sources"], "uncovered": p["uncovered"], "notices": p["notices"],
                 "ask": question(ask), "yes": {a["src"]: a["files"] for a in p["ask"]}}
@@ -348,7 +395,7 @@ def run(conn, settings, progress=_noop, cancel=None, yes=None) -> dict:
     conn.commit()
     stamp = time.strftime("%Y-%m-%d_%H%M%S")
     archive_root = os.path.join(settings.backup_target, ARCHIVE, stamp)
-    copied = updated = archived = errors = 0
+    copied = updated = archived = moved = errors = 0
     done_bytes = 0
     error_list = []
     status = "ok"
@@ -367,10 +414,43 @@ def run(conn, settings, progress=_noop, cancel=None, yes=None) -> dict:
             raise OSError("the original of a lighter copy is there, it was left alone")
         journal.safe_move(old, journal.unique_dest(os.path.join(archive_root, src_name, rel)))
 
+    def shift(src, dst_root, old, rel) -> bool:
+        """Move a file inside the mirror, if it certainly is the one the library has under the new name."""
+        a, b = os.path.join(dst_root, old), os.path.join(dst_root, rel)
+        for p in (a, b):
+            check(os.path.dirname(p), dst_root)
+        st = os.stat(a)
+        if os.path.exists(b) or known.keep(a, (st.st_size, st.st_mtime)) or \
+                hashing.full_hash(src, cancel) != hashing.full_hash(a, cancel):
+            return False
+        journal.safe_move(a, b)
+        drive, now = os.path.splitdrive(os.path.abspath(b))
+        conn.execute("UPDATE OR REPLACE originals SET path=?, rel=? WHERE volume=? AND rel=?",
+                     (drive + now, now, originals.volume_of(b), os.path.splitdrive(os.path.abspath(a))[1]))
+        conn.commit()
+        return True
+
     try:
         for s in p["sources"]:
             src_root, dst_root = s["src"], s["dst"]
             src_name = os.path.basename(dst_root)
+            for i, (old, rel) in enumerate(s["moved"], 1):
+                if cancel is not None and cancel.is_set():
+                    raise InterruptedError
+                progress(i, len(s["moved"]), f"Moving in the backup {i:,}/{len(s['moved']):,}")
+                try:
+                    if shift(os.path.join(src_root, rel), dst_root, old, rel):
+                        moved += 1
+                        continue
+                except InterruptedError:
+                    raise
+                except OSError:
+                    pass
+                s["removed"].append(old)  # then like any other file: the old one to the archive, the new one copied
+                s["new"].append(rel)
+                p["new"] += 1
+                with contextlib.suppress(OSError):
+                    p["bytes"] += os.path.getsize(os.path.join(src_root, rel))
             for rel in s["removed"]:
                 if cancel is not None and cancel.is_set():
                     raise InterruptedError
@@ -380,7 +460,7 @@ def run(conn, settings, progress=_noop, cancel=None, yes=None) -> dict:
                 except OSError as e:
                     errors += 1
                     error_list.append(f"{rel}: {e}")
-            journal.remove_empty_dirs([os.path.join(dst_root, r) for r in s["removed"]], stop_at=[dst_root])
+            journal.remove_empty_dirs([os.path.join(dst_root, r) for r in [*s["removed"], *(o for o, _ in s["moved"])]], stop_at=[dst_root])
 
             changed = set(s["changed"])
             for rel in s["new"] + s["changed"]:
@@ -431,7 +511,8 @@ def run(conn, settings, progress=_noop, cancel=None, yes=None) -> dict:
                     progress(done_bytes // 1024**2, max(1, p["bytes"] // 1024**2),
                              f"Backing up {n:,}/{p['new'] + p['changed']:,} files - "
                              f"{speed / 1024**2:.0f} MB/s - {_fmt_eta(eta)} left")
-        _copy_database(conn, settings)
+        if not part:
+            save_data(conn, settings.backup_target, data, not db.get_meta(conn, "last_backup"))
     except InterruptedError:
         status = "cancelled"
     except Exception as e:
@@ -447,13 +528,14 @@ def run(conn, settings, progress=_noop, cancel=None, yes=None) -> dict:
         status = "done with errors"
     conn.execute("UPDATE backups SET ts_end=?, copied=?, updated=?, archived=?, bytes=?, errors=?, status=? "
                  "WHERE id=?", (time.time(), copied, updated, archived, done_bytes, errors, status, bid))
-    if status in ("ok", "done with errors"):
+    if status in ("ok", "done with errors") and not part:
         db.set_meta(conn, "last_backup", time.time())
     db.new_op(conn, "backup", f"Backup to {settings.backup_target}: {copied:,} new, {updated:,} updated, "
                               f"{archived:,} archived, {errors:,} errors ({status})"
+                              + (f", {moved:,} moved" if moved else "")
                               + (f", {p['lighter']:,} originals of lighter copies left alone" if p["lighter"] else ""), False)
     conn.commit()
-    return {"copied": copied, "updated": updated, "archived": archived, "errors": errors,
+    return {"copied": copied, "updated": updated, "archived": archived, "moved": moved, "errors": errors,
             "error_list": error_list[:200], "bytes": done_bytes, "status": status, "lighter": p["lighter"], "beside": p["beside"],
             "missing_sources": p["missing_sources"], "uncovered": p["uncovered"], "notices": p["notices"],
             "seconds": round(time.time() - t0)}
@@ -468,19 +550,58 @@ def _fmt_eta(sec):
     return f"{sec}s"
 
 
-def _copy_database(conn, settings):
-    d = os.path.join(settings.backup_target, DB_DIR)
+def _snapshot(source, there) -> None:
+    """A checked copy of an open database. The last one stays beside it, and if that is from today, the one from before."""
+    tmp, before = there + ".pvtmp", " (before)".join(os.path.splitext(there))
+    for p in (tmp, tmp + "-journal"):
+        if os.path.exists(p):
+            os.remove(p)
+    try:
+        out = sqlite3.connect(tmp)
+        try:
+            source.backup(out)
+            out.execute("PRAGMA journal_mode=DELETE")
+            if out.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise OSError(f"{os.path.basename(there)} could not be saved, the copy is damaged")
+        finally:
+            out.close()
+        with open(tmp, "r+b") as f:
+            os.fsync(f.fileno())
+        if os.path.exists(there) and (not os.path.exists(before) or time.time() - os.path.getmtime(there) > 86400):
+            os.replace(there, before)
+        os.replace(tmp, there)
+    except sqlite3.Error as e:
+        raise OSError(f"{os.path.basename(there)} could not be saved: {e}") from e
+    finally:
+        if os.path.exists(tmp):
+            with contextlib.suppress(OSError):
+                os.remove(tmp)
+
+
+def save_data(conn, target, data=(), new_index=False) -> None:
+    """Everything the user told the app: the index, the settings and the other SQLite files in `data`, as checked copies.
+    new_index: this index never was in this backup, so keep what the lost one knew."""
+    d = os.path.join(target, DB_DIR)
     os.makedirs(d, exist_ok=True)
     conn.commit()
     there = os.path.join(d, "library.db")
-    if os.path.exists(there) and not db.get_meta(conn, "last_backup"):  # this index is new: keep what the lost one knew
-        os.rename(there, journal.unique_dest(os.path.join(d, f"library until {time.strftime('%Y-%m-%d')}.db")))
-    out = sqlite3.connect(there)
-    with out:
-        conn.backup(out)
-    out.close()
+    if new_index:
+        for p in (there, *(os.path.join(d, os.path.basename(x)) for x in data if os.path.isfile(x))):
+            if os.path.exists(p):
+                stem, ext = os.path.splitext(p)
+                os.rename(p, journal.unique_dest(f"{stem} until {time.strftime('%Y-%m-%d')}{ext}"))
+    _snapshot(conn, there)
+    for x in data:
+        if os.path.isfile(x):  # the AI may never have been set up
+            source = sqlite3.connect(Path(os.path.abspath(x)).as_uri() + "?mode=ro", uri=True, timeout=30)
+            try:
+                _snapshot(source, os.path.join(d, os.path.basename(x)))
+            finally:
+                source.close()
     if config.SETTINGS_FILE.exists():
-        shutil.copy2(config.SETTINGS_FILE, os.path.join(d, "settings.json"))
+        tmp = os.path.join(d, "settings.json.pvtmp")
+        shutil.copy2(config.SETTINGS_FILE, tmp)
+        os.replace(tmp, os.path.join(d, "settings.json"))
 
 
 def verify(settings, full=False, progress=_noop, cancel=None, conn=None) -> dict:

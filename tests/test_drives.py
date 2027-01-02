@@ -1,0 +1,425 @@
+"""The backup to every drive chosen for the originals. Generated files only; the drives E and F are folders that are said to be on
+other disks, see test_phone.py."""
+import os
+import shutil
+import sqlite3
+import threading
+import types
+
+import pytest
+
+from photovault.core import backup, config, db, drives, hashing, lighten, originals, phone, scanner, stats
+from tests.test_phone import T, env, read  # noqa: F401  (env is a fixture)
+
+
+def put(env, name, data=b"x", mtime=T):  # noqa: F811
+    p = env.lib / name
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(data)
+    os.utime(p, (mtime, mtime))
+    return p
+
+
+def mirror(env, drive):  # noqa: F811
+    return env.tmp / drive / "Mine" / "Photos"
+
+
+def saved(env, drive, name="library.db"):  # noqa: F811
+    return env.tmp / drive / "Mine" / backup.DB_DIR / name
+
+
+def archived(env, drive):  # noqa: F811
+    return sorted(p.name for p in (env.tmp / drive / "Mine" / backup.ARCHIVE).rglob("*") if p.is_file())
+
+
+def go(env, **kw):  # noqa: F811
+    scanner.scan(env.s, conn=env.conn)
+    return drives.run(env.conn, env.s, **kw)
+
+
+def last(env, n):  # noqa: F811
+    return [bool(d["last"]) for d in drives.state(env.conn, env.s)][:n]
+
+
+@pytest.fixture
+def two(env):  # noqa: F811
+    env.target("E", "F")
+    put(env, "2026/2026-05/a.jpg", b"A" * 50)
+    put(env, "Chats/b.jpg", b"B" * 60)
+    config.SETTINGS_FILE.write_text("{}", encoding="utf-8")
+    return env
+
+
+def ai(env, faces=3):  # noqa: F811
+    p = env.tmp / "app" / "ai.db"
+    p.parent.mkdir(exist_ok=True)
+    c = sqlite3.connect(p)
+    c.execute("PRAGMA journal_mode=WAL")
+    c.execute("CREATE TABLE IF NOT EXISTS face(name)")
+    c.execute("DELETE FROM face")
+    c.executemany("INSERT INTO face VALUES (?)", [("Somebody",)] * faces)
+    c.commit()
+    return p, c
+
+
+def count(p, table):
+    c = sqlite3.connect(p)
+    try:
+        assert c.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        return c.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+    finally:
+        c.close()
+
+
+def test_both_drives_get_everything(two):
+    db_file, open_ = ai(two)  # still open and being used, as in the app
+    r = go(two, data=[str(db_file), str(two.tmp / "never there.db")])
+    open_.close()
+    assert (r["status"], r["copied"], r["errors"], r["error_list"], r["notices"]) == ("ok", 4, 0, [], [])
+    assert [(d["name"], d["status"], d["copied"]) for d in r["drives"]] == [(d["name"], "ok", 2) for d in drives.state(two.conn, two.s)]
+    for d in "EF":
+        assert read(mirror(two, d) / "2026" / "2026-05" / "a.jpg") == b"A" * 50 and read(mirror(two, d) / "Chats" / "b.jpg") == b"B" * 60
+        assert (count(saved(two, d), "files"), count(saved(two, d, "ai.db"), "face")) == (2, 3) and saved(two, d, "settings.json").exists()
+        assert sorted(p.name for p in saved(two, d).parent.iterdir()) == ["ai.db", "library.db", "settings.json"]
+    assert last(two, 2) == [True, True] and db.get_meta(two.conn, "last_backup")
+    again = go(two)
+    assert (again["status"], again["copied"], again["archived"]) == ("ok", 0, 0) and two.tidy()
+    v = drives.verify(two.s, True, conn=two.conn)
+    assert (v["checked"], v["missing"], v["different"], v["problems"]) == (4, [], [], [])
+
+
+def test_the_drive_letter_does_not_matter_but_the_drive_does(two, monkeypatch):
+    go(two)
+    put(two, "c.jpg", b"C" * 70)
+    monkeypatch.setattr(originals, "volume_of", lambda p: {"E": "another drive"}.get(two.disk(p), "volume " + two.disk(p)))
+    r = go(two)
+    assert [d["status"] for d in r["drives"]] == ["away", "ok"] and not (mirror(two, "E") / "c.jpg").exists() and r["status"] == "incomplete"
+
+
+def test_a_drive_that_is_away_never_stops_the_other(two):
+    (two.tmp / "E").rename(two.tmp / "away")
+    r = go(two)
+    assert r["status"] == "incomplete" and [d["status"] for d in r["drives"]] == ["away", "ok"]
+    assert "not connected" in r["error_list"][0] and (mirror(two, "F") / "Chats" / "b.jpg").exists()
+    assert last(two, 2) == [False, True] and db.get_meta(two.conn, "last_backup") is None  # one still waits for its first
+    (two.tmp / "away").rename(two.tmp / "E")
+    r = go(two)
+    assert r["status"] == "ok" and r["copied"] == 2 and last(two, 2) == [True, True] and db.get_meta(two.conn, "last_backup")
+    for d in "EF":
+        (two.tmp / d).rename(two.tmp / ("away " + d))
+    with pytest.raises(RuntimeError, match="not connected"):
+        go(two)
+    assert drives.ready(two.s)[0] is False
+
+
+def test_the_reminder_goes_by_the_drive_that_waits_longest(two):
+    go(two)
+    db.set_meta(two.conn, "last_backup:volume E:mine", 1000.0)
+    (two.tmp / "E").rename(two.tmp / "away")
+    go(two)
+    assert float(db.get_meta(two.conn, "last_backup")) == 1000.0
+
+
+def test_a_full_drive_is_left_alone_and_the_other_is_done(two, monkeypatch):
+    real = shutil.disk_usage
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: types.SimpleNamespace(free=0, total=1, used=1) if two.disk(p) == "E" else real(p))
+    r = go(two)
+    assert [d["status"] for d in r["drives"]] == ["failed", "ok"] and "Not enough space" in r["drives"][0]["message"]
+    assert not mirror(two, "E").exists() and count(saved(two, "E"), "files") == 2  # the small things are still saved
+    assert last(two, 2) == [False, True] and r["status"] == "incomplete"
+
+
+def test_a_file_that_fails_is_told_and_gives_no_new_date(two, monkeypatch):
+    real = hashing.copy_with_hash
+
+    def copy(src, dst, *a):
+        if two.disk(os.path.dirname(dst)) == "E" and src.endswith("b.jpg"):
+            raise OSError("bad sector")
+        return real(src, dst, *a)
+    monkeypatch.setattr(hashing, "copy_with_hash", copy)
+    r = go(two)
+    assert [d["status"] for d in r["drives"]] == ["failed", "ok"] and "bad sector" in r["error_list"][0] and last(two, 2) == [False, True]
+    assert (mirror(two, "E") / "2026" / "2026-05" / "a.jpg").exists()
+
+
+def test_unplugged_in_the_middle(two, monkeypatch):
+    real = hashing.copy_with_hash
+
+    def copy(src, dst, *a):
+        if src.endswith("b.jpg") and "\\E\\" in dst:
+            (two.tmp / "E").rename(two.tmp / "away")
+        return real(src, dst, *a)
+    monkeypatch.setattr(hashing, "copy_with_hash", copy)
+    r = go(two)
+    assert [d["status"] for d in r["drives"]] == ["failed", "ok"] and "disconnected" in r["drives"][0]["message"]
+    assert not (two.tmp / "E").exists() and last(two, 2) == [False, True]
+
+
+def test_stop_and_go_on(two, monkeypatch):
+    stop, real = threading.Event(), hashing.copy_with_hash
+
+    def copy(src, dst, *a):
+        r = real(src, dst, *a)
+        stop.set()
+        return r
+    monkeypatch.setattr(hashing, "copy_with_hash", copy)
+    r = go(two, cancel=stop)
+    assert r["status"] == "cancelled" and [d["status"] for d in r["drives"]] == ["cancelled"] * 2 and last(two, 2) == [False, False]
+    assert not mirror(two, "F").exists() and two.tidy()
+    monkeypatch.undo()
+    for module, name, fake in two.fakes():
+        monkeypatch.setattr(module, name, fake)
+    monkeypatch.setattr(config, "SETTINGS_FILE", two.tmp / "settings.json")
+    r = go(two)
+    assert r["status"] == "ok" and r["copied"] == 4 - r["drives"][0]["copied"] % 2
+
+
+def test_originals_come_first(two):
+    """Only on one drive until now. The other gets the full original, and both get the lighter copy the library has."""
+    (two.tmp / "F").rename(two.tmp / "away")
+    raw = two.shoot()
+    two.imp()
+    (two.tmp / "away").rename(two.tmp / "F")
+    assert not two.on("F").exists()
+    r = go(two)
+    assert r["status"] == "ok" and r["originals"] == 1 and read(two.on("F")) == read(two.on("E")) == raw
+    small = read(two.inbox())
+    assert len(small) < len(raw)
+    for d in "EF":
+        assert read(mirror(two, d) / os.path.relpath(two.inbox(), two.lib)) == small
+
+
+def test_a_lighter_copy_on_a_drive_is_no_original(two):
+    raw = two.shoot()
+    two.imp()
+    go(two)
+    for d in "EF":
+        lighten.index_originals(two.conn, str(two.tmp / d / "Mine"))
+        os.remove(two.on(d))
+    size, h = len(raw), hashing.xxhash.xxh3_128_hexdigest(raw)
+    assert [p for p in originals.candidates(two.conn, two.s, size, h) if os.path.exists(p)] == []
+    assert two.clearable()["files"] == 0
+    r = go(two)
+    assert r["status"] == "incomplete" and "originals of 1 photo" in " ".join(r["error_list"])
+
+
+@pytest.mark.parametrize("where", ["Photos", backup.ARCHIVE])
+def test_files_of_the_backup_only_count_while_the_library_has_them(two, where):
+    """In full in a mirror, or in an archive: nothing on the phone goes because of them, and they don't replace an original."""
+    raw = two.shoot()
+    x = two.tmp / "E" / "Mine" / where / "x.jpg"
+    x.parent.mkdir(parents=True)
+    x.write_bytes(raw)
+    two.look()
+    two.conn.execute("INSERT INTO originals VALUES ('volume E', ?, ?, ?, ?, ?)", (os.path.splitdrive(x)[1], str(x), len(raw), T, hashing.xxhash.xxh3_128_hexdigest(raw)))
+    two.conn.execute("UPDATE phone_files SET state='done', hash=?, sha256=?", (hashing.xxhash.xxh3_128_hexdigest(raw), phone.hashlib.sha256(raw).hexdigest()))
+    assert two.clearable()["files"] == 0
+    shutil.copy2(x, put(two, "x.jpg"))
+    scanner.scan(two.s, conn=two.conn)
+    two.conn.execute("UPDATE files SET hash=? WHERE size=?", (hashing.xxhash.xxh3_128_hexdigest(raw), len(raw)))
+    assert two.clearable()["files"] == (where == "Photos")
+
+
+def test_folders_with_originals_from_before_are_not_touched(two):
+    for d in "EF":
+        for n in ("Old/a.jpg", "Phone/Test 9/b.jpg", "notes.zip"):
+            p = two.tmp / d / "Mine" / n
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"original")
+    two.s.library_roots.append(str(two.tmp / "Old"))
+    two.s.backup_sources, two.s.backup_target = [str(two.tmp / "Old")], str(two.tmp / "E" / "Mine")  # as it was before
+    (two.tmp / "Old").mkdir()
+    r = go(two)
+    assert r["status"] == "ok" and r["archived"] == 0
+    for d in "EF":
+        assert all(read(two.tmp / d / "Mine" / n) == b"original" for n in ("Old/a.jpg", "Phone/Test 9/b.jpg", "notes.zip")) and archived(two, d) == []
+
+
+def test_a_folder_that_is_not_ours_is_never_taken_for_the_mirror(two):
+    (mirror(two, "E")).mkdir()
+    (mirror(two, "E") / "mine.jpg").write_bytes(b"mine")
+    r = go(two)
+    assert [d["status"] for d in r["drives"]] == ["failed", "ok"] and "other files" in r["error_list"][0]
+    assert [p.name for p in mirror(two, "E").iterdir()] == ["mine.jpg"] and not saved(two, "E").parent.exists()
+    assert not drives.state(two.conn, two.s)[0]["ready"]
+
+
+def test_it_asks_for_each_drive(two):
+    for i in range(40):
+        put(two, f"many/{i}.jpg", b"m" * (100 + i))
+    go(two)
+    (two.tmp / "E").rename(two.tmp / "away")
+    shutil.rmtree(two.lib / "many")
+    r = go(two)
+    assert r["status"] == "is waiting for your answer" and "40 of 42 files" in r["ask"] and list(r["yes"]) == ["volume F:mine"]
+    assert archived(two, "F") == [] and last(two, 2) == [True, True]
+    (two.tmp / "away").rename(two.tmp / "E")
+    r = go(two, yes=r["yes"])  # said for F only
+    assert [d["status"] for d in r["drives"]] == ["ask", "ok"] and len(archived(two, "F")) == 40 and archived(two, "E") == []
+    r = go(two, yes=r["yes"])
+    assert r["status"] == "ok" and len(archived(two, "E")) == 40 and "ask" not in r
+    assert go(two, yes={"volume E:mine": "nonsense"})["status"] == "ok"
+
+
+# ---------- files that are only somewhere else now ----------
+def test_sorting_the_library_only_moves_files_in_the_backup(two, monkeypatch):
+    for i in range(40):
+        put(two, f"00_Inbox/{i}.jpg", b"m" * (100 + i), T + i)
+    go(two)
+    (two.lib / "00_Inbox").rename(two.lib / "Trip")
+    copied = []
+    real = hashing.copy_with_hash
+    monkeypatch.setattr(hashing, "copy_with_hash", lambda *a: copied.append(a) or real(*a))
+    p = drives.plan(two.s, conn=two.conn)
+    assert (p["moved"], p["new"], p["removed"], p["bytes"], p["ask"]) == (80, 0, 0, 0, [])
+    r = go(two)
+    assert (r["status"], r["moved"], r["copied"], r["archived"]) == ("ok", 80, 0, 0) and copied == []
+    for d in "EF":
+        assert read(mirror(two, d) / "Trip" / "7.jpg") == b"m" * 107 and not (mirror(two, d) / "00_Inbox").exists() and archived(two, d) == []
+    assert drives.verify(two.s, True, conn=two.conn)["different"] == []
+
+
+def test_same_size_and_time_but_another_photo(two):
+    go(two)
+    os.remove(two.lib / "Chats" / "b.jpg")
+    put(two, "Other/c.jpg", b"C" * 60)
+    r = go(two)
+    assert (r["status"], r["moved"], r["copied"], r["archived"]) == ("ok", 0, 2, 2)
+    for d in "EF":
+        assert read(mirror(two, d) / "Other" / "c.jpg") == b"C" * 60 and archived(two, d) == ["b.jpg"]
+
+
+def test_when_it_could_be_several_nothing_is_guessed(two):
+    for n in "12":
+        put(two, f"x/{n}.jpg", n.encode() * 90)
+    go(two)
+    (two.lib / "x").rename(two.lib / "y")
+    r = go(two)
+    assert (r["moved"], r["copied"], r["archived"]) == (0, 4, 4)
+    assert read(mirror(two, "E") / "y" / "1.jpg") == b"1" * 90
+
+
+def test_the_original_of_a_lighter_copy_is_not_moved(two):
+    """In full in the mirror, then lighter in the library: this one is the original now."""
+    two.s.phone_targets = two.s.phone_targets[:1]
+    from tests.test_lighten import photo
+    a = photo(str(two.lib / "Trip" / "a.jpg"))
+    raw = read(a)
+    go(two)
+    there = mirror(two, "E") / "Trip" / "a.jpg"
+    lighten.index_originals(two.conn, str(mirror(two, "E")))
+    lighten.run(two.conn, two.s)
+    assert len(read(a)) < len(raw)
+    (two.lib / "Trip").rename(two.lib / "Sorted")
+    r = go(two)
+    assert (r["status"], r["moved"], r["archived"]) == ("ok", 0, 0) and read(there) == raw
+    assert read(mirror(two, "E") / "Sorted" / "a.jpg") == read(two.lib / "Sorted" / "a.jpg")
+
+
+def test_a_moved_file_is_still_known_as_an_original(two):
+    go(two)
+    lighten.index_originals(two.conn, str(mirror(two, "E")))
+    (two.lib / "Chats").rename(two.lib / "Talks")
+    go(two)
+    rows = [r[0] for r in two.conn.execute("SELECT path FROM originals WHERE size=60")]
+    assert rows == [str(mirror(two, "E") / "Talks" / "b.jpg")]
+
+
+# ---------- names, faces and dates ----------
+def test_the_last_copy_stays_until_a_new_one_is_good(two, monkeypatch):
+    p, c = ai(two)
+    go(two, data=[str(p)])
+    c.execute("DELETE FROM face")
+    c.commit()
+    go(two, data=[str(p)])
+    before = saved(two, "E", "ai (before).db")
+    assert (count(saved(two, "E", "ai.db"), "face"), count(before, "face")) == (0, 3)
+    go(two, data=[str(p)])  # the same day: the good one is not pushed out
+    assert count(before, "face") == 3
+    c.close()
+    for x in ("", "-wal", "-shm"):
+        if os.path.exists(str(p) + x):
+            os.remove(str(p) + x)
+    p.write_bytes(b"SQLite format 3\0" + b"broken" * 2000)
+    r = go(two, data=[str(p)])
+    assert r["status"] == "incomplete" and "ai.db could not be saved" in r["error_list"][0] and count(saved(two, "E", "ai.db"), "face") == 0
+    assert count(saved(two, "E"), "files") == 2 and not list(saved(two, "E").parent.glob("*.pvtmp*"))
+
+
+def test_a_new_index_does_not_replace_what_the_lost_one_knew(two):
+    p, c = ai(two)
+    c.close()
+    go(two, data=[str(p)])
+    two.conn.close()
+    two.conn = db.connect(two.tmp / "new.db")
+    r = go(two, data=[str(p)])
+    assert r["status"] == "ok"
+    names = sorted(x.name for x in saved(two, "E").parent.iterdir())
+    assert len([n for n in names if " until " in n]) == 2 and {"library.db", "ai.db"} <= set(names)
+    go(two, data=[str(p)])
+    assert len([n for n in saved(two, "E").parent.iterdir() if " until " in n.name]) == 2
+
+
+# ---------- what the user is told ----------
+def test_library_files_outside_the_sorted_folders_are_named(two):
+    old = two.tmp / "Old"
+    (old / "x").mkdir(parents=True)
+    two.s.library_roots.append(str(old))
+    assert go(two)["notices"] == []  # nothing in there
+    (old / "x" / "1.jpg").write_bytes(b"1")
+    r = go(two)
+    assert r["status"] == "ok" and r["uncovered"] == [str(old)] and "1 file in" in r["notices"][0]
+    two.s.library_roots = [str(two.tmp / "nothing")]
+
+
+def test_no_library_no_backup(two):
+    go(two)
+    db.set_meta(two.conn, "last_backup", 5.0)
+    shutil.move(two.lib, two.tmp / "gone")
+    with pytest.raises(RuntimeError, match="Folder not found"):
+        drives.run(two.conn, two.s)
+    two.lib.mkdir()
+    r = drives.run(two.conn, two.s)  # empty: the copies stay as they are
+    assert r["status"] == "incomplete" and [d["status"] for d in r["drives"]] == ["failed"] * 2 and (mirror(two, "E") / "Chats" / "b.jpg").exists()
+    assert float(db.get_meta(two.conn, "last_backup")) != 0 and archived(two, "E") == []
+
+
+def test_the_places_of_one_target_are_closed_for_the_next(two):
+    for n in ("Photos", backup.ARCHIVE, backup.DB_DIR):
+        p = two.tmp / "E" / "Mine" / n / "x"
+        p.mkdir(parents=True)
+        with pytest.raises(ValueError, match="backup"):
+            phone.add_target(two.s, str(p))
+    (two.tmp / "E" / "Other").mkdir()
+    phone.add_target(two.s, str(two.tmp / "E" / "Other"))
+    assert [t["state"] for t in phone.targets(two.s)] == ["ready"] * 3
+
+
+def test_a_library_called_like_the_folder_of_the_originals(two):
+    two.s.organized_root = str(two.tmp / "other" / "Phone")
+    two.s.backup_target = ""
+    (two.tmp / "other" / "Phone").mkdir(parents=True)
+    (two.tmp / "other" / "Phone" / "a.jpg").write_bytes(b"a")
+    assert [t["state"] for t in phone.targets(two.s)] == ["ready"] * 2
+    assert backup.places(two.s, [str(two.tmp / "E" / "Mine")])[0] == []  # the originals there go on counting
+    r = drives.run(two.conn, two.s)
+    assert [d["status"] for d in r["drives"]] == ["failed"] * 2 and not (two.tmp / "E" / "Mine" / "Phone").exists()
+
+
+def test_without_drives_it_is_the_backup_of_one_folder(two):
+    two.s.phone_targets = []
+    two.s.backup_target = str(two.tmp / "Disk")
+    p, c = ai(two)
+    c.close()
+    r = drives.run(two.conn, two.s, data=[str(p)])
+    assert (r["status"], r["copied"]) == ("ok", 2) and "drives" not in r and db.get_meta(two.conn, "last_backup")
+    assert count(two.tmp / "Disk" / backup.DB_DIR / "ai.db", "face") == 3
+    assert drives.verify(two.s, conn=two.conn)["missing"] == [] and drives.ready(two.s) == (True, "")
+
+
+def test_restore_from_either_drive_and_the_dashboard(two):
+    go(two)
+    os.remove(two.lib / "Chats" / "b.jpg")
+    assert drives.restore(two.s, str(mirror(two, "F") / "Chats" / "b.jpg")) == str(two.lib / "Chats" / "b.jpg")
+    assert read(two.lib / "Chats" / "b.jpg") == b"B" * 60
+    assert stats.collect(two.conn, two.s)["disk_backup"]

@@ -4,6 +4,8 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 
 ## Unreleased
 ### Added
+- One backup for all your drives: "Back up now" brings three things to each drive you chose for the originals: the originals that are missing there, a copy of your sorted folders just like on this PC, and all names, faces and dates. Care shows each drive with its last backup. A drive that is not connected or full is named and never stops the other one. Without such drives the backup works as before, and now also saves the names of people.
+- After sorting, the backup moves files to their new place on the drive, once their contents are compared, instead of copying them again.
 - "Is this the same person?" no longer asks about strangers, and compares only faces seen from the front. Side faces are not put into groups of strangers any more.
 - People are recognised more surely: besides the face, it counts how clear it is, who else was in the photos of that hour and day, and who is often together. Only faces it is almost certain about get a name, and that can be undone. Who is this? shows only groups that look like somebody you named, with the name to click; all others are under one quiet line.
 - Who is this? shows the whole photo: rest the mouse on a face to see it, or click for a large one with the name below and arrows through the other photos of that person.

@@ -183,6 +183,35 @@ def test_backup_job_and_care(site):
     assert care["undated"] == 1 and care["ops"][0]["kind"] == "backup" and care["backup"]["last"]
 
 
+def test_backup_to_two_drives(site, tmp_path, monkeypatch):
+    from photovault.ai import paths as ai_paths, store
+    from photovault.core import originals, phone
+    ask, app, conn, lib = site
+    on = lambda p: next((n for n in "EF" if str(p).lower().startswith(str(tmp_path / n).lower())), "PC")
+    monkeypatch.setattr(originals, "disk_of", on)
+    monkeypatch.setattr(originals, "plugged_in", lambda p: on(p) != "PC")
+    monkeypatch.setattr(originals, "volume_of", lambda p: os.stat(p) and "volume " + on(p))
+    monkeypatch.setattr(phone, "_roots", lambda: [str(tmp_path / n) for n in "EF" if (tmp_path / n).is_dir()])
+    s = config.Settings.load()
+    for n in "EF":
+        (tmp_path / n / "Mine").mkdir(parents=True)
+        phone.add_target(s, str(tmp_path / n / "Mine"))["name"] = "Drive " + n
+    s.save()
+    store.connect().close()
+    b = ask("/api/care")[1]["backup"]
+    assert b["ready"] and [(d["name"], d["ready"], d["last"]) for d in b["drives"]] == [("Drive E", True, None), ("Drive F", True, None)]
+    (tmp_path / "F").rename(tmp_path / "away")
+    ask("/api/backup", "POST", {})
+    r = _wait(app, ask)["result"]
+    assert r["status"] == "incomplete" and r["error_list"] == ["Drive F: It is not connected"] and r["copied"] == 4
+    assert (tmp_path / "E" / "Mine" / "_PhotoVault_Database" / ai_paths.AI_DB.name).exists()
+    b = ask("/api/care")[1]["backup"]
+    assert b["ready"] and [(d["ready"], bool(d["last"])) for d in b["drives"]] == [(True, True), (False, False)]
+    (tmp_path / "E").rename(tmp_path / "away too")
+    b = ask("/api/care")[1]["backup"]
+    assert not b["ready"] and b["message"] == "Connect one of the drives."
+
+
 def test_backup_asks_before_a_large_part_is_archived(site):
     ask, app, conn, lib = site
 

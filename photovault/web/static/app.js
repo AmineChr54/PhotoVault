@@ -595,10 +595,12 @@ const draw = {
     const row = (title, text, btn, warn) => h("div", {}, h("div", {}, h("b", {}, title), h("p", { class: warn ? "warn" : "" }, text)), btn);
     const run = (name, label, cls = "btn", off = false) => h("button", { class: cls, disabled: off, onclick: act(async () => { await api(name, {}); poll(); }) }, label);
     const problem = !b.ready ? b.message : b.layout ? b.layout : b.missing.length ? `Folder not found: ${b.missing.join(", ")}` : b.uncovered.length ? `Not in the backup yet: ${b.uncovered.join(", ")}` : "";
-    const last = b.last ? `Last backup ${new Date(b.last * 1000).toLocaleDateString("en", { day: "numeric", month: "long", year: "numeric" })}` : "Never backed up";
+    const last = x => x ? `Last backup ${new Date(x * 1000).toLocaleDateString("en", { day: "numeric", month: "long", year: "numeric" })}` : "Never backed up";
+    const disk = d => row(d.name + (d.path ? ` (${d.path.slice(0, 2)})` : ""), `${last(d.last)}. ${d.ready ? `Connected, ${gb(d.free)} free` : d.problem}`, d.ready ? icon("check") : null, !d.ready);
     main.replaceChildren(h("div", { class: "page narrow" }, h("div", { class: "rows" },
       row("Phone", "Get new photos onto this PC and your drives, then make room on the phone", h("button", { class: "main-btn", onclick: () => go("phone") }, "Open")),
-      row("Backup", `${last}${b.target ? `, to ${b.target}` : ""}${problem ? `. ${problem}` : ""}`, run("backup", "Back up now", "main-btn", !b.ready), problem),
+      b.drives.length ? row("Backup", `Your originals, your sorted folders, and all names, faces and dates. Each drive gets everything.${problem ? ` ${problem}` : ""}`, run("backup", "Back up now", "main-btn", !b.ready), !b.ready) :
+        row("Backup", `${last(b.last)}${b.target ? `, to ${b.target}` : ""}${problem ? `. ${problem}` : ""}`, run("backup", "Back up now", "main-btn", !b.ready), problem), ...b.drives.map(disk),
       row("Childhood photos", "Find pictures of old prints, say how old you were, and see them at the right time in Life", h("button", { class: "btn", onclick: () => go("childhood") }, "Open")),
       row("Tidy up", "Near-identical photos, screenshots, blurry pictures and more. You decide what goes.", h("button", { class: "btn", onclick: () => go("tidy") }, "See suggestions")),
       row("Lighter copies", "Save space on this PC. The full versions stay on your drives.", h("button", { class: "btn", onclick: () => go("light") }, "Open")),
@@ -612,6 +614,11 @@ const draw = {
 };
 const noPhotos = p => h("div", { class: "none" }, h("p", {}, "No photos from this time yet."), p.others?.length ? h("p", { class: "dim" }, `${count(p.others.length, "picture looks", "pictures look")} like a screenshot, a wallpaper or something from the web.`, view.period ? "" : " ", view.period ? "" : h("button", { class: "btn", onclick: () => go("periods", p.id) }, "Look at them")) : "", ...(p.childhood ? [h("p", { class: "dim" }, "Old prints and pictures your family sent you are often filed under a much later date."), h("button", { class: "main-btn", onclick: () => go("childhood") }, "Find childhood photos")] : []));
 const learned = r => `Learned from your answers. ${[r.named && `${count(r.named, "more face has", "more faces have")} a name`, r.forgotten && `${count(r.forgotten, "wrong looking one", "wrong looking ones")} taken out`].filter(Boolean).join(", ") || "Nothing new for now"}.`;
+function backedUp(r) {  // one line for each drive that did not get everything
+  const good = r.drives.filter(d => d.status === "ok").map(d => d.name), files = r.copied + r.updated + r.originals;
+  return [good.length ? `Backup finished on ${good.join(" and ")}${files ? `, ${count(files, "file", "files")} copied` : ", nothing new to copy"}` : "Backup not finished",
+    ...(r.status === "ok" ? [] : r.error_list.slice(0, r.drives.length + 1))].map(t => t.replace(/\.$/, "")).join(". ");
+}
 function askBackup(r) {  // a large part of the backup would go to its archive: only after a yes
   dialog.replaceChildren(h("h1", {}, "Is this right?"), ...r.ask.split("\n").map(t => h("p", {}, t)),
     h("div", { class: "end" }, h("button", { class: "btn", onclick: () => dialog.close() }, "Cancel"), h("button", { class: "main-btn", onclick: act(async () => { dialog.close(); await api("backup", { yes: r.yes }); poll(); }) }, "Yes, back up")));
@@ -700,7 +707,8 @@ function outcome(j) {
   if ("phone_clearable" in r) return `${count(r.phone_clearable, "file is", "files are")} safely stored`;
   if ("phone_cleared" in r) return `${count(r.phone_cleared, "file", "files")} moved to the phone's trash` + rest();
   if ("caught_up" in r) return `${count(r.caught_up, "original", "originals")} copied to the drives`;
-  if ("copied" in r) return r.status === "ok" ? `Backup finished: ${count(r.copied + r.updated, "file", "files")} copied${(r.notices || []).map(n => `. ${n}`).join("")}` : `Backup ${r.status}. ${(r.error_list || [])[0] || ""}`;
+  if (r.drives && "archived" in r) return backedUp(r);
+  if ("copied" in r) return r.status === "ok" ? `Backup finished: ${count(r.copied + r.updated, "file", "files")} copied${[...(r.notices || []), ...(r.uncovered || []).map(x => `Not in the backup: ${x}`)].map(n => `. ${n}`).join("")}` : `Backup ${r.status}. ${(r.error_list || [])[0] || ""}`;
   if ("lighter" in r) return `${count(r.lighter, "lighter copy", "lighter copies")} made, ${gb(r.before - r.after)} smaller` + (r.left ? `. ${count(r.left, "file was", "files were")} left as they are` : "") + (r.status.startsWith("stopped") ? `. ${r.status}` : "");
   if ("originals" in r) return `${count(r.originals, "file has", "files have")} a known original on a drive` + (r.unreadable ? `. ${count(r.unreadable, "file", "files")} on the drive could not be read` : "");
   if ("series" in r) return r.series || r.kinds ? "Suggestions are ready" : "Nothing to tidy up";

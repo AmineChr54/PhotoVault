@@ -359,16 +359,20 @@ def _own(settings) -> list:
     return [*settings.library_roots, settings.organized_root, settings.quarantine_dir]
 
 
-def target_problem(settings, folder) -> str:
-    """Why originals can't be kept in this folder, or an empty string."""
+def _folders(settings, volumes) -> list:
+    """The chosen folders on the drives that are connected, where the backup puts its files too (core/drives.py)."""
+    return [os.path.join(root, t["folder"]) for t in settings.phone_targets if (root := volumes.get(t["volume"]))]
+
+
+def target_problem(settings, folder, others=()) -> str:
+    """Why originals can't be kept in this folder, or an empty string. others: chosen folders on the same drive."""
     store = os.path.join(folder, STORE)
     if originals.inside(store, _own(settings)):
         return "This folder belongs to the library. Originals need a folder of their own"
-    if settings.backup_target.strip():
-        mirrors = [backup.dest_for(settings, s) for s in settings.backup_sources]
-        mirrors += [os.path.join(settings.backup_target, d) for d in (backup.ARCHIVE, backup.DB_DIR)]
-        if any(originals.inside(store, [m]) or originals.inside(m, [store]) for m in mirrors):
-            return "The backup puts its own files there. Choose the folder above it or another one"
+    mirrors, archives = backup.places(settings, others)
+    mirrors += [*archives, *(os.path.join(os.path.dirname(a), backup.DB_DIR) for a in archives)]
+    if any(originals.inside(store, [m]) or originals.inside(m, [store]) for m in mirrors):
+        return "The backup puts its own files there. Choose the folder above it or another one"
     if not _external(_existing(folder), _home_disks(settings)):
         return "This folder is not certain to be on an external disk"
     return ""
@@ -377,6 +381,11 @@ def target_problem(settings, folder) -> str:
 def _label(root) -> str:
     name = ctypes.create_unicode_buffer(261)
     return name.value if ctypes.windll.kernel32.GetVolumeInformationW(root, name, 261, None, None, None, None, 0) else ""
+
+
+def _others(settings, target, root) -> list:
+    return [os.path.join(root, t["folder"]) for t in settings.phone_targets
+            if t["volume"] == target["volume"] and os.path.normcase(t["folder"]) != os.path.normcase(target["folder"])]
 
 
 def add_target(settings, folder) -> dict:
@@ -388,11 +397,11 @@ def add_target(settings, folder) -> dict:
     root = _volumes().get(volume)
     if not root or not originals.inside(folder, [root]):
         raise ValueError("This drive can't be recognised for certain")
-    problem = target_problem(settings, folder)
-    if problem:
-        raise ValueError(problem)
     rel = os.path.relpath(folder, root)
     new = {"volume": volume, "folder": "" if rel == "." else rel, "name": _label(root)}
+    problem = target_problem(settings, folder, _others(settings, new, root))
+    if problem:
+        raise ValueError(problem)
     for t in settings.phone_targets:
         if t["volume"] == volume and os.path.normcase(t["folder"]) == os.path.normcase(new["folder"]):
             return t
@@ -414,7 +423,7 @@ def targets(settings, volumes=None) -> list:
             t.update(state="twice", problem="Two connected drives can't be told apart. Unplug one of them")
         elif root:
             path = os.path.join(root, t["folder"])
-            problem = target_problem(settings, path)
+            problem = target_problem(settings, path, _others(settings, t, root))
             if problem:
                 t.update(state="refused", problem=problem)
             else:
@@ -1105,35 +1114,47 @@ def _sources(conn, settings, volumes, row, goal) -> list:
 def catch_up(conn, settings, progress=_noop, cancel=None) -> dict:
     """Bring originals of imported files to every connected drive that does not have them: from the library, if it has the file in
     full, or from another connected drive. The library is not changed; core/lighten.py can make its files lighter afterwards.
-    Returns {"status", "files", "bytes", "drives": as in run(), "nowhere": files of which no full copy can be reached now}."""
+    Returns {"status", "files", "bytes", "drives": as in run(), "nowhere": files of which no full copy can be reached now,
+    "needed": those of them the library still has as a lighter copy}."""
     lighten._ready(conn)
     volumes = _volumes(conn)
     goals = _goals(settings, volumes)
-    out = {"status": "ok", "files": 0, "bytes": 0, "drives": [], "nowhere": 0}
+    out = {"status": "ok", "files": 0, "bytes": 0, "drives": [], "nowhere": 0, "needed": 0}
     todo = []
+    mirrors, archives = backup.places(settings, _folders(settings, volumes))
+    in_mirror, in_archive = originals.within(mirrors), originals.within(archives)
+
+    def counts(path, row) -> bool:
+        """Not what the backup will put into its archive, or has there already."""
+        st = stat_of(path)
+        return bool(st) and st.st_size == row["size"] and not in_archive(path) and \
+            (not in_mirror(path) or bool(_in_library(conn, row["size"], row["hash"])))
     try:
         for g in goals:
             for row in conn.execute("SELECT * FROM phone_files WHERE state='done' GROUP BY size, hash ORDER BY mtime, id").fetchall():
                 _check(cancel)
-                have = [stat_of(r[0]) for r in conn.execute("SELECT path FROM originals WHERE volume=? AND size=? AND hash=?",
-                                                            (g["volume"], row["size"], row["hash"]))]
-                if not any(st and st.st_size == row["size"] for st in have):
+                have = conn.execute("SELECT path FROM originals WHERE volume=? AND size=? AND hash=?",
+                                    (g["volume"], row["size"], row["hash"])).fetchall()
+                if not any(counts(r[0], row) for r in have):
                     todo.append((g, row))
-        meter, lost = _Meter(progress, sum(r["size"] for _, r in todo)), set()
+        meter, lost, needed = _Meter(progress, sum(r["size"] for _, r in todo)), set(), set()
         for i, (g, row) in enumerate(todo, 1):
             _check(cancel)
             meter.show(f"Bringing originals to the drives {i:,}/{len(todo):,}")
             sources = _sources(conn, settings, volumes, row, g)
             if not sources:
                 lost.add(row["id"])
+                if _in_library(conn, row["size"], row["hash"]):
+                    needed.add(row["id"])
+            skip = archives if _in_library(conn, row["size"], row["hash"]) else [*archives, *mirrors]
             for src in sources:
                 before = g["problem"]
-                if _to_drive(conn, settings, g, row, src, cancel, meter.add):
+                if _to_drive(conn, settings, g, row, src, cancel, meter.add, skip):
                     g["problem"] = before if before in (GONE, FULL) else ""
                     out["files"] += 1
                     out["bytes"] += row["size"]
                     break
-        out["nowhere"] = len(lost)
+        out["nowhere"], out["needed"] = len(lost), len(needed)
     except InterruptedError:
         out["status"] = "cancelled"
     finally:
@@ -1147,13 +1168,11 @@ def catch_up(conn, settings, progress=_noop, cancel=None) -> dict:
 # ---------- free space on the phone ----------
 def _on_disks(conn, settings, row, volumes, home, disk=_external) -> tuple:
     """({physical disk: [paths that should have the original]}, how many drives that are not connected should have it)"""
-    found, mirrors, archive = {}, [], []
-    if settings.backup_target.strip():
-        mirrors = [backup.dest_for(settings, s) for s in settings.backup_sources]
-        archive = [os.path.join(settings.backup_target, backup.ARCHIVE)]
+    found = {}
+    in_mirror, in_archive = map(originals.within, backup.places(settings, _folders(settings, volumes)))
     for p in originals.candidates(conn, settings, row["size"], row["hash"]):
         # The archive gets emptied, and what the library does not have any more goes there with the next backup
-        if originals.inside(p, archive) or originals.inside(p, mirrors) and not _in_library(conn, row["size"], row["hash"]):
+        if in_archive(p) or in_mirror(p) and not _in_library(conn, row["size"], row["hash"]):
             continue
         st = stat_of(p)
         d = disk(p, home) if st and st.st_size == row["size"] else None

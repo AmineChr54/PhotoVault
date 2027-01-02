@@ -7,7 +7,8 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QFileDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget, QSplitter, QTextEdit,
                                QVBoxLayout, QWidget, QAbstractItemView)
 
-from ..core import backup, config, importer, lighten, organize, scanner
+from ..ai import paths as ai_paths
+from ..core import backup, config, drives, importer, lighten, organize, scanner
 from .common import (BAD, GOOD, WARN, button, confirm, fill_table, header, hrow, human, info, make_table,
                      panel, section_title)
 from .pages_a import Page
@@ -249,6 +250,7 @@ class BackupPage(Page):
         tb.clicked.connect(self.browse_target)
         self.target.editingFinished.connect(self.save_target)
         pl.addLayout(hrow(QLabel("Backup to:"), self.target, tb, stretch=False))
+        self.single = [self.sources, add, rem, self.target, tb]  # not used while drives are chosen for the originals
         self.status = QLabel("")
         pl.addWidget(self.status)
         lay.addWidget(p)
@@ -287,11 +289,21 @@ class BackupPage(Page):
         self.sources.clear()
         self.sources.addItems(s.backup_sources)
         self.target.setText(s.backup_target)
+        for w in self.single:
+            w.setVisible(not s.phone_targets)
         self.refresh_status()
         self.refresh_history()
 
     def refresh_status(self):
         s = self.ctx.settings
+        if s.phone_targets:
+            self.status.setText("<br>".join(
+                [f"Backs up the sorted library {s.organized_root}, the originals, and all names and dates to:"] +
+                [f"<span style='color:{GOOD if d['ready'] else BAD}'>● {d['name']}</span> - " +
+                 (f"{d['path']}, {human(d['free'])} free" if d["ready"] else d["problem"]) for d in drives.state(self.ctx.conn, s)] +
+                [f"<span style='color:{WARN}'>Not in this backup: {n:,} files in {folder}</span>"
+                 for folder, n in drives.uncovered(self.ctx.conn, s)]))
+            return
         ok, msg = backup.target_ready(s)
         missing = [x for x in s.backup_sources if not os.path.isdir(x)]
         parts = []
@@ -323,6 +335,8 @@ class BackupPage(Page):
 
     def _save(self):
         s = self.ctx.settings
+        if s.phone_targets:
+            return
         s.backup_sources = [self.sources.item(i).text() for i in range(self.sources.count())]
         s.backup_target = self.target.text().strip()
         s.save()
@@ -355,16 +369,16 @@ class BackupPage(Page):
             per = "".join(f"<br>• {s['src']} → {s['dst']}: {len(s['new']):,} new, {len(s['changed']):,} changed, "
                           f"{len(s['removed']):,} to archive" for s in p["sources"])
             big_result(self.result, f"Next backup: {p['new']:,} new files, {p['changed']:,} changed, {p['removed']:,} "
-                                    f"moved to the archive · {human(p['bytes'])} to copy.{per}",
+                                    f"moved to the archive, {p['moved']:,} moved · {human(p['bytes'])} to copy.{per}",
                        WARN if p["new"] + p["changed"] + p["removed"] or p["problems"] else GOOD)
             self.result.setTextFormat(Qt.RichText)
             self._show_details(p["problems"] + p["notices"] + ([backup.question(p["ask"])] if p["ask"] else []))
 
-        ok, msg = backup.target_ready(self.ctx.settings)
+        ok, msg = drives.ready(self.ctx.settings)
         if not ok:
             info(self, "Backup", msg)
             return
-        self.run("Comparing with backup", lambda conn, prog, cancel: backup.plan(self.ctx.settings, prog, cancel, conn), done)
+        self.run("Comparing with backup", lambda conn, prog, cancel: drives.plan(self.ctx.settings, prog, cancel, conn), done)
 
     def _show_details(self, lines):
         self.details.setPlainText("\n".join(lines))
@@ -372,7 +386,7 @@ class BackupPage(Page):
 
     def backup_now(self, yes=None):
         self._save()
-        ok, msg = backup.target_ready(self.ctx.settings)
+        ok, msg = drives.ready(self.ctx.settings)
         if not ok:
             info(self, "Backup", msg)
             return
@@ -393,7 +407,7 @@ class BackupPage(Page):
             self.refresh_history()
             self.refresh_status()
 
-        self.run("Backing up", lambda conn, prog, cancel: backup.run(conn, self.ctx.settings, prog, cancel, yes), done)
+        self.run("Backing up", lambda conn, prog, cancel: drives.run(conn, self.ctx.settings, prog, cancel, yes, [str(ai_paths.AI_DB)]), done)
 
     def verify(self, full):
         self._save()
@@ -417,10 +431,11 @@ class BackupPage(Page):
                                                     ["DIFFERENT: " + x for x in v["different"][:300]]))
                 self.details.show()
 
-        self.run("Verifying backup", lambda conn, prog, cancel: backup.verify(self.ctx.settings, full, prog, cancel, conn), done)
+        self.run("Verifying backup", lambda conn, prog, cancel: drives.verify(self.ctx.settings, full, prog, cancel, conn), done)
 
     def restore(self, folder):
-        start = self.ctx.settings.backup_target
+        s = self.ctx.settings
+        start = next((d["path"] for d in drives.state(self.ctx.conn, s) if d["ready"]), s.backup_target)
         if folder:
             path = QFileDialog.getExistingDirectory(self, "Folder to restore from the backup", start)
         else:
@@ -430,7 +445,7 @@ class BackupPage(Page):
         settings = self.ctx.settings
 
         def fn(conn, prog, cancel):  # as a job, so it never overlaps a backup
-            dst = backup.restore(settings, os.path.normpath(path))
+            dst = drives.restore(settings, os.path.normpath(path))
             scanner.index_paths([dst] if os.path.isfile(dst) else
                                 [os.path.join(dp, f) for dp, _, fs in os.walk(dst) for f in fs], settings, conn)
             conn.commit()

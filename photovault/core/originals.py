@@ -123,9 +123,14 @@ def same(path, drive, cancel=None) -> bool:
     return True
 
 
+def within(folders):
+    """inside() for many paths: the folders are only looked up once."""
+    tops = tuple(os.path.normcase(os.path.realpath(f)).rstrip("\\/") + os.sep for f in folders if f)
+    return lambda path: bool(tops) and (os.path.normcase(os.path.realpath(path)) + os.sep).startswith(tops)
+
+
 def inside(path, folders) -> bool:
-    p = os.path.normcase(os.path.realpath(path)) + os.sep
-    return any(p.startswith(os.path.normcase(os.path.realpath(f)).rstrip("\\/") + os.sep) for f in folders if f)
+    return within(folders)(path)
 
 
 # ---------- the marker in a lighter file ----------

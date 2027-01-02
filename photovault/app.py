@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QApplication, QMessageBox, QHBoxLayout, QLabel, Q
                                QPushButton, QStackedWidget, QStatusBar, QVBoxLayout, QWidget)
 
 from . import __version__
-from .core import config, db, quarantine, scanner, updater
+from .core import config, db, phone, quarantine, scanner, updater
 from .ui import theme
 from .ui.common import Tasks, ThumbCache, apply_theme
 from .ui.nav import ICON_ROLE, NavDelegate
@@ -271,7 +271,7 @@ class MainWindow(QMainWindow):
         from .ai import paths as ai_paths
         s = self.ctx.settings
         return [str(config.APP_DIR), str(ai_paths.DATA), *s.library_roots, s.organized_root, s.quarantine_dir,
-                *s.backup_sources, s.backup_target]
+                *s.backup_sources, s.backup_target, *(t["path"] for t in phone.targets(s) if t["path"])]
 
     def _apply_update(self, new, inst):
         try:

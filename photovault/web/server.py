@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, urlsplit
 from PIL import Image
 
 from .. import __version__
-from ..core import (backup, bestshot, config, db, edits, export, feedback, joblock, junk, lighten, marks, periods, phone, places,
+from ..core import (backup, bestshot, config, db, drives, edits, export, feedback, joblock, junk, lighten, marks, periods, phone, places,
                     quarantine, scanner, wall)
 from ..ai import paths as ai_paths
 from ..ai import byhand, childhood, circles, family, learn, moved, people, pets, sides, store
@@ -455,14 +455,25 @@ class App:
         """A spoken caption as text. The page puts it into the caption field."""
         return {"text": speech.text_of(base64.b64decode(b["voice"], validate=True))}
 
-    def care(self, _q):
+    def _backup_state(self):
         s, c = self.settings, self.conn
-        ok, msg = backup.target_ready(s)
-        one = lambda sql: c.execute(sql).fetchone()[0]
         last = db.get_meta(c, "last_backup")
+        out = {"target": s.backup_target, "last": float(last) if last else None, "drives": [], "layout": "", "uncovered": []}
+        if not s.phone_targets:
+            ok, msg = backup.target_ready(s)
+            return {**out, "ready": ok, "message": msg, "missing": backup.missing_sources(s), "layout": backup.layout_problem(s) if ok else "",
+                    "uncovered": backup.uncovered_roots(s)}
+        there, disks = os.path.isdir(s.organized_root), drives.state(c, s)
+        ok = there and any(d["ready"] for d in disks)
+        return {**out, "target": "", "drives": disks, "ready": ok, "missing": [] if there else [s.organized_root],
+                "message": "" if ok else "Connect one of the drives." if there else f"Folder not found: {s.organized_root}",
+                "uncovered": [f"{n:,} {'file' if n == 1 else 'files'} in {folder}" for folder, n in drives.uncovered(c, s)]}
+
+    def care(self, _q):
+        c = self.conn
+        one = lambda sql: c.execute(sql).fetchone()[0]
         return {
-            "backup": {"ready": ok, "message": msg, "target": s.backup_target, "last": float(last) if last else None,
-                       "missing": backup.missing_sources(s), "layout": backup.layout_problem(s) if ok else "", "uncovered": backup.uncovered_roots(s)},
+            "backup": self._backup_state(),
             "files": one("SELECT COUNT(*) FROM files WHERE kind IN ('image','video')"),
             "undated": one("SELECT COUNT(*) FROM files WHERE kind IN ('image','video') AND (date_src IS NULL OR date_src='mtime')"),
             "quarantine": one("SELECT COUNT(*) FROM quarantine WHERE state='in'"),
@@ -1020,7 +1031,7 @@ class App:
     def backup(self, b):
         """If a large part would go to the archive, the result only has a question. The page asks it and sends `yes` back."""
         yes = b.get("yes") if isinstance(b.get("yes"), dict) else None
-        return self._start("Backing up", lambda c, p, x: backup.run(c, self.settings, p, x, yes))
+        return self._start("Backing up", lambda c, p, x: drives.run(c, self.settings, p, x, yes, [str(ai_paths.AI_DB)]))
 
     # ----- phone
     def phone(self, _q):
