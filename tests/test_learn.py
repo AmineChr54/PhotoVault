@@ -66,6 +66,14 @@ def test_it_learns_who_is_who(world):
     assert (again["named"], again["forgotten"]) == (0, 0)  # the same answers, the same result
 
 
+def test_a_newer_way_of_learning_starts_over(world):
+    c = world.conn
+    assert learn.behind(c) == learn.named_by_hand(c) >= 20 and learn.learn(c) and learn.behind(c) == 0
+    with c:
+        c.execute("UPDATE meta SET value=json_set(value, '$.version', 0) WHERE key='learned'")
+    assert learn.behind(c) == learn.named_by_hand(c)  # the page learns again by itself from 20 on
+
+
 def test_named_by_hand_is_never_changed(world):
     odd = world.face(world.look(1), world.ids[0], 1)  # looks like somebody else, but the user said so
     hidden = world.face(world.look(2), world.ids[2], 1)

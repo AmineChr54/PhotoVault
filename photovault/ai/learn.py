@@ -130,6 +130,13 @@ def named_by_hand(conn) -> int:
                         "+ (SELECT COUNT(*) FROM not_person WHERE person_id>0)").fetchone()[0]
 
 
+def behind(conn) -> int:
+    """How much was said since it learned last. Everything, if that was an older way of learning."""
+    from . import sure
+    how = state(conn)
+    return named_by_hand(conn) - (how.get("faces", 0) if how.get("version") == sure.VERSION else 0)
+
+
 def learn(conn, write=None) -> dict | None:
     """Learn from everything said so far and look at all other faces again. What was named by hand is never changed.
     Returns {"named": faces that got a name or another one, "forgotten": that lost a wrong looking one, "questions", "same",

@@ -514,7 +514,7 @@ class App:
                 "scanned": c.execute("SELECT COUNT(*) FROM seen").fetchone()[0],
                 "questions": learn.count(c, None, have), "same": len(learn.same(c, 50)), "found": learn.state(c).get("found"),
                 "sides": 0 if show == 1 else len(sides.waiting(c, have)),
-                "behind": learn.named_by_hand(c) - learn.state(c).get("faces", 0),
+                "behind": learn.behind(c),
                 "faces": c.execute("SELECT COUNT(*) FROM face WHERE rejected=0").fetchone()[0]}
 
     def person(self, q):
