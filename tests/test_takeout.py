@@ -177,6 +177,7 @@ def test_trash_is_left_out(env):
     assert env.imp()["copied"] == 2
     r = env.check()
     assert r["safe"] and r["trash"]["files"] == 3 and len(r["trash"]["missing"]) == 2  # d is safe anyway
+    assert r["warnings"] == ["2 files from Google's trash are only in these zips"]
 
 
 def test_trash_counts_only_from_the_own_json(env):
@@ -374,7 +375,7 @@ def test_an_unfinished_import_is_not_safe(env, monkeypatch):
     def broken(conn, m, *a):
         if m.name == "a.jpg":
             raise OverflowError("odd")
-        real(conn, m, *a)
+        return real(conn, m, *a)
     monkeypatch.setattr(takeout, "_complete", broken)
     r = env.imp()
     assert (r["status"], r["copied"], len(r["skipped"])) == ("ok", 1, 1) and env.tidy()
@@ -416,7 +417,8 @@ def test_favourites(env):
     r = env.imp()
     assert r["favorites"] == 3 and stars(env) == ["full.jpg", "light.jpg", "mine.jpg", "new.jpg", "plain.jpg"]  # none was taken away
     c = env.check()
-    assert c["safe"] and not c["warnings"] and env.imp()["favorites"] == 0
+    assert c["safe"] and env.imp()["favorites"] == 0 and c["notes"] == {"files": 6, "descriptions": 4, "people": 4}
+    assert c["warnings"] == ["4 descriptions and 4 names of people are only in these zips. Save the notes first"]
     gone = [r["id"] for r in env.library().values() if r["name"] in ("full.jpg", "light.jpg", "new.jpg", "mine.jpg")]
     marks.mark(env.conn, gone, favorite=False)
     assert env.imp()["favorites"] == 0 and stars(env) == ["plain.jpg"]
@@ -441,6 +443,135 @@ def test_trashed_and_borrowed_favourites(env):
     env.zip(("a.jpg", env.shot()), ("a.jpg" + SIDE, note(favorited=True, trashed=True)), ("b.heic", os.urandom(999)),
             ("b.heic" + SIDE, note("b.heic", favorited=True)), ("b.mov", os.urandom(998)), ("b-edited.jpg", env.shot()))
     assert env.plan()["favorites"] == 2 and env.imp()["favorites"] == 2 and stars(env) == ["b-edited.jpg", "b.heic"]
+
+
+# ---------- dates and places of photos that are here ----------
+TOKYO = (35.68, 139.69)
+
+
+def facts(env):
+    return {r["name"]: (r["date_taken"], r["date_src"], (places.place(env.conn, r["id"]) or {}).get("country")) for r in env.library().values()}
+
+
+def test_known_photos_get_date_and_place(env):
+    when = "2019-06-08 22:20:00" if takeout._zones() else local(TAKEN)
+    names = ("full.jpg", "light.jpg", "camera.jpg", "IMG_20180102_030405.jpg", "user.jpg", "rough.jpg", "upload.jpg", "here.jpg")
+    data = {n: env.shot(date="2026:05:10 14:00:00" if n == "camera.jpg" else None, gps=n == "here.jpg") for n in names}
+    for n, d in data.items():
+        env.mine(n, d, on="EF")
+        os.utime(env.lib / n, (TAKEN + 9 * 86400 + len(n), TAKEN + 9 * 86400 + len(n)))
+    scanner.scan(env.s, conn=env.conn)
+    ids = {r["name"]: r["id"] for r in env.library().values()}
+    op = lighten.run(env.conn, env.s, ids=[ids["light.jpg"]])["op"]
+    marks.set_date(env.conn, [ids["user.jpg"]], "2001-02-03 04:05:06")
+    marks.set_date(env.conn, [ids["rough.jpg"]], "2002-02-02", rough=True)
+    places.update(env.conn)
+    before = facts(env)
+    env.zip(*(x for n, d in data.items() for x in ((n, d), (n + SIDE, note(n, at=TOKYO, creationTime={
+        "timestamp": str(TAKEN + (3 if n == "upload.jpg" else 9999))})))))
+    p = env.plan()
+    assert (p["known"]["files"], p["dates"], p["places"]) == (8, 3, 7) and facts(env) == before
+    assert sorted(w[:27] for w in env.check()["warnings"]) == ["3 photos in the library hav", "7 photos in the library hav"]
+    r = env.imp()
+    assert (r["copied"], r["dates"], r["places"]) == (0, 3, 7)
+    now = facts(env)
+    assert now["full.jpg"] == now["light.jpg"] == (when, "manual", "Japan") and now["here.jpg"][1:] == ("manual", "Portugal")
+    for n in names[2:7]:
+        assert now[n] == (*before[n][:2], "Japan")
+    c = env.check()
+    assert c["safe"] and not c["warnings"]
+    r = env.imp()
+    assert (r["dates"], r["places"]) == (0, 0) and facts(env) == now
+    lighten.undo(env.conn, env.s, op)
+    assert facts(env) == now  # also for the original, when it is back
+    # what the user does later stays, also when the library has no date again
+    scanner.original_dates(env.conn, [ids["full.jpg"]], env.s)
+    marks.set_date(env.conn, [ids["light.jpg"]], "2003-03-03 03:03:03")
+    last = facts(env)
+    assert last["full.jpg"][1] == "mtime" and env.imp()["dates"] == 0 and facts(env) == last
+
+
+def test_new_ones_are_told_once_too(env):
+    env.zip(("a.jpg", env.shot(date=None)), ("a.jpg" + SIDE, note(at=TOKYO)))
+    r = env.imp()
+    assert (r["dates"], r["places"]) == (1, 1)
+    scanner.original_dates(env.conn, [r["id"] for r in env.library().values()], env.s)
+    last = facts(env)
+    r = env.imp()
+    assert (r["dates"], r["places"]) == (0, 0) and facts(env) == last and last["a.jpg"][1] == "mtime"
+
+
+def test_the_time_of_the_upload_is_no_date(env):
+    def one(**kw):
+        return takeout._Note("x", note(**kw))
+    assert one(creationTime={"timestamp": str(TAKEN)}).taken is None and one(creationTime={"timestamp": str(TAKEN + 5)}).taken is None
+    assert one(creationTime={"timestamp": str(TAKEN + 6)}).taken == one(creationTime={"timestamp": "x"}).taken == one().taken == TAKEN
+    env.zip(("a.jpg", env.shot(date=None)), ("a.jpg" + SIDE, note(creationTime={"timestamp": str(TAKEN)})))
+    r = env.imp()
+    row = next(iter(env.library().values()))
+    assert (r["copied"], r["dates"], row["date_src"]) == (1, 0, "mtime") and list(env.kept("E")) == ["No date/a.jpg"]
+
+
+def test_one_that_cant_be_told_apart_gets_nothing(env, monkeypatch):
+    monkeypatch.setattr(takeout, "BATCH", 2)
+    a, c, d = (env.shot(date=None) for _ in range(3))
+    for n, x in (("a.jpg", a), ("b.jpg", a[:-1] + bytes([a[-1] ^ 1])), ("c.jpg", c), ("d.jpg", d)):
+        env.mine(n, x)
+        os.utime(env.lib / n, (TAKEN, TAKEN))
+    scanner.scan(env.s, conn=env.conn)
+    env.zip(*(x for n, y in (("a.jpg", a), ("c.jpg", c), ("d.jpg", d)) for x in ((n, y), (n + SIDE, note(n)))))
+    assert env.imp()["dates"] == 2 and [n for n, x in sorted(facts(env).items()) if x[1] == "manual"] == ["c.jpg", "d.jpg"]
+    assert any(w.startswith("1 photos in the library have no date") for w in env.check()["warnings"])
+
+
+def test_moved_by_hand_in_between(env, monkeypatch):
+    """The index forgets the content of a file that was moved by hand. It still is the same photo."""
+    p = png()
+    env.zip(("s.png", p), ("s.png" + SIDE, note("s.png", favorited=True)))
+    real = takeout._complete
+
+    def cut(*a):
+        raise OSError(5, "cut off")
+    monkeypatch.setattr(takeout, "_complete", cut)
+    assert env.imp()["skipped"]
+    monkeypatch.setattr(takeout, "_complete", real)
+    scanner.scan(env.s, conn=env.conn)
+    (env.lib / "Mine").mkdir()
+    shutil.move(next(iter(env.library().values()))["path"], env.lib / "Mine" / "s.png")
+    scanner.scan(env.s, conn=env.conn)
+    r = env.imp()
+    assert (r["copied"], r["favorites"], r["dates"], len(env.library()), stars(env)) == (1, 1, 1, 1, ["s.png"]) and env.check()["safe"]
+
+
+# ---------- the notes ----------
+def test_save_notes(env, monkeypatch):
+    album = "Takeout/Google Photos/Trip/metadata.json"
+    a = env.zip(("a.jpg", env.shot()), ("a.jpg" + SIDE, note(description="Sea")), (album, {"title": "Trip"}))
+    b = env.zip((album, {"title": "Trip", "more": 1}), ("print-subscriptions.json", b"[]"), name="takeout-002.zip")
+    copy = env.tmp / "E" / "copy.zip"
+    shutil.copy(a, copy)
+    zips, goals = [str(a), str(b), str(copy)], [str(env.tmp / d / "Mine") for d in "EF"]
+    before = read(a), read(b)
+    r = takeout.save_notes(env.s, zips, goals)
+    assert r["ok"] and r["files"] == 4 and len(r["saved"]) == 2 and not r["failed"] and (read(a), read(b)) == before
+    for x in r["saved"]:
+        with zipfile.ZipFile(x["path"]) as z:
+            assert sorted(z.namelist()) == sorted([f"takeout-001/{YEAR}/a.jpg{SIDE}", "takeout-001/" + album, "takeout-002/" + album,
+                                                   f"takeout-002/{YEAR}/print-subscriptions.json"])
+            assert json.loads(z.read("takeout-002/" + album))["more"] == 1 and json.loads(z.read(f"takeout-001/{YEAR}/a.jpg{SIDE}"))["description"] == "Sea"
+    first = [read(x["path"]) for x in r["saved"]]
+    again = takeout.save_notes(env.s, zips, goals)
+    assert again["ok"] and not {x["path"] for x in again["saved"]} & {x["path"] for x in r["saved"]} and [read(x["path"]) for x in r["saved"]] == first
+    r = takeout.save_notes(env.s, zips, [str(env.tmp / "gone"), str(env.lib), goals[0]])
+    assert not r["ok"] and len(r["failed"]) == 2 and len(r["saved"]) == 1
+    real, n = phone._read, len(env.stored("F"))
+    monkeypatch.setattr(phone, "_read", lambda *x: ("0" * 64, "0"))  # the drive gives back something else
+    r = takeout.save_notes(env.s, zips, goals[1:])
+    assert not r["ok"] and not r["saved"] and len(env.stored("F")) == n
+    monkeypatch.setattr(phone, "_read", real)
+    damage(a, "a.jpg" + SIDE)
+    r = takeout.save_notes(env.s, [str(a)], goals)
+    assert not r["ok"] and len(r["damaged"]) == 1 and len(r["saved"]) == 2
 
 
 # ---------- names ----------
@@ -537,6 +668,9 @@ def test_which_zips_it_speaks_for(env):
     env.zip(("b.jpg", env.shot()), ("gone.jpg" + SIDE, note("gone.jpg")), name="takeout-20270101T000000Z-1-004.zip")
     env.zip(("c.jpg", env.shot()), name="takeout-20270101T000000Z-1-003.zip")
     env.zips.pop()
+    copy = env.tmp / "E" / "the same.zip"
+    shutil.copy(env.zips[0], copy)
+    env.zips.append(str(copy))
     env.imp()
     c = env.check()
     assert c["safe"] and c["zips"] == ["takeout-20270101T000000Z-1-001.zip", "takeout-20270101T000000Z-1-004.zip"]
@@ -559,7 +693,7 @@ def test_other_files_are_named(env):
     assert [x["size"] for x in env.plan()["other"]] == [2]
     env.imp()
     c = env.check()
-    assert not c["safe"] and [os.path.basename(x["name"]) for x in c["missing"]] == ["song.mp3"] and c["notes"] == 1
+    assert not c["safe"] and [os.path.basename(x["name"]) for x in c["missing"]] == ["song.mp3"] and c["notes"] == {"files": 1, "descriptions": 0, "people": 0}
 
 
 def test_what_google_adds_is_no_photo(env):
@@ -751,6 +885,27 @@ def test_check_looks_again_at_the_end(env, monkeypatch):
     assert not c["safe"] and (len(c["missing"]), len(c["proved"])) == (1, 1)
 
 
+def test_backup_counts_while_the_library_has_the_photo(env, monkeypatch):
+    a = env.shot()
+    env.s.backup_target, env.s.backup_sources = str(env.tmp / "F" / "Backup"), [str(env.lib)]
+    p = pathlib.Path(backup.dest_for(env.s, str(env.lib)), "a.jpg")
+    p.parent.mkdir(parents=True)
+    p.write_bytes(a)
+    env.mine("a.jpg", a, on="E")
+    lighten.index_originals(env.conn, str(env.tmp / "F"))
+    env.zip(("a.jpg", a))
+    assert env.check()["safe"]  # also if nobody had read the one in the library yet
+    real = takeout._prove
+
+    def prove(*x):
+        r = real(*x)
+        os.remove(env.lib / "a.jpg")
+        return r
+    monkeypatch.setattr(takeout, "_prove", prove)
+    c = env.check()
+    assert not c["safe"] and c["missing"][0]["why"] == "a copy on a drive went away while the others were checked"
+
+
 def test_backup_archive_does_not_count(env):
     a = env.shot()
     env.s.backup_target = str(env.tmp / "F" / "Backup")
@@ -808,12 +963,13 @@ def test_the_user_goes_first(env, monkeypatch):
     first, out, real = threading.Event(), {}, takeout._complete
 
     def slow(*a):
-        real(*a)
+        told = real(*a)
         first.set()
         for _ in range(200):  # until the user waits
             if joblock.wanted():
                 break
             threading.Event().wait(.02)
+        return told
     monkeypatch.setattr(takeout, "_complete", slow)
 
     def job():

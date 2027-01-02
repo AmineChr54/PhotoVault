@@ -8,6 +8,7 @@ Each file is unpacked alone into the staging folder, so there is never a whole e
 'takeout') says `copying` until everything about it is done, so the next run goes on with it after a stop or a crash.
 
 Names in a zip are not trusted: only the cleaned file name is used, the folder is the year the photo was taken."""
+import collections
 import contextlib
 import functools
 import hashlib
@@ -15,6 +16,7 @@ import io
 import json
 import os
 import re
+import shutil
 import sqlite3
 import struct
 import time
@@ -23,14 +25,19 @@ import zipfile
 import zoneinfo
 from datetime import datetime, timedelta, timezone
 
-from . import backup, config, dates, db, hashing, joblock, lighten, marks, originals, phone, places
+from . import backup, config, dates, db, hashing, joblock, journal, lighten, marks, originals, phone, places
+from .edits import _patient
 from .lighten import RESERVE, _check, _full, _noop, _Skip, _Stop
 from .originals import stat_of
 
 PHONE, MODEL = "takeout", "Google Photos"  # in phone_files; MODEL is also the folder on the drives and in the Inbox
 NEED = 2  # external disks that must have a file before check() calls it safe
 HEAD = 256 << 10  # enough of a photo for its camera data
+BATCH = 500  # photos that get their date or place in one commit
 IN_MEMORY = 512 << 20  # larger files are never looked for inside another one
+# Seconds between "taken" and the upload in which "taken" says nothing. Not more: a phone uploads many photos within a minute, and
+# where the camera's own date is known, Google's was right for nearly all of those
+UPLOAD = 5
 OLDEST = 315_700_000  # January 1980: exFAT can't store an earlier file time
 MOTION = re.compile(r"\.mp(~\d+)?", re.I)  # the video of a motion photo, which Google puts next to it a second time
 SIDE = ".supplemental-metadata"
@@ -42,6 +49,8 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS takeout (zip TEXT NOT NULL, at INTEGER NO
             sha256 TEXT, inside INTEGER, PRIMARY KEY (zip, at))"""
 # Favourites that were passed on once, by content. If the user takes one away later, that counts
 FAVORITES = "CREATE TABLE IF NOT EXISTS takeout_favorites (size INTEGER NOT NULL, hash TEXT NOT NULL, PRIMARY KEY (size, hash))"
+TOLD = """CREATE TABLE IF NOT EXISTS takeout_told (size INTEGER NOT NULL, hash TEXT NOT NULL, what TEXT NOT NULL,
+          PRIMARY KEY (size, hash, what))"""  # the same for its date and its place
 # What Google adds and nobody misses. Everything else that is no photo is named as unknown
 EXTRAS = {"archive_browser.html", "print-subscriptions.json", "shared_album_comments.json", "user-generated-memory-titles.json"}
 ALBUM = re.compile(r"metadata(\(\d+\))?\.json", re.I)
@@ -106,12 +115,18 @@ class _Note:
         self.trashed, self.taken, self.at = d.get("trashed") is True, None, None
         self.favorite, self.text, self.people = d.get("favorited") is True, bool(d.get("description")), bool(d.get("people"))
         self.kind, self.used, self.odd = None, False, False
+        self.created = self.time = None
+        with contextlib.suppress(KeyError, TypeError, ValueError, OverflowError):
+            self.created = int(d["creationTime"]["timestamp"])  # when it was uploaded
         try:
             self.taken = int(d["photoTakenTime"]["timestamp"]) or None  # 0: not known
         except (KeyError, TypeError, ValueError, OverflowError):
             self.odd = True
         if self.taken and not -2.2e9 < self.taken < time.time() + 2 * 86400:
             self.taken = None
+        self.time = self.taken  # good enough for the time of the file
+        if self.taken and self.created is not None and abs(self.taken - self.created) <= UPLOAD:
+            self.taken = None  # where Google knows nothing it writes the time of the upload
         for k in ("geoData", "geoDataExif"):  # the first may have been corrected by the user
             with contextlib.suppress(KeyError, TypeError):
                 self.at = self.at or places._ok(d[k]["latitude"], d[k]["longitude"])
@@ -231,9 +246,10 @@ class _Export:
         try:
             for path in zips:
                 z = _Zip(path)
-                self.zips.append(z)
-                if any(x.id == z.id for x in self.zips[:-1]):  # a copy of one that is here already
+                if any(x.id == z.id for x in self.zips):  # a copy of one that is here already
+                    z.file.close()
                     continue
+                self.zips.append(z)
                 for i in sorted(z.file.infolist(), key=lambda i: i.header_offset):
                     if i.is_dir() and not (i.file_size or i.compress_size or i.CRC):
                         continue
@@ -352,7 +368,7 @@ def _local_time(taken, at) -> datetime:
 def _stamp(m) -> int:
     """The time the file gets: when it was taken, as far as Google knows."""
     now = time.time()
-    taken = m.note.taken if m.note else None
+    taken = m.note.time if m.note else None
     if taken is None:
         with contextlib.suppress(ValueError, OverflowError, OSError):
             taken = time.mktime((*m.info.date_time, 0, 0, -1))
@@ -369,21 +385,30 @@ def _when(path, m) -> datetime | None:
     return _local_time(m.note.taken, places.read_gps(path) or m.note.at) if m.note and m.note.taken else None
 
 
-def _complete(conn, m, here, size, h) -> None:
+def _complete(conn, m, here, size, h) -> set:
     """Give the photo in the library the date and the place that only Google knows. here: the place in the file. The files stay
-    as they are."""
+    as they are. Returns which of "date" and "place" it got."""
+    told = set()
     path = phone._in_library(conn, size, h)
     r = path and m.note and conn.execute(f"SELECT id, date_src, {marks.KEY} AS key FROM files WHERE path=?", (path,)).fetchone()
     if not r:
-        return
+        return told
     if m.note.taken and r["date_src"] not in ("exif", "video", "manual"):
         with contextlib.suppress(ValueError):  # a date nobody could set by hand either
             marks.set_date(conn, [r["id"]], _local_time(m.note.taken, here or m.note.at).strftime("%Y-%m-%d %H:%M:%S"))
+            told.add("date")
     if m.note.at and not here:
-        conn.execute(places.SCHEMA)
         if not conn.execute("SELECT 1 FROM geo WHERE key=? AND lat IS NOT NULL", (r["key"],)).fetchone():
             conn.execute("INSERT OR REPLACE INTO geo(key, lat, lon, city, region, country) VALUES (?,?,?,?,?,?)",
                          places._named(r["key"], m.note.at))
+            told.add("place")
+    _remember(conn, [(size, h, x) for x in told])
+    return told
+
+
+def _remember(conn, told) -> None:
+    """Each thing is passed on once. What the user makes of it later counts."""
+    conn.executemany("INSERT OR IGNORE INTO takeout_told(size, hash, what) VALUES (?,?,?)", told)
 
 
 # ---------- new or known ----------
@@ -394,6 +419,8 @@ def _job(conn, cancel):
         lighten._ready(conn)
         conn.execute(SCHEMA)
         conn.execute(FAVORITES)
+        conn.execute(TOLD)
+        conn.execute(places.SCHEMA)
         conn.commit()
         yield
 
@@ -470,13 +497,8 @@ def _lacks(conn, settings, goal, size, h) -> bool:
     return not there or all(originals.inside(p, _not_there(conn, settings, size, h)) for p in there)
 
 
-def _state(conn, settings, volumes, goals, size, h, cancel) -> str:
-    """new, known, or bring: imported before, but a connected drive does not have the original (any more)."""
-    row = _ours(conn, size, h)
-    if row and row["state"] != "done":
-        return "new"  # cut off, whatever is already where
-    if row:
-        return "bring" if any(_lacks(conn, settings, g, size, h) for g in goals) else "known"
+def _hash_all(conn, size, cancel) -> None:
+    """Library files of this size that were not read yet, also because they were moved by hand."""
     for r in conn.execute("SELECT id, path FROM files WHERE size=? AND hash IS NULL", (size,)).fetchall():
         try:
             if os.path.getsize(r["path"]) == size:
@@ -486,6 +508,16 @@ def _state(conn, settings, volumes, goals, size, h, cancel) -> str:
             raise
         except OSError:
             pass
+
+
+def _state(conn, settings, volumes, goals, size, h, cancel) -> str:
+    """new, known, or bring: imported before, but a connected drive does not have the original (any more)."""
+    _hash_all(conn, size, cancel)
+    row = _ours(conn, size, h)
+    if row and row["state"] != "done":
+        return "new"  # cut off, whatever is already where
+    if row:
+        return "bring" if any(_lacks(conn, settings, g, size, h) for g in goals) else "known"
     return "known" if phone._where(conn, settings, volumes, size, h) else "new"
 
 
@@ -595,6 +627,8 @@ def plan(conn, settings, zips, progress=_noop, cancel=None, read=True) -> dict:
         similar          new photos with the capture second and camera of one in the library (None without read)
         no_notes         pictures and videos without a JSON file that certainly belongs to them
         favorites        pictures and videos that are favourites in Google, twins counted once
+        dates, places    photos that are here already and get their date or place from Google, because the library has none. Not over a
+                         date from the camera, the file name or the user. Without read only those that were compared before
         descriptions, people   number of JSON files with a description or names of people. They are not imported
         damaged, other, extras, empty, unread
                          [{"zip", "name", "size", "at"}]. other: unknown, neither picture nor video. extras: files Google adds that
@@ -607,15 +641,17 @@ def plan(conn, settings, zips, progress=_noop, cancel=None, read=True) -> dict:
         goals = phone._goals(settings, volumes)
         s = _sort(conn, settings, ex, volumes, goals, read, (), progress, cancel)
         mine = [m for m in ex.media if not m.trashed and m.kind != "motion"]
+        facts = collections.Counter(k[2] for k in _open_facts(conn, ex))
         return {**_sum(mine), **{k: _sum(s[k]) for k in ("new", "known", "bring", "maybe", "inside", "trash")}, "twins": s["twins"],
                 "similar": _similar(conn, s["new"], progress, cancel) if read else None, "no_notes": sum(not m.note for m in mine),
                 "damaged": [m.about(why=w) for m, w in s["damaged"]], **_lists(ex), "notes": len(ex.notes),
                 "favorites": len({(m.size, m.info.CRC) for m in ex.media if m.favorite}),
+                "dates": facts["date"], "places": facts["place"],
                 "descriptions": sum(n.text for n in ex.notes), "people": sum(n.people for n in ex.notes), "targets": phone.targets(settings, volumes),
                 "short": _short(conn, settings, s, goals) if goals else NO_DRIVE, "items": [m.about(kind=m.kind) for m in s["new"]]}
 
 
-# ---------- favourites ----------
+# ---------- what Google knows about photos that are here ----------
 def _here(conn, size, h) -> list:
     """Numbers of all library files with this content, in full or as its lighter copy. As phone._in_library(), which knows one."""
     return [r["id"] for r in conn.execute(f"""SELECT id, path, size, mtime FROM files WHERE size=?1 AND hash=?2 UNION
@@ -649,6 +685,72 @@ def _pass_on(conn, todo) -> int:
             return mark(some[:half]) + mark(some[half:]) if half else 0
         return sum(not before & set(todo[k]) for k in some)
     return mark(list(todo)) if todo else 0
+
+
+def _open_facts(conn, ex) -> dict:
+    """{(size, hash, "date" or "place"): {number in the library: what Google knows}}, where the library knows nothing itself: no date
+    but the time of the file, no place in the file or in the index. Never what was passed on once already."""
+    done, out = {tuple(r) for r in conn.execute("SELECT size, hash, what FROM takeout_told")}, {}
+    for m in ex.media:
+        row = not m.trashed and m.note and (m.note.taken or m.note.at) and _seen(conn, m)
+        if not row or not row["hash"]:
+            continue
+        want = {k for k in ((m.size, row["hash"], "date"), (m.size, row["hash"], "place")) if k not in done and k not in out}
+        for i in _here(conn, m.size, row["hash"]) if want else ():
+            r = conn.execute(f"""SELECT path, date_src, geo.key AS looked, geo.lat, geo.lon, EXISTS(SELECT 1 FROM marks WHERE key={marks.KEY}
+                                 AND date IS NOT NULL) OR EXISTS(SELECT 1 FROM rough_dates WHERE key={marks.KEY}) AS own
+                                 FROM files LEFT JOIN geo ON geo.key={marks.KEY} WHERE files.id=?""", (i,)).fetchone()
+            try:
+                at = (r["lat"], r["lon"]) if r["lat"] is not None else None if r["looked"] else places._read(r["path"])
+            except OSError:
+                continue
+            if m.note.taken and not r["own"] and r["date_src"] in (None, "", "mtime") and (k := (m.size, row["hash"], "date")) in want:
+                with contextlib.suppress(ValueError, OverflowError):
+                    d = _local_time(m.note.taken, at or m.note.at).strftime("%Y-%m-%d %H:%M:%S")
+                    marks._parse(d)
+                    out.setdefault(k, {})[i] = d
+            if m.note.at and not at and (k := (m.size, row["hash"], "place")) in want:
+                out.setdefault(k, {})[i] = m.note.at
+    return out
+
+
+def _pass_facts(conn, todo) -> dict:
+    """Write them into the library, and that it was done, in one commit for each batch. Returns {"dates", "places"}: photos."""
+    out = {"dates": 0, "places": 0}
+
+    was = {}  # a place also counts for the original of a lighter copy, in case it comes back; marks do that by themselves
+    for r in conn.execute("SELECT key, was FROM lightened"):
+        was.setdefault(r["key"], {r["key"]}).add(r["was"])
+
+    def write(some) -> None:
+        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")  # nobody sets a date between looking and writing
+        try:
+            ids = [i for k in some for i in todo[k]]
+            keys = dict(zip(ids, marks._keys(conn, ids)))
+            new = {what: [(keys[i], x) for k in some if k[2] == what for i, x in todo[k].items()] for what in ("date", "place")}
+            conn.executemany("INSERT INTO marks(key, date) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET date=excluded.date "
+                             "WHERE date IS NULL", new["date"])
+            conn.executemany("""INSERT INTO geo(key, lat, lon, city, region, country) VALUES (?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET
+                                lat=excluded.lat, lon=excluded.lon, city=excluded.city, region=excluded.region, country=excluded.country
+                                WHERE lat IS NULL""", [places._named(k, at) for key, at in new["place"] for k in was.get(key, (key,))])
+            marks.apply_dates(conn)
+            _remember(conn, some)
+            conn.commit()
+        except (ValueError, LookupError, OSError):  # one of them can't be told apart from another photo: all but that one
+            conn.rollback()
+            if half := len(some) // 2:
+                write(some[:half])
+                write(some[half:])
+            return
+        except BaseException:
+            conn.rollback()
+            raise
+        for k in some:
+            out[k[2] + "s"] += 1
+    for i in range(0, len(todo), BATCH):
+        write(list(todo)[i:i + BATCH])
+    return out
 
 
 # ---------- the import ----------
@@ -715,9 +817,11 @@ def _import(conn, settings, volumes, goals, m, tmp, also, cancel, tick, out) -> 
     drives = _to_drives(conn, settings, goals, row, tmp, cancel, tick)
     here = places._read(tmp)  # now, because a file that stays in full is moved away from there
     after, why = phone._to_library(conn, settings, row, tmp, drives[0], cancel)
-    _complete(conn, m, here, m.size, h)
+    told = _complete(conn, m, here, m.size, h)
     conn.execute("UPDATE phone_files SET state='done' WHERE id=?", (row["id"],))
     conn.commit()
+    out["dates"] += "date" in told
+    out["places"] += "place" in told
     out["copied"] += 1
     out["bytes"] += m.size
     out["after"] += after
@@ -741,12 +845,13 @@ def run(conn, settings, zips, progress=_noop, cancel=None, also=()) -> dict:
         one_drive imported files of which fewer than two drives have the original
         favorites photos that became favourites because they are in Google. New or known, but each one only once: if the user takes it
                   away, it stays away
+        dates, places   photos that got their date or place from Google, new ones and those that were here. Each only once as well
         unread    JSON files that could not be used, see plan()
         skipped   [{"zip", "name", "size", "at", "why"}], damaged ones too. Tried again next time
         drives    [{"name", "path", "files", "bytes", "problem"}]; away: names of chosen drives that could not be used
         op        number in the history or None"""
     out = {"status": "ok", "copied": 0, "bytes": 0, "lighter": 0, "after": 0, "full": {}, "known": 0, "inside": 0, "brought": 0,
-           "one_drive": 0, "favorites": 0, "unread": [], "skipped": [], "drives": [], "away": [], "op": None}
+           "one_drive": 0, "favorites": 0, "dates": 0, "places": 0, "unread": [], "skipped": [], "drives": [], "away": [], "op": None}
     also = {(x["zip"], x["at"]) for x in also}
     with _job(conn, cancel):
         goals = []
@@ -823,6 +928,8 @@ def _run(conn, settings, ex, goals, also, progress, cancel, out) -> None:
         step += m.size * (1 + len(goals))
     _turn(conn, cancel)
     out["favorites"] = _pass_on(conn, _open_favorites(conn, ex))
+    for k, n in _pass_facts(conn, _open_facts(conn, ex)).items():
+        out[k] += n
     meter.show(done=step)
 
 
@@ -835,6 +942,7 @@ class _Proof:
 
 
 def _prove(conn, settings, volumes, home, size, sha, h, cancel, tick) -> _Proof:
+    _hash_all(conn, size, cancel)  # the backup of a photo only counts while the library has it
     out, unreadable = _Proof(), False
     found, away = phone._on_disks(conn, settings, {"size": size, "hash": h}, volumes, home)
     for disk, paths in found.items():
@@ -872,9 +980,11 @@ def check(conn, settings, zips, progress=_noop, cancel=None) -> dict:
         missing   [{"zip", "name", "size", "at", "why"}], everything else, also what is neither picture nor video. For run(also=...)
         trash     {"files", "missing": [...]}: left out by run() on purpose
         damaged   copies on the drives that are not what they were. The next run() puts good ones beside them
-        unread, extras, empty, notes   as in plan(). What the JSON files say is in the library only as date, place and favourite"""
+        unread, extras, empty   as in plan()
+        notes     {"files", "descriptions", "people"}: JSON files about photos, and how many have a description or names of people.
+                  The library only takes over date, place and favourite; save_notes() keeps all of it"""
     out = {"status": "ok", "safe": False, "zips": [], "warnings": [], "files": 0, "bytes": 0, "proved": [], "missing": [], "trash": {"files": 0, "missing": []},
-           "damaged": [], "unread": [], "extras": [], "empty": [], "notes": 0}
+           "damaged": [], "unread": [], "extras": [], "empty": [], "notes": {"files": 0, "descriptions": 0, "people": 0}}
     with _job(conn, cancel):
         try:
             with _Export(zips, progress, cancel) as ex:
@@ -890,7 +1000,8 @@ def check(conn, settings, zips, progress=_noop, cancel=None) -> dict:
 def _prove_all(conn, settings, ex, progress, cancel, out) -> None:
     volumes, home = phone._volumes(conn), phone._home_disks(settings)
     members = sorted([m for m in ex.media + ex.other if not _empty(m.info)], key=lambda m: (ex.zips.index(m.zip), m.at))
-    out.update({k: v for k, v in _lists(ex).items() if k != "other"}, notes=len(ex.notes), zips=[z.name for z in ex.zips], warnings=ex.warnings())
+    out.update({k: v for k, v in _lists(ex).items() if k != "other"}, zips=[z.name for z in ex.zips], warnings=ex.warnings(),
+               notes={"files": len(ex.notes), "descriptions": sum(n.text for n in ex.notes), "people": sum(n.people for n in ex.notes)})
     meter = phone._Meter(progress, sum(m.size for m in members) * (1 + NEED))
     proofs, results, step = {}, [], 0
     for i, m in enumerate(members, 1):
@@ -916,13 +1027,22 @@ def _prove_all(conn, settings, ex, progress, cancel, out) -> None:
         results.append((m, proof, inside, None if proof else why))
     if n := len(_open_favorites(conn, ex)):
         out["warnings"].append(f"{n:,} favourites from Google are not marked in the library yet. Import again first")
+    facts = collections.Counter(k[2] for k in _open_facts(conn, ex))
+    for what in ("date", "place"):
+        if facts[what]:
+            out["warnings"].append(f"{facts[what]:,} photos in the library have no {what}, but Google knows it. Import again first")
+    told = {"descriptions": out["notes"]["descriptions"], "names of people": out["notes"]["people"]}
+    if any(told.values()):
+        out["warnings"].append(" and ".join(f"{n:,} {k}" for k, n in told.items() if n) + " are only in these zips. Save the notes first")
     # It took hours: is everything still there, unchanged and on the disk it was on?
     _turn(conn, cancel)
     home = phone._home_disks(settings)
-    for p in proofs.values():
+    for (size, _, h), p in proofs.items():
+        gone = _not_there(conn, settings, size, h) if p.good else []  # in the backup, and the library has lost it since
         for disk, (path, *was) in list(p.good.items()):
             st = stat_of(path)
-            if not st or [st.st_size, st.st_mtime_ns] != was or phone._external(path, home) != disk:
+            if not st or [st.st_size, st.st_mtime_ns] != was or phone._external(path, home) != disk or \
+                    originals.inside(path, gone):
                 del p.good[disk]
                 p.why = "a copy on a drive went away while the others were checked"
     half = {tuple(r) for r in conn.execute("SELECT size, sha256, hash FROM phone_files WHERE phone=? AND state<>'done'", (PHONE,))}
@@ -942,4 +1062,96 @@ def _prove_all(conn, settings, ex, progress, cancel, out) -> None:
             out["proved"].append(m.about(on=[x[0] for x in proof.good.values()], **({"inside": True} if inside else {})))
         else:
             out["missing"].append(m.about(why=why or proof.why))
+    lost = sum(x["why"] == "no drive has it" for x in out["trash"]["missing"])
+    if lost:
+        out["warnings"].append(f"{lost:,} files from Google's trash are only in these zips")
     meter.show(done=step)
+
+
+# ---------- the notes ----------
+def save_notes(settings, zips, folders, progress=_noop, cancel=None) -> dict:
+    """Keep all JSON files of the zips: copies them, as they are, into one new zip in each of these folders on external drives. It is
+    read back from the drive and every file in it compared. Nothing is ever overwritten. Returns
+        files     how many JSON files there are; damaged: [{"zip", "name", "size", "at", "why"}], those can't be saved
+        saved     [{"folder", "path", "bytes"}]
+        failed    [{"folder", "why"}]
+        ok        everything was saved in every folder"""
+    out = {"files": 0, "damaged": [], "saved": [], "failed": [], "ok": False}
+    with contextlib.nullcontext() if joblock.held() else joblock.hold(cancel=cancel):
+        data, sums = _pack(zips, out, progress, cancel)
+        for folder in folders:
+            _check(cancel)
+            progress(0, 0, "Saving the notes")
+            try:
+                out["saved"].append({"folder": str(folder), "path": _save(settings, os.path.abspath(folder), data, sums, cancel), "bytes": len(data)})
+            except InterruptedError:
+                raise
+            except (_Skip, OSError) as e:
+                out["failed"].append({"folder": str(folder), "why": "The drive is full" if _full(e) else str(e)})
+    out["ok"] = bool(out["files"] and out["saved"]) and not out["damaged"] and not out["failed"]
+    return out
+
+
+@_says
+def _pack(zips, out, progress, cancel) -> tuple:
+    """(the new zip, {name in it: (size, SHA-256)})"""
+    buf, sums, seen = io.BytesIO(), {}, set()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as new:
+        for path in zips:
+            z = _Zip(path)
+            with z.file:
+                if z.id in seen:
+                    continue
+                seen.add(z.id)
+                infos = [i for i in z.file.infolist() if i.filename.lower().endswith(".json")]
+                if sum(i.file_size for i in infos) > IN_MEMORY:
+                    raise RuntimeError(f"The JSON files in {z.name} are too large")
+                for n, i in enumerate(infos, 1):
+                    if n % 200 == 0:
+                        progress(n, len(infos), f"Reading the notes {n:,}/{len(infos):,}")
+                    _check(cancel)
+                    out["files"] += 1
+                    try:
+                        data = b"".join(z.read(i, cancel))
+                    except _Damaged as e:
+                        out["damaged"].append({"zip": z.name, "name": i.filename, "size": i.file_size, "at": i.header_offset, "why": str(e)})
+                        continue
+                    name = f"{os.path.splitext(z.name)[0]}/{i.filename}"  # two zips can have a file of the same name
+                    while name in sums:
+                        name = f"{i.header_offset}/{name}"
+                    new.writestr(zipfile.ZipInfo(name, i.date_time if 1 <= i.date_time[1] <= 12 and 1 <= i.date_time[2] else (1980, 1, 1, 0, 0, 0)),
+                                 data, zipfile.ZIP_DEFLATED)
+                    sums[name] = len(data), hashlib.sha256(data).hexdigest()
+    return buf.getvalue(), sums
+
+
+def _save(settings, folder, data, sums, cancel) -> str:
+    """Path of the new, verified zip in this folder."""
+    if not os.path.isdir(folder):
+        raise _Skip("This folder is not there")
+    problem = phone.target_problem(settings, folder)
+    if problem:
+        raise _Skip(problem)
+    if shutil.disk_usage(folder).free < len(data) + RESERVE:
+        raise _Skip("The drive is full")
+    dst = os.path.join(folder, f"Google Photos notes {time.strftime('%Y-%m-%d')}.zip")
+    tmp = f"{dst}.{os.getpid()}.pvtmp"
+    try:
+        with open(tmp, "xb") as f:
+            f.write(data)
+        phone._flush(tmp)
+        if phone._read(tmp, cancel)[0] != hashlib.sha256(data).hexdigest():  # past the cache: really from the drive
+            raise _Skip("what was written is not the same")
+        with zipfile.ZipFile(tmp) as z:
+            if {i.filename: (i.file_size, hashlib.sha256(z.read(i)).hexdigest()) for i in z.infolist()} != sums or len(z.infolist()) != len(sums):
+                raise _Skip("what was written is not the same")
+        while True:
+            free = journal.unique_dest(dst)
+            try:
+                _patient(os.rename, tmp, free)  # refuses if there is a file by now
+                return free
+            except FileExistsError:
+                continue
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
