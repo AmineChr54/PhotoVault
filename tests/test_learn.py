@@ -429,6 +429,11 @@ def test_who_was_around_then_and_there(world):
     assert e.country(e.day["there"]) == "Germany" and e.country(e.day["home"]) == "Tunisia" and e.country(e.day["long"]) is None
     assert e.fits(b, "there") > e.fits(a, "there") + .05 and abs(e.fits(a, "home") - e.fits(c, "home")) < .01
     assert -.4 < e.fits(a, "long") < e.fits(a, "home") <= 0 == e.fits(a, "when") == e.fits(9999, "there")
+    world.face(world.look(0), a, 1, photo="sent", day="2025-03-05")  # sent from home while b was in Germany
+    conn.execute("UPDATE photo SET path='WhatsApp/IMG-20250305-WA0001.jpg' WHERE hash='sent'")
+    conn.commit()
+    e = eras.Eras(conn)
+    assert e.place("sent") is None and e.place("there") == "Germany" and {c for _, c in e.where[a]} == {"Tunisia"} and {c for _, c in e.where[b]} == {"Tunisia", "Germany"}
     face = conn.execute("SELECT id FROM face WHERE hash='there'").fetchone()[0]
     assert learn._others(conn, {face: None})[face][0]["person"] == b
 

@@ -7,6 +7,7 @@ country, went from 13 to 4 of 100, and the right person was found as often as be
 import bisect
 import functools
 import math
+import re
 from collections import Counter
 from datetime import date
 
@@ -15,6 +16,7 @@ from ..core import places
 NEAR = 5            # days: a photo without a place was most likely taken where the closest one with a place was
 LONG, SHORT = 730, 240  # days around the photo in which somebody is looked for
 LEAST = -4
+SENT = re.compile(r"whatsapp|messenger|telegram|instagram|facebook|signal|snapchat|-WA\d{4}", re.I)  # somebody else may have taken it, anywhere
 
 
 def day_of(text) -> int | None:
@@ -32,20 +34,30 @@ def _country(lat, lon):
 
 class Eras:
     def __init__(self, conn):
-        self.day, self.land, seen = {}, {}, {}
-        for r in conn.execute("SELECT hash, date_taken, lat, lon FROM photo WHERE date_taken IS NOT NULL"):
+        self.day, self.land, self.own, self.sent, seen = {}, {}, {}, set(), {}
+        for r in conn.execute("SELECT hash, path, date_taken, lat, lon FROM photo WHERE date_taken IS NOT NULL"):
             d = day_of(r["date_taken"])
             if d is not None:
                 self.day[r["hash"]] = d
                 if r["lat"] is not None and r["lon"] is not None and (c := _country(round(r["lat"], 2), round(r["lon"], 2))):
                     self.land.setdefault(d, Counter())[c] += 1
-        self.placed = sorted(self.land)
+                    self.own[r["hash"]] = c
+                elif SENT.search(r["path"] or ""):
+                    self.sent.add(r["hash"])
+        self.placed, where = sorted(self.land), {}
         for r in conn.execute("SELECT DISTINCT f.hash, f.person_id FROM face f JOIN person p ON p.id=f.person_id WHERE f.rejected=0 AND p.kind=''"):
             if (d := self.day.get(r["hash"])) is not None:
                 seen.setdefault(r["person_id"], set()).add(d)
+                if c := self.place(r["hash"]):
+                    where.setdefault(r["person_id"], set()).add((d, c))
         self.seen = {p: sorted(d) for p, d in seen.items()}
-        self.where = {p: Counter(c for d in days if (c := self.country(d))) for p, days in self.seen.items()}
+        self.where = where
         self.all = Counter(c for d in set(self.day.values()) if (c := self.country(d)))
+
+    def place(self, photo) -> str | None:
+        """The country of a photo. What came from a chat is only somewhere if it says so itself: being in Germany that day says nothing
+        about a picture sent from home."""
+        return self.own.get(photo) or (None if photo in self.sent or photo not in self.day else self.country(self.day[photo]))
 
     def country(self, day) -> str | None:
         i = bisect.bisect_left(self.placed, day)
@@ -64,11 +76,11 @@ class Eras:
         day = self.day.get(photo)
         if day is None or person not in self.seen:
             return 0.
-        out, here = .05 * self._share(person, day, LONG) + .02 * self._share(person, day, SHORT), self.country(day)
+        out, here = .05 * self._share(person, day, LONG) + .02 * self._share(person, day, SHORT), self.place(photo)
         if here:
-            own = day in self.seen[person]
-            there, known = self.where[person][here] - own, sum(self.where[person].values()) - own
-            if known > 0:
+            other = [c for d, c in self.where.get(person, ()) if d != day]
+            there, known = other.count(here), len(other)
+            if known:
                 usual = self.all[here] / sum(self.all.values())
                 out += .02 * min(0., math.log((there + .5) / (known + 1) / usual))
         return min(0., out)
