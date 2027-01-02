@@ -104,7 +104,9 @@ def waiting(conn, have=None) -> list:
 
 
 def questions(conn, have=None, limit=40) -> list:
-    """Who is this? [{"face", "else": the most likely people}], see waiting()."""
+    """Who is this? [{"face", "else": the most likely people}], see waiting(). Those with a sure suggestion come first: for
+    most of them one key is enough."""
     ids = waiting(conn, have)[:limit]
-    likely = learn._others(conn, dict.fromkeys(ids))
+    likely = learn._others(conn, dict.fromkeys(ids), 5)
+    ids.sort(key=lambda i: -next((e.get("sure", 0) for e in likely.get(i, ())), 0))
     return [{"face": i, "else": likely.get(i, [])} for i in ids]

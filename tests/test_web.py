@@ -215,13 +215,13 @@ def test_backup_to_two_drives(site, tmp_path, monkeypatch):
     assert not b["ready"] and b["message"] == "Connect one of the drives."
 
 
-def _js(call):
+def _js(call, file="app.js", cut=(("const num = ", "const monthName"), ("function backedUp(", "function confirmUndo("))):
     """The result of a few functions of the page, without a browser."""
     node = shutil.which("node")
     if not node:
         pytest.skip("needs Node.js")
-    text = (Path(config.__file__).parents[1] / "web" / "static" / "app.js").read_text(encoding="utf-8")
-    parts = [text[(a := text.index(start)):text.index(end, a)] for start, end in (("const num = ", "const monthName"), ("function backedUp(", "function confirmUndo("))]
+    text = (Path(config.__file__).parents[1] / "web" / "static" / file).read_text(encoding="utf-8")
+    parts = [text[(a := text.index(start)):text.index(end, a)] for start, end in cut]
     fake = """const said = [], dialog = { replaceChildren: (...x) => said.push(...x.flat(9)), showModal() {} };
               const h = (tag, a, ...kids) => tag === "button" ? [] : kids, act = f => f;"""
     r = subprocess.run([node, "-"], input=f"{fake}\n{''.join(parts)}\nconsole.log(JSON.stringify({call}))", capture_output=True, text=True, encoding="utf-8")
@@ -1157,3 +1157,16 @@ def test_photos_that_were_left_out_are_reported(site, tmp_path):
     r = _wait(app, ask)["result"]
     assert (r["exported"], r["asked"]) == (1, 2)
     assert ask("/api/mark", "POST", {"lib": ask.lib, "ids": [a, b], "hidden": True})[1] == {"count": 1, "ids": [b]}
+
+
+@pytest.mark.parametrize("at", [(.4, .3, .6, .5), (.74, .95, .79, .998), (0, 0, .03, .02), (.1, .1, .95, .9), (.5, .5, .5, .5)])
+def test_the_face_in_a_photo_is_seen_from_close_by(at):
+    cut = (("function closeUp(", "function closer("),)
+    here, away = _js(f"[closeUp({list(at)}), closeUp({list(at)}, 9, -9)]", "more.js", cut)
+    x1, y1, x2, y2 = at
+    assert 1.8 <= here["z"] <= 12
+    for c in (here, away):  # the photo always fills the frame, also when the pointer goes far
+        assert all(1 - c["z"] - 1e-9 <= c[k] <= 1e-9 for k in "xy")
+    if max(x2 - x1, y2 - y1) < .5:  # all of the face is in the frame
+        for a, b, k in ((x1, x2, "x"), (y1, y2, "y")):
+            assert -1e-9 <= a * here["z"] + here[k] and b * here["z"] + here[k] <= 1 + 1e-9

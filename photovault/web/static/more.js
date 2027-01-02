@@ -38,13 +38,40 @@ draw.search = async start => {
 /* ---------- map ---------- */
 let there = null;
 /* ---------- is this them? yes or no, one face at a time ---------- */
+const WHY = [["F", "I forgot the name", "forgot"], ["X", "I don't know them", "stranger"], ["0", "Not a real person", "nobody"]];  // the keys for what the menu says too
+/* How many times larger the photo has to be so that the face fills almost half of it, and where its left and top edge are then, in parts
+   of the frame. mx, my: how far the pointer has moved since. The photo always fills the frame. */
+function closeUp([x1, y1, x2, y2], mx = 0, my = 0) {
+  const z = Math.min(12, Math.max(1.8, .45 / Math.max(x2 - x1, y2 - y1, .001))), edge = c => Math.min(0, Math.max(1 - z, .5 - c * z));
+  return { z, x: edge((x1 + x2) / 2 + mx), y: edge((y1 + y2) / 2 + my) };
+}
+function closer(box, { id, v, at }) {  // the face in the photo from close by, without the ring, while the pointer is on it. Moving the pointer looks around
+  const img = box.firstChild; let from = null, sharp = false, light = 1;
+  const put = (mx, my) => { const c = closeUp(at, mx, my); img.style.transform = `translate(${c.x * 100}%, ${c.y * 100}%) scale(${c.z})`; };
+  const on = e => { const r = box.getBoundingClientRect(); from = e && [e.clientX, e.clientY, r.width, r.height]; light = brighter(img, at); box.classList.add("near"); img.style.filter = light > 1 ? `brightness(${light})` : ""; put(0, 0);
+    if (!sharp) { sharp = true; const full = new Image(); full.onload = () => { if (box.isConnected) img.src = full.src; }; full.src = `/file/${id}?v=${v}`; } };
+  const off = () => { from = null; box.classList.remove("near"); img.style.transform = img.style.filter = ""; };
+  img.onload = () => { if (!box.classList.contains("near")) return; light = brighter(img, at); img.style.filter = light > 1 ? `brightness(${light})` : ""; };  // the pointer was there before the picture
+  box.onpointerenter = e => { if (e.pointerType !== "touch") on(e); }; box.onpointerleave = off;
+  box.onpointermove = e => { if (!box.classList.contains("near")) return; if (!from) { const r = box.getBoundingClientRect(); from = [e.clientX, e.clientY, r.width, r.height]; } const z = closeUp(at).z / 1.5; put((e.clientX - from[0]) / from[2] / z, (e.clientY - from[1]) / from[3] / z); };
+  box.closer = () => box.classList.contains("near") ? off() : on(); return box;
+}
+const MARGIN = 95;  // of 255: a face darker than this is shown brighter
+function brighter(img, [x1, y1, x2, y2] = [0, 0, 1, 1]) {  // how much brighter a dark face has to be to see who it is. Only for the eye, the photo stays as it is
+  try {
+    const c = Object.assign(document.createElement("canvas"), { width: 12, height: 12 }), g = c.getContext("2d"), w = img.naturalWidth, t = img.naturalHeight; g.drawImage(img, x1 * w, y1 * t, (x2 - x1) * w, (y2 - y1) * t, 0, 0, 12, 12);
+    const d = g.getImageData(0, 0, 12, 12).data; let sum = 0; for (let i = 0; i < d.length; i += 4) sum += .3 * d[i] + .59 * d[i + 1] + .11 * d[i + 2];
+    return Math.min(3, Math.max(1, MARGIN / Math.max(sum / 144, 1)));
+  } catch { return 1; }
+}
+const lighter = round => { const img = round.firstChild; img.onload = () => { const b = brighter(img); if (b > 1) img.style.filter = `brightness(${b})`; }; return round; };
 draw.ask = async id => {
   const side = id === "side", ask = () => api("questions" + (side ? "?side=1" : id ? `?person=${id}` : ""));  // side: faces seen from the side. Who is this, without a guess to say yes to
   const here = view, d = await ask(); if (view !== here) return;
   const back = id && !side ? () => go("people", id) : () => go("people"), todo = [...d.same.map(s => ({ same: s })), ...d.questions], done = []; let at = 0, busy = false;
   const pic = (f, cls = "round") => h("div", { class: cls }, h("img", { src: `/face/${f}`, alt: "", onerror: e => e.target.remove() }));
   const say = act(async yes => {  // true, false or null for later
-    if (busy || at >= todo.length) return; busy = true; const q = todo[at];
+    if (busy || at >= todo.length) return; busy = true; await line; const q = todo[at];
     try {
       if (yes !== null) {
         if (q.same) { const { a, b } = q.same, r = await api("same_person", { a: a.id, b: b.id, yes });
@@ -55,21 +82,31 @@ draw.ask = async id => {
     } catch (e) { toast(e.message); todo.splice(at, 1); } finally { busy = false; }
     await show(yes);
   });
-  const undo = act(async () => { if (busy || !done.length ) return; busy = true; try { const a = done.at(-1); if (a.undo) await api("people_undo", { n: a.undo }); else if (a.joined) { await api("undo_same", { joined: a.joined }); for (const t of todo) if (t.was?.id === a.b) { Object.assign(t, { person: a.b, name: t.was.name }); delete t.was; } } else if (a.no) await api("undo_same", a.no); else if (!a.later) await api("undo_answer", a); done.pop(); at--; } finally { busy = false; } await show(); });
-  const other = q => { const next = async r => { done.push({ undo: r.undo }); at++; await show(true); };  // not only yes or no: who else, or why nobody can say
-    return nameless({ not: side && "unclear", say: async kind => next(await api("this_is", { face: q.face, ...asBody(kind) })) }); };
-  const cant = act(async () => { if (busy || at >= todo.length) return; busy = true; try { done.push({ undo: (await api("this_is", { face: todo[at].face, label: "unclear" })).undo }); at++; } finally { busy = false; } await show(true); });
-  let told = "";  // in the card and not in a message, which would cover the next answers
+  const undo = act(async () => { if (busy || !done.length) return; busy = true; try { await line; const a = done.at(-1); if (!a) return; if (a.undo) await api("people_undo", { n: a.undo }); else if (a.joined) { await api("undo_same", { joined: a.joined }); for (const t of todo) if (t.was?.id === a.b) { Object.assign(t, { person: a.b, name: t.was.name }); delete t.was; } } else if (a.no) await api("undo_same", a.no); else if (!a.later) await api("undo_answer", a); done.pop(); at--; } finally { busy = false; } await show(); });
+  let line = Promise.resolve(), since = 0;  // the answers are saved one after the other while the next face is there already
+  const isThis = (body, then) => {
+    if (busy || at >= todo.length || performance.now() - since < 250) return;  // a key pressed twice must not answer for a face nobody has seen yet
+    const q = todo[at], a = {}; done.push(a); at++;
+    line = line.then(() => api("this_is", { face: q.face, ...body })).then(r => { a.undo = r.undo; then?.(r); }, e => {  // not saved: it is asked again at the end
+      toast(e.message); done.splice(done.indexOf(a), 1); todo.splice(todo.indexOf(q), 1); todo.push(q); at--; });
+    return show(true);
+  };
+  const other = () => nameless({ not: side && "unclear", say: kind => isThis(asBody(kind)) });  // not only yes or no: who else, or why nobody can say
+  const cant = () => isThis({ label: "unclear" });
+  // What was saved is told in the card and not in a message, which would cover the next answers
   const names = everyone(), really = act(async name => {  // not them, but this one: teaches more than a plain no
-    name = name.trim(); if (busy || !name || at >= todo.length) return; busy = true;
-    try { const r = await api("this_is", { face: todo[at].face, name }); done.push({ undo: r.undo }); at++; told = `${r.name} saved${r.more ? `, and ${count(r.more, "more face that looks", "more faces that look")} the same` : ""}`;
-      if (![...names.options].some(o => o.value === r.name)) names.append(h("option", { value: r.name })); } finally { busy = false; }
-    await show(true);
+    name = name.trim(); if (!name) return;
+    await isThis({ name }, r => { const text = `${r.name} saved${r.more ? `, and ${count(r.more, "more face that looks", "more faces that look")} the same` : ""}`, far = $(".ask .far");
+      if (far && view === here) { far.querySelector("b")?.remove(); far.append(h("b", {}, text)); }
+      if (![...names.options].some(o => o.value === r.name)) names.append(h("option", { value: r.name })); });
   });
   const somebody = q => { const field = h("input", { class: "field", id: "really", placeholder: "Type a name, also a new one", "aria-label": "Who it really is", list: "everyone", autocomplete: "off", onkeydown: e => { if (e.key === "Escape") { field.value = ""; field.blur(); } } });
-    return h("form", { class: "really", onsubmit: e => { e.preventDefault(); really(field.value); } }, h("span", { class: "dim" }, side ? q.else.length ? "Maybe" : "It is" : "No, it is"), ...q.else.map((p, i) => h("button", { type: "button", class: "btn", title: `This is ${p.name} (key ${i + 1})`, onclick: () => really(p.name) }, pic(p.face), p.name)), names, field, h("button", { class: "btn save" }, "Save")); };
+    return h("form", { class: "really", onsubmit: e => { e.preventDefault(); really(field.value); } }, h("span", { class: "dim" }, side ? q.else.length ? "Maybe" : "It is" : "No, it is"), ...q.else.map((p, i) => h("button", { type: "button", class: "btn", title: `This is ${p.name} (key ${i + 1})`, onclick: () => really(p.name) }, pic(p.face), h("span", {}, p.name), side && p.sure >= SURE && h("small", {}, `${Math.round(p.sure * 100)} %`), h("kbd", {}, i + 1))), names, field, h("button", { class: "btn save" }, "Save")); };
+  const SURE = .6; let picks = [], on = -1;  // the answer Enter gives: the likely one if there is one, and the arrow keys move it
+  const mark = n => { picks[on]?.classList.remove("on"); on = n; picks[on]?.classList.add("on"); };
   const show = async moved => {
     if (view !== here) return;
+    picks = []; on = -1; if (at >= todo.length) await line; if (view !== here) return;
     if (at >= todo.length) {
       const said = done.filter(a => !a.later).length;
       main.replaceChildren(h("div", { class: "ask" }, h("h1", {}, todo.length ? "Learning from your answers" : "No questions"), h("p", { class: "dim" }, todo.length ? "This takes a few seconds." : side ? "No faces from the side are waiting." : "Every face I am unsure about has an answer.")));
@@ -77,18 +114,21 @@ draw.ask = async id => {
       main.replaceChildren(h("div", { class: "ask" }, h("h1", {}, said ? "Thank you" : "No more questions for now"), said ? h("p", { class: "dim" }, r.named === undefined ? "Your answers are saved." : `${learned(r)}${r.found ? ` Of 100 new faces of people I know, I now name about ${r.found} by myself.` : ""}`) : "",
         h("div", { class: "answers" }, h("button", { class: left ? "btn" : "main-btn", onclick: back }, "Done"), left ? h("button", { class: "main-btn", onclick: route }, "Go on") : ""))); return;
     }
-    const q = todo[at], s = q.same, next = todo[at + 1]; if (next?.face) new Image().src = `/face/${next.face}`;
-    const answers = side ? h("div", { class: "answers" }, h("button", { class: "btn", onclick: cant }, "I can't tell", h("kbd", {}, "C")), h("button", { class: "btn", onclick: () => say(null) }, "Ask me later", h("kbd", {}, "Space")), h("button", { class: "btn", "aria-haspopup": "menu", onclick: e => menu(e.currentTarget, other(q)) }, "Other"))
-      : h("div", { class: "answers" }, h("button", { class: "btn no", onclick: () => say(false) }, "No", h("kbd", {}, "N")), h("button", { class: "btn", onclick: () => say(null) }, "Ask me later", h("kbd", {}, "Space")), s ? "" : h("button", { class: "btn", "aria-haspopup": "menu", onclick: e => menu(e.currentTarget, other(q)) }, "Other"), h("button", { class: "main-btn", onclick: () => say(true) }, "Yes", s?.b.real ? "" : h("kbd", {}, "Y")));
+    const q = todo[at], s = q.same, next = todo[at + 1]; if (next?.face) new Image().src = `/face/${next.face}`; if (next?.photo) new Image().src = thumb(next.photo.id, next.photo.v, "l");
+    const answers = side ? h("div", { class: "answers" }, h("button", { class: "btn", onclick: cant }, "I can't tell", h("kbd", {}, "C")), h("button", { class: "btn", onclick: () => say(null) }, "Ask me later", h("kbd", {}, "Space")), ...WHY.map(([key, text, kind]) => h("button", { class: "btn", onclick: () => isThis(asBody(kind)) }, text, h("kbd", {}, key))))
+      : h("div", { class: "answers" }, h("button", { class: "btn no", onclick: () => say(false) }, "No", h("kbd", {}, "N")), h("button", { class: "btn", onclick: () => say(null) }, "Ask me later", h("kbd", {}, "Space")), s ? "" : h("button", { class: "btn", "aria-haspopup": "menu", onclick: e => menu(e.currentTarget, other()) }, "Other"), h("button", { class: "main-btn", onclick: () => say(true) }, "Yes", s?.b.real ? "" : h("kbd", {}, "Y")));
     const card = s ? h("div", { class: "ask" }, h("h1", {}, "Is this the same person?"), h("div", { class: "two" }, ...[s.a, s.b].map(p => h("div", {}, h("div", { class: "strip" }, ...p.faces.map(f => pic(f))), h("b", {}, p.name)))),
         h("p", { class: "dim" }, s.b.real ? `With Yes, ${s.b.name} becomes another name of ${s.a.name}.` : `With Yes, all of them are ${s.a.name}.`), answers)
-      : h("div", { class: "ask" }, h("h1", {}, side ? "Who is this?" : `Is this ${q.name}?`), h("div", { class: "look" }, pic(q.face, "round big"), q.photo ? whole(q.photo) : ""),
+      : h("div", { class: "ask" }, h("h1", {}, side ? "Who is this?" : `Is this ${q.name}?`), h("div", { class: "look" }, lighter(pic(q.face, "round big")), q.photo ? closer(whole(q.photo), q.photo) : ""),
         ...side ? [somebody(q), answers] : [h("div", { class: "like" }, h("span", { class: "dim" }, `${q.name}, for comparison`), ...q.like.map(f => pic(f))), answers, somebody(q)]);
-    card.append(h("p", { class: "dim far" }, `${num(at + 1)} of ${num(todo.length)}`, told && h("b", {}, told), done.length ? h("button", { class: "btn", onclick: undo }, "Back") : ""));
-    told = ""; main.replaceChildren(card); if (moved !== undefined) card.animate([{ opacity: 0, translate: "24px 0" }, { opacity: 1, translate: "0 0" }], { duration: 220, easing: "cubic-bezier(.2,.8,.2,1)" });
+    card.append(h("p", { class: "dim far" }, `${num(at + 1)} of ${num(todo.length)}`, side && h("span", { class: "hint" }, "Enter takes the marked answer, arrow keys move the mark, Z or the pointer zooms in"), done.length ? h("button", { class: "btn", onclick: undo }, "Back") : ""));
+    main.replaceChildren(card); since = performance.now(); picks = [...card.querySelectorAll(".really .btn:not(.save), .answers button")]; if (side && q.else[0]?.sure >= SURE) mark(0);
+    if (moved !== undefined) card.animate([{ opacity: 0, translate: "24px 0" }, { opacity: 1, translate: "0 0" }], { duration: 220, easing: "cubic-bezier(.2,.8,.2,1)" });
   };
   tools.replaceChildren(h("button", { class: "btn", onclick: back }, id && !side ? "Back to the photos" : "All people"));
-  here.keys = e => { const k = e.key.toLowerCase(); if (side && "ync".includes(k)) { if (k === "c") cant(); } else if (k === "y") { if (!todo[at]?.same?.b.real) say(true); }  // two names become one: only by clicking
+  here.keys = e => { const k = e.key.toLowerCase(), why = side && todo[at]?.face && WHY.find(w => w[0].toLowerCase() === k);
+    if (k === "enter") { if (on >= 0 && e.target.tagName !== "BUTTON") { e.preventDefault(); picks[on].click(); } } else if (k === "arrowright" || k === "arrowleft") { if (picks.length) { e.preventDefault(); const by = k === "arrowright" ? 1 : -1; mark(on < 0 ? (by > 0 ? 0 : picks.length - 1) : (on + by + picks.length) % picks.length); } }
+    else if (k === "z") $(".ask .where")?.closer?.(); else if (why) isThis(asBody(why[2])); else if (side && "ync".includes(k)) { if (k === "c") cant(); } else if (k === "y") { if (!todo[at]?.same?.b.real) say(true); }  // two names become one: only by clicking
     else if (k === "n") say(false); else if (k === " ") { e.preventDefault(); say(null); } else if (k === "backspace") undo(); else if (todo[at]?.else?.[+k - 1]) really(todo[at].else[+k - 1].name); else if (k === "a" && $("#really")) { e.preventDefault(); $("#really").focus(); } };
   await show();
 };

@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-from photovault.ai import family, learn, people, store
+from photovault.ai import family, learn, people, sides, store
 
 PEOPLE, DIM = 8, 64
 
@@ -376,3 +376,24 @@ def test_the_same_person_from_the_front_is_still_asked_about(world):
     c.commit()
     learn.learn(c)
     assert [(s["a"]["id"], s["b"]["id"]) for s in learn.same(c, 50)] == [(one, two)]
+
+
+def test_how_sure_the_first_suggestion_is(world):
+    assert learn._sure(.9, .3) == .96  # never more than what was measured
+    assert learn._sure(.6, .6) < .5 < learn._sure(.6, .5) < learn._sure(.6, .4)
+    clear = world.face(unit(world.who[2]))
+    between = world.face(unit(unit(world.who[0]) + unit(world.who[1])))
+    world.conn.commit()
+    got = learn._others(world.conn, {clear: None, between: None}, 5)
+    assert got[clear][0]["person"] == world.ids[2] and [len(v) for v in got.values()] == [5, 5]
+    assert got[clear][0]["sure"] > .9 > got[between][0]["sure"] and not any("sure" in e for v in got.values() for e in v[1:])
+
+
+def test_faces_from_the_side_with_a_sure_suggestion_come_first(world):
+    unsure = [world.face(unit(unit(world.who[k]) + unit(world.who[k + 1]))) for k in range(3)]
+    sure = [world.face(unit(world.who[k])) for k in range(3)]
+    world.conn.execute(f"UPDATE face SET side=.2, x1=.2, y1=.2, x2=.5, y2=.6 WHERE id IN ({','.join(map(str, unsure + sure))})")
+    world.conn.commit()
+    asked = sides.questions(world.conn)
+    assert {q["face"] for q in asked[:3]} == set(sure) and {q["face"] for q in asked[3:]} == set(unsure)
+    assert [q["else"][0]["person"] for q in sorted(asked[:3], key=lambda q: q["face"])] == world.ids[:3]
