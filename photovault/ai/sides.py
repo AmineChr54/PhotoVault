@@ -10,7 +10,6 @@ from . import learn, paths, people
 NOT_FOUND = -1
 BATCH = 40  # faces per write, about a second of work
 EASY = 3.5  # see waiting(): a large face alone in the photo, or one with somebody known around
-MAYBE = .2  # below that it is nobody with a name, see unlike()
 
 
 def number(points) -> float:
@@ -86,14 +85,16 @@ def fill(conn, cancel=None, faces=None, limit=None, tell=None) -> int:
 OPEN = (f"FROM face f LEFT JOIN photo p ON p.hash=f.hash WHERE f.person_id IS NULL AND f.rejected=0 AND f.marked<2 AND f.{people.FROM_SIDE} AND COALESCE(f.cluster, -1)<0 "
         f"AND f.id NOT IN ({people.LATER}) AND NOT EXISTS (SELECT 1 FROM question q WHERE q.face_id=f.id AND NOT EXISTS "
         "(SELECT 1 FROM not_person n WHERE n.face_id=q.face_id AND n.person_id=q.person_id))")
+REST = "EXISTS (SELECT 1 FROM unlikely u WHERE u.face_id=f.id)"  # look like nobody with a name
 
 
-def waiting(conn, have=None, limit=None) -> list:
+def waiting(conn, have=None, limit=None, rest=False) -> list:
     """Faces from the side without a name, in the order of learn.by_moment(). First the days where an answer is easy and worth it: a large
-    face, few people in the photo, somebody known close by. have: the paths the library still has; without its photo nobody is asked."""
+    face, few people in the photo, somebody known close by. have: the paths the library still has; without its photo nobody is asked. rest: instead
+    those that look like nobody with a name. The user is only asked about them if they want to."""
     learn.ready(conn)
     rows = conn.execute("SELECT f.id, f.hash, f.x1, (f.y2-f.y1)*MAX(COALESCE(p.height, 0), COALESCE(p.width, 0)) AS px, "
-                        f"(SELECT COUNT(*) FROM face o WHERE o.hash=f.hash AND o.rejected=0) AS n {OPEN}").fetchall()
+                        f"(SELECT COUNT(*) FROM face o WHERE o.hash=f.hash AND o.rejected=0) AS n {OPEN} AND {'' if rest else 'NOT '}{REST}").fetchall()
     if have is not None:
         there = learn.with_photo(conn, have)
         rows = [r for r in rows if r["hash"] in there]
@@ -106,21 +107,9 @@ def waiting(conn, have=None, limit=None) -> list:
     return [r["id"] for r in (learn.first(ordered, limit) if limit else ordered)]
 
 
-def unlike(conn, have=None) -> tuple:
-    """(faces waiting that look like nobody with a name, how many others wait). Takes some seconds."""
-    from . import sure
-    ids, w, how = waiting(conn, have), sure.World(conn), learn.state(conn)
-    how = how if how.get("version") == sure.VERSION else sure.study(w)
-    if not how:
-        raise ValueError("Name a few more people first")
-    face, who, p = sure.judge(w, how)
-    known = {int(w.ids[k]) for k, q, s in zip(face, who, p) if int(q) in w.someone and s >= MAYBE}
-    return [i for i in ids if i not in known], sum(i in known for i in ids)
-
-
-def questions(conn, have=None, limit=40) -> list:
+def questions(conn, have=None, limit=40, rest=False) -> list:
     """Who is this? [{"face", "else": the most likely people}], see waiting(). A few more than limit, if
     the last photo has more."""
-    ids = waiting(conn, have, limit)
+    ids = waiting(conn, have, limit, rest)
     likely = learn._others(conn, dict.fromkeys(ids), 5)
     return [{"face": i, "else": likely.get(i, [])} for i in ids]

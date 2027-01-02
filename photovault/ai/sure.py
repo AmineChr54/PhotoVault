@@ -23,6 +23,7 @@ PLAIN = .6      # so alike that nothing else has to be looked at: 1 of 3,000 was
 SURE = .95      # named by itself from here on. Tried on faces named by hand: 13 of 5,570 names were wrong, with whole days hidden 18 of 4,890
 KEEP = .9       # a name it got by itself is taken away again below this
 ASK = .6        # worth a question: about 8 of 10 are right
+MAYBE = .2      # below that it looks like nobody with a name: nobody is asked who it is. Of 307 faces from the side that were left in the end, 299 were below
 NUMBERS = 23    # for each (face, person), see rows()
 VERSION = 2     # of what they mean
 ROUNDS, SHARP = 60, 16  # of training, see _head(). More rounds did not find more

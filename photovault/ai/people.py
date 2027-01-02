@@ -291,7 +291,6 @@ SHOWN = ("cluster>=0 AND person_id IS NULL AND rejected=0 GROUP BY cluster "  # 
          "HAVING (COUNT(*)>=? OR MAX(id IN (SELECT face_id FROM not_person)))")
 LATER = "SELECT face_id FROM ask_later WHERE until>CAST(strftime('%s','now') AS INTEGER)"
 LATER_DAYS = 30
-NEVER = 2 ** 40  # "until" of a face nobody is asked about any more, unless it looks like somebody with a name one day
 
 
 def _asked(later) -> str:
@@ -352,15 +351,6 @@ def ask_later(conn, cluster=None, face=None, on=True) -> None:
                          [(LATER_DAYS * 86400, i) for i in ids])
     else:
         conn.executemany("DELETE FROM ask_later WHERE face_id=?", [(i,) for i in ids])
-
-
-@_whole
-def ask_never(conn, faces) -> int:
-    """Nobody is asked any more who these unnamed faces are. Nothing is said about them: should one look like somebody who gets a name
-    later, "Is this them?" still comes. Returns how many it were."""
-    _write(conn)
-    return sum(conn.execute("INSERT OR REPLACE INTO ask_later(face_id, until) SELECT id, ? FROM face WHERE id=? AND person_id IS NULL AND rejected=0",
-                            (NEVER, int(i))).rowcount for i in faces)
 
 
 @_whole

@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-from photovault.ai import eras, family, learn, people, sides, store, undo
+from photovault.ai import eras, family, learn, people, sides, store
 
 PEOPLE, DIM = 8, 64
 
@@ -42,6 +42,10 @@ def world(tmp_path):
     yield w
     assert not c.in_transaction
     c.close()
+
+
+def blurry(w, k):
+    return unit(w.look(k) + unit(w.rng.normal(size=DIM)) * .8)
 
 
 def test_too_little_to_learn_from(tmp_path):
@@ -429,25 +433,31 @@ def test_who_was_around_then_and_there(world):
     assert learn._others(conn, {face: None})[face][0]["person"] == b
 
 
-def test_nobody_is_asked_about_the_rest(world):
+def test_nobody_is_asked_about_faces_that_look_like_nobody(world):
     conn = world.conn
-    known, other = world.face(world.look(0)), world.face(unit(world.who[PEOPLE]))
+    known, other = world.face(blurry(world, 0)), world.face(unit(world.who[PEOPLE]))
     conn.execute("UPDATE face SET side=.2 WHERE id IN (?,?)", (known, other))
     conn.commit()
-    assert sides.unlike(conn) == ([other], 1)
-    log = undo.Log()
-    n, back = log.run(conn, lambda: people.ask_never(conn, [other, known]))
-    assert n == 2 and sides.waiting(conn) == []
-    conn.execute("INSERT INTO question VALUES (?,?,.8)", (known, world.ids[0]))  # it looks like somebody now: asked again
+    assert set(sides.waiting(conn)) == {known, other} and sides.waiting(conn, rest=True) == []  # not looked at yet
+    learn.learn(conn)
+    conn.execute("UPDATE face SET person_id=NULL WHERE id=?", (known,))
+    conn.execute("DELETE FROM question")
     conn.commit()
-    assert [q["face"] for q in learn.questions(conn)] == [known] and learn.count(conn) == 1
-    people.ask_later(conn, face=known)
-    assert learn.questions(conn) == []
-    log = undo.Log()
-    n, back = log.run(conn, lambda: people.ask_never(conn, [other]))
-    log.undo(conn, back) if back else None
-    assert people.strangers(conn, [other, world.named[0], 99999]) == 1 and world.owner(world.named[0]) == world.ids[0]
-    assert conn.execute("SELECT kind FROM person WHERE id=?", (world.owner(other),)).fetchone()[0] == "stranger"
+    assert sides.waiting(conn) == [known] and sides.waiting(conn, rest=True) == [q["face"] for q in sides.questions(conn, rest=True)] == [other]
+    new = conn.execute("INSERT INTO person(name) VALUES ('Nora')").lastrowid  # now it does look like somebody
+    for _ in range(12):
+        world.face(unit(world.who[PEOPLE] + world.rng.normal(size=DIM) * .1), new, 1)
+    conn.commit()
+    learn.learn(conn)
+    assert sides.waiting(conn, rest=True) == [] and (world.owner(other) == new or learn.questions(conn, new))
+
+
+def test_strangers_in_a_photo_all_at_once(world):
+    conn = world.conn
+    a, b = (world.face(unit(world.who[PEOPLE + k]), photo="crowd") for k in range(2))
+    conn.commit()
+    assert people.strangers(conn, [a, b, world.named[0], 99999]) == 2 and world.owner(world.named[0]) == world.ids[0]
+    assert {conn.execute("SELECT kind FROM person WHERE id=?", (world.owner(f),)).fetchone()[0] for f in (a, b)} == {"stranger"}
 
 
 def test_faces_from_the_side_with_a_sure_suggestion(world):

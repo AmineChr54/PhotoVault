@@ -544,7 +544,12 @@ def test_faces_from_the_side_are_asked_about(faces):
     r = ask("/api/strangers", "POST", {"faces": [face]})[1]
     assert r["faces"] == 1 and ask("/api/questions?side=1")[1]["questions"] == []
     ask("/api/people_undo", "POST", {"n": r["undo"]})
-    assert ask("/api/sides_rest", "POST", {})[0].status == 400  # too few names to tell
+    ai.execute("INSERT INTO unlikely(face_id) VALUES (?)", (face,))
+    ai.commit()
+    d = ask("/api/questions?side=1")[1]
+    assert d["questions"] == [] and d["rest"] == 1 and ask("/api/people")[1]["sides"] == 0 and [q["face"] for q in ask("/api/questions?side=1&rest=1")[1]["questions"]] == [face]
+    ai.execute("DELETE FROM unlikely")
+    ai.commit()
     r = ask("/api/this_is", "POST", {"face": face, "label": "unclear"})[1]
     assert ask("/api/questions?side=1")[1]["questions"] == []
     ask("/api/people_undo", "POST", {"n": r["undo"]})

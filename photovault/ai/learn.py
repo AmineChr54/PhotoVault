@@ -19,6 +19,8 @@ SCHEMA = (
     "CREATE TABLE IF NOT EXISTS question (face_id INTEGER PRIMARY KEY, person_id INTEGER NOT NULL, score REAL NOT NULL)",
     "CREATE TABLE IF NOT EXISTS same_person (a INTEGER NOT NULL, b INTEGER NOT NULL, score REAL NOT NULL, PRIMARY KEY (a, b))",
     "CREATE TABLE IF NOT EXISTS not_same (a INTEGER NOT NULL, b INTEGER NOT NULL, PRIMARY KEY (a, b))",
+    "CREATE TABLE IF NOT EXISTS unlikely (face_id INTEGER PRIMARY KEY)",  # looks like nobody with a name, found out by learn()
+    "CREATE TRIGGER IF NOT EXISTS unlikely_goes_with_face AFTER DELETE ON face BEGIN DELETE FROM unlikely WHERE face_id=OLD.id; END",
     "CREATE TRIGGER IF NOT EXISTS question_goes_with_person AFTER DELETE ON person BEGIN DELETE FROM question WHERE person_id=OLD.id; "
     "DELETE FROM same_person WHERE OLD.id IN (a, b); DELETE FROM not_same WHERE OLD.id IN (a, b); END",
 )
@@ -28,7 +30,7 @@ SAME = .45  # two people who are this alike on average may be one
 
 
 def ready(conn) -> None:
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='question_goes_with_person'").fetchone():
+    if conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('question_goes_with_person', 'unlikely_goes_with_face')").fetchone()[0] < 2:
         for sql in SCHEMA:
             conn.execute(sql)
 
@@ -164,11 +166,13 @@ def learn(conn, write=None) -> dict | None:
     limits = {**how, "faces": n, "sure": sure.SURE, "keep": sure.KEEP, "maybe": sure.ASK}
     face, who, p = sure.judge(w, how)
     got = [int(i) for i in w.ids[face]], [int(x) for x in who], [float(x) for x in p], _pairs(w)
-    return (write or (lambda save: save()))(lambda: _save(conn, limits, then, *got))
+    may_be = {i for i, x, s in zip(*got[:3]) if x in w.someone and s >= sure.MAYBE}
+    unlikely = [int(i) for i in w.ids[~w.hand] if int(i) not in may_be]
+    return (write or (lambda save: save()))(lambda: _save(conn, limits, then, *got, unlikely))
 
 
 @_whole
-def _save(conn, limits, then, ids, who, sure, alike) -> dict:
+def _save(conn, limits, then, ids, who, sure, alike, unlikely=()) -> dict:
     """then: the names of people and the owners of faces when learn() began. What changed since is left as it is now."""
     _write(conn)
     face = {r["id"]: r for r in conn.execute("SELECT id, hash, person_id, manual, rejected, marked, side FROM face")}
@@ -201,6 +205,8 @@ def _save(conn, limits, then, ids, who, sure, alike) -> dict:
         if fits and limits["maybe"] <= s < limits["sure"]:
             conn.execute("INSERT INTO question(face_id, person_id, score) VALUES (?,?,?)", (i, p, s))
             out["questions"] += 1
+    conn.execute("DELETE FROM unlikely")
+    conn.executemany("INSERT INTO unlikely(face_id) SELECT id FROM face WHERE id=? AND person_id IS NULL AND rejected=0", [(i,) for i in unlikely])
     conn.execute("DELETE FROM same_person")
     refused = {(r["a"], r["b"]) for r in conn.execute("SELECT a, b FROM not_same")}
     for a, b, s in alike:
@@ -216,7 +222,7 @@ def _save(conn, limits, then, ids, who, sure, alike) -> dict:
 OPEN = ("FROM question q JOIN face f ON f.id=q.face_id JOIN person p ON p.id=q.person_id WHERE f.manual=0 AND f.rejected=0 AND p.hidden=0 AND p.kind='' "
         "AND NOT EXISTS (SELECT 1 FROM person h WHERE h.id=f.person_id AND h.hidden=1) "
         "AND NOT EXISTS (SELECT 1 FROM not_person n WHERE n.face_id=q.face_id AND n.person_id=q.person_id) "
-        f"AND q.face_id NOT IN ({people.LATER} AND until<>{people.NEVER}) AND (?1 IS NULL OR q.person_id=?1)")
+        f"AND q.face_id NOT IN ({people.LATER}) AND (?1 IS NULL OR q.person_id=?1)")
 
 
 def with_photo(conn, have) -> set:

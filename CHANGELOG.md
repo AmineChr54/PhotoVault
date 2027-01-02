@@ -6,7 +6,7 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 ### Added
 - Who is this? and Is this them? go photo by photo and day by day, the newest first. Above the photo you see the trip or section of life, the date, the place and who is named in it already.
 - Suggestions for faces know who was around at that time and in that country: a friend who was never in photos from there moves down.
-- "I don't know these" (R) answers for everybody left in a photo at once, and "Don't ask about the rest" ends the list of side faces except for those who may be somebody you know. Both with Undo.
+- Photo Vault no longer asks about side faces that look like nobody you named. They wait in the background and come up if they look like somebody you name later. "I don't know these" (R) answers for everybody left in a photo at once.
 - People: Photo Vault now trains on all the faces you named, only on this PC, and learns what sets each person apart from all the others. On photos from new days it names clearly more faces by itself, as reliably as before.
 - Tidy up: "Keep" (or the key K, also in the large view) takes photos you are sure about off the list for good, "Keep all" a whole page, both with Undo.
 - Tidy up: a black picture or a document can be set aside also if it was the last one of a near-identical series, and one changed photo no longer blocks the whole selection.
