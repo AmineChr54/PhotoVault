@@ -4,7 +4,7 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 
 ## Unreleased
 ### Added
-- Import of a Google Photos export (#70), still without a page in the app: new pictures and videos go from the Takeout zips to the external drives in full and as lighter copies into the library, with the date and place Google knows if the file has none. A check then says for every file in the zips whether it is on two external drives. The zips are never changed or deleted.
+- Import of a Google Photos export (#70), still without a page in the app: new pictures and videos go from the Takeout zips to the external drives in full and as lighter copies into the library, with the date and place Google knows if the file has none, and your favourites. A check then says for every file in the zips whether it is on two external drives. The zips are never changed or deleted.
 - Sorting and lighter copies can be undone in any order. Before sorting, whatever a crash left half done is repaired first.
 - Clearer folders when sorting: years at the top, a trip in its own folder (2026-04 Berlin), chats by app, own folders keep their name. Zip files are never moved.
 - Better pictures on Life (#70): a period named after a place shows photos from there, and blurry, dark and accidental pictures, screens and documents stay away. The pictures are spread over the whole time and change each time. Each one has a menu, also with a right click: "Use as cover", "Don't show here" (with Undo, the photo itself stays) and "Open photo". A button next to the name brings up other pictures.

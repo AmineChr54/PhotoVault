@@ -775,8 +775,9 @@ def _pc_short(settings, rows, goals) -> str:
     return ""
 
 
-def _to_drive(conn, settings, goal, row, src, cancel, tick) -> str | None:
-    """Path of the verified original on this drive. None if it could not be put there; goal["problem"] says why."""
+def _to_drive(conn, settings, goal, row, src, cancel, tick, skip=()) -> str | None:
+    """Path of the verified original on this drive. None if it could not be put there; goal["problem"] says why. skip: folders where
+    a copy that is there already does not count."""
     if goal["problem"] == GONE:
         return None
     try:
@@ -785,7 +786,7 @@ def _to_drive(conn, settings, goal, row, src, cancel, tick) -> str | None:
         for r in conn.execute("SELECT path FROM originals WHERE volume=? AND size=? AND hash=?",
                               (goal["volume"], row["size"], row["hash"])).fetchall():
             st = stat_of(r["path"])
-            if st and st.st_size == row["size"] and not originals.inside(r["path"], _own(settings)) and \
+            if st and st.st_size == row["size"] and not originals.inside(r["path"], [*_own(settings), *skip]) and \
                     _read(r["path"], cancel)[0] == row["sha256"]:  # the lighter copy will rely on it
                 return r["path"]
         if shutil.disk_usage(goal["root"]).free < row["size"] + RESERVE:
