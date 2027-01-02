@@ -24,6 +24,7 @@ DB_DIR = "_PhotoVault_Database"
 RESTORED = os.path.join(config._pictures(), "_Restored")
 MTIME_SLACK = originals.MTIME_SLACK
 SYSTEM = {"system volume information", "$recycle.bin"}  # at the top of every drive, belongs to Windows and can't be read
+_UNFINISHED = re.compile(r"(.+)\.\d+\.pvtmp", re.S)  # what run() calls a copy until it is complete: name, process
 ASK_FILES, ASK_SHARE = 20, 0.2  # ask first if more files than both of these would go from a mirror to the archive
 
 
@@ -31,9 +32,10 @@ def _noop(*a):
     pass
 
 
-def _listing(root, cancel=None, errors=None, linked=None):
+def _listing(root, cancel=None, errors=None, linked=None, unfinished=None):
     """{relative path: (size, mtime)}. Whatever could not be read is added to `errors` ({relative path: why}): a file that is
-    merely unreadable must never be mistaken for a deleted one. `linked(folder)`: why a link must not be entered, or nothing."""
+    merely unreadable must never be mistaken for a deleted one. `linked(folder)`: why a link must not be entered, or nothing.
+    `unfinished`: a list for the copies that were cut off, they are never part of the result."""
     out = {}
     errors = {} if errors is None else errors
 
@@ -53,9 +55,11 @@ def _listing(root, cancel=None, errors=None, linked=None):
             dns[:] = [d for d in dns if d.lower() not in SYSTEM]
         dns[:] = [d for d in dns if not closed(os.path.join(dp, d))]
         for n in fns:
+            p = os.path.join(dp, n)
+            if unfinished is not None and _UNFINISHED.fullmatch(n):
+                unfinished.append(os.path.relpath(p, root))
             if n.lower() in config.IGNORE_NAMES or n.endswith(".pvtmp"):
                 continue
-            p = os.path.join(dp, n)
             try:
                 st = os.stat(p)
             except OSError as e:
@@ -69,10 +73,10 @@ def _whole_drive(p) -> bool:
     return any(not os.path.splitdrive(x)[1].strip("\\/") for x in (os.path.abspath(p), os.path.realpath(p)))
 
 
-def _mirror_listing(src, dst, cancel=None, errors=None):
+def _mirror_listing(src, dst, cancel=None, errors=None, unfinished=None):
     """_listing of a mirror. Nobody knows whose files are behind a link in there, so it is never entered. What is not backed
     up (any more) from a whole drive is left alone there too."""
-    t = _listing(dst, cancel, errors, lambda p: f"{p} is a link, so nothing was backed up there. Remove the link, then back up again")
+    t = _listing(dst, cancel, errors, lambda p: f"{p} is a link, so nothing was backed up there. Remove the link, then back up again", unfinished)
     return {r: x for r, x in t.items() if r.split(os.sep)[0].lower() not in SYSTEM} if _whole_drive(src) else t
 
 
@@ -334,6 +338,17 @@ def _large(counts) -> list:
     return [dict(g) for g in counts if g["files"] and (everywhere or large(g["files"], g["of"]))]
 
 
+def _begins_with(path, part, cancel=None) -> bool:
+    """Is everything in the file `part` also at the beginning of this file?"""
+    with open(part, "rb") as a, open(path, "rb") as b:
+        while data := a.read(hashing.CHUNK):
+            if cancel is not None and cancel.is_set():
+                raise InterruptedError
+            if b.read(len(data)) != data:
+                return False
+    return True
+
+
 def _size(path) -> int:
     st = originals.stat_of(path)
     return st.st_size if st else 0
@@ -365,9 +380,9 @@ def plan(settings, progress=_noop, cancel=None, conn=None, known=None) -> dict:
             continue
         progress(0, 0, f"Comparing {src} with backup...")
         dst = dest_for(settings, src)
-        unreadable, closed = {}, {}
+        unreadable, closed, unfinished = {}, {}, []
         s = _listing(src, cancel, unreadable, linked)
-        t, case = _same_names(s, _mirror_listing(src, dst, cancel, closed))
+        t, case = _same_names(s, _mirror_listing(src, dst, cancel, closed, unfinished))
         if not os.path.isdir(src):  # the drive dropped out while it was being listed
             result["missing_sources"].append(src)
             result["problems"].append(f"Folder disappeared, not backed up: {src}")
@@ -396,7 +411,7 @@ def plan(settings, progress=_noop, cancel=None, conn=None, known=None) -> dict:
         nbytes = sum(s[r][0] for r in new + changed)
         result["sources"].append({"src": src, "dst": dst, "new": new, "changed": changed,
                                   "removed": removed, "moved": moved, "beside": c["beside"], "bytes": nbytes, "files": len(s),
-                                  "case": case, "stay": set(c["stay"])})
+                                  "case": case, "stay": set(c["stay"]), "unfinished": unfinished})
         going.append({"src": src, "files": len(removed) + len(changed), "of": len(t)})
         result["new"] += len(new)
         result["changed"] += len(changed)
@@ -485,6 +500,19 @@ def run(conn, settings, progress=_noop, cancel=None, yes=None, data=(), part=Fal
                          (drive + now, len(was) + 1, now, volume, was + os.sep))
         conn.commit()
 
+    def clean(src_root, dst_root, unfinished):
+        """Take away what an earlier backup was copying when the drive was unplugged. Only where the library still has that file and
+        nothing else is in the copy, byte for byte."""
+        for rel in unfinished:
+            stop()
+            tmp, src = os.path.join(dst_root, rel), os.path.join(src_root, _UNFINISHED.fullmatch(rel)[1])
+            with contextlib.suppress(OSError):
+                check(os.path.dirname(tmp), dst_root)
+                regular(tmp)
+                if os.path.isfile(src) and _begins_with(src, tmp, cancel):
+                    os.remove(tmp)
+        stop()  # suppressed above
+
     def recase(dst_root, rel, old, stays) -> int:
         """The same file with other upper and lower case, also in the names of its folders. Only the looks: if it does not work, the
         file is still found under its new name."""
@@ -550,6 +578,8 @@ def run(conn, settings, progress=_noop, cancel=None, yes=None, data=(), part=Fal
     cased, waiting = set(), []
     try:
         for s in p["sources"]:
+            if is_ours(s["dst"]):
+                clean(s["src"], s["dst"], s["unfinished"])
             _claim(s["dst"])
         # First what only gets another name there. Nothing is archived or copied yet
         for s, count in zip(list(p["sources"]), p["counts"]):

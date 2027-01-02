@@ -4,12 +4,14 @@ Each of them gets three things into its folder:
     1. the originals it does not have: of what came from the phone or Google, and of every lighter copy (phone.catch_up)
     2. a copy of the sorted library, just like on this PC (core/backup.py with its mirror and archive)
     3. what the user told the app: the index, the settings and the names of people
+Before that it looks for new and moved files in the library, because the index says which originals belong to it.
 Drives are found by their volume, not by their letter. What goes wrong with one never stops the other, and only a drive that got
 all of it has a new "last backup". Without chosen drives it is the backup of one folder as before."""
+import dataclasses
 import os
 import time
 
-from . import backup, config, db, originals, phone
+from . import backup, config, db, originals, phone, scanner
 
 AWAY = "It is not connected"
 DEFAULT = {"copied": 0, "updated": 0, "archived": 0, "moved": 0, "bytes": 0, "errors": 0, "lighter": 0, "beside": 0}
@@ -119,6 +121,24 @@ def _one(conn, settings, t, progress, cancel, yes, data) -> dict:
     return out
 
 
+def _look(conn, settings, progress, cancel) -> str:
+    """Bring the index up to date. An empty string, or why some files of the sorted library may be missing in it. A lighter copy that was
+    moved by hand would not be found otherwise, and nobody would notice that a drive does not have its original."""
+    root = settings.organized_root
+    progress(0, 0, "Looking for new and moved files")
+    if not originals.inside(root, settings.existing_roots()):
+        settings = dataclasses.replace(settings, library_roots=[*settings.library_roots, root])
+    try:
+        bad = scanner.scan(settings, progress, cancel, conn)["unreadable"]
+    except InterruptedError:
+        raise
+    except Exception as e:  # whatever it was, the drives still get what is known. Only not a new date
+        conn.rollback()
+        return str(e) or e.__class__.__name__
+    bad = [p for p in bad if originals.inside(p, [root]) and os.path.relpath(p, root).split(os.sep)[0].lower() not in backup.SYSTEM]
+    return f"{bad[0]} could not be read" if bad else ""
+
+
 def _not_all(missing) -> str:
     """Why a drive is not complete although its mirror is. missing: see phone.catch_up(), None if the drive was not there then."""
     if missing is None:
@@ -145,7 +165,11 @@ def run(conn, settings, progress=_noop, cancel=None, yes=None, data=()) -> dict:
     t0, goals = time.time(), phone.targets(settings)
     if not any(t["state"] == "ready" for t in goals):
         raise RuntimeError("Nothing was backed up. " + ". ".join(f"{_name(t)}: {_problem(settings, t)}" for t in goals))
-    later = phone.catch_up(conn, settings, progress, cancel)
+    try:
+        stale = _look(conn, settings, progress, cancel)
+        later = phone.catch_up(conn, settings, progress, cancel)
+    except InterruptedError:
+        later = {"status": "cancelled", "files": 0, "needed": 0, "drives": []}
     got = {_key(g): g["missing"] for g in later["drives"]}
     drives = []
     for t in goals:
@@ -155,7 +179,9 @@ def run(conn, settings, progress=_noop, cancel=None, yes=None, data=()) -> dict:
             continue
         mine = (yes or {}).get(_key(t)) if isinstance((yes or {}).get(_key(t)), dict) else None
         d = _one(conn, settings, t, progress, cancel, mine, data)
-        if d["status"] in ("ok", "failed", "ask") and (why := _not_all(got.get(_key(t)))):
+        why = ". ".join(x for x in (stale and f"Originals may be missing, because looking for new and moved files did not work: {stale}",
+                                    _not_all(got.get(_key(t)))) if x)
+        if d["status"] in ("ok", "failed", "ask") and why:
             d.update(status="failed" if d["status"] == "ok" else d["status"], message=". ".join(x for x in (d["message"], why) if x))
             d["files"] += [f"{name}: the original is not there, {x}" for name, x in got.get(_key(t)) or ()]
         if d["status"] == "ok":

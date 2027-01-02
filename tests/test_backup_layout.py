@@ -193,7 +193,7 @@ def test_a_link_in_a_mirror_changes_nothing_where_it_leads(env, monkeypatch, cas
     before = {f: (theirs / f).read_bytes() for f in files(theirs)}
     junction(link, theirs)
     if late:
-        monkeypatch.setattr(backup, "_mirror_listing", lambda src, dst, cancel=None, errors=None: backup._listing(dst, cancel))
+        monkeypatch.setattr(backup, "_mirror_listing", lambda src, dst, cancel=None, errors=None, unfinished=None: backup._listing(dst, cancel))
     r = backup.run(conn, s)
     assert {f: (theirs / f).read_bytes() for f in files(theirs)} == before
     assert r["archived"] == 0 and not os.path.exists(tmp / "Backup" / backup.ARCHIVE)

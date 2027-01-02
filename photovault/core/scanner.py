@@ -29,12 +29,14 @@ def _meta(item, roots):
             d.strftime("%Y-%m-%d %H:%M:%S"), src, cam, w, h)
 
 
-def walk_roots(settings, progress=_noop, cancel=None):
+def walk_roots(settings, progress=_noop, cancel=None, unreadable=None):
+    """[(path, size, modified time)]. Folders and files that could not be read are added to the list `unreadable`."""
+    unreadable = [] if unreadable is None else unreadable
     qdir = os.path.normcase(os.path.abspath(settings.quarantine_dir))
     found = []
     last = 0
     for root in settings.existing_roots():
-        for dp, dns, fns in os.walk(root):
+        for dp, dns, fns in os.walk(root, onerror=lambda e, root=root: unreadable.append(e.filename or root)):
             if cancel is not None and cancel.is_set():
                 raise InterruptedError
             dns[:] = [d for d in dns if os.path.normcase(os.path.abspath(os.path.join(dp, d))) != qdir]
@@ -45,6 +47,7 @@ def walk_roots(settings, progress=_noop, cancel=None):
                 try:
                     st = os.stat(p)
                 except OSError:
+                    unreadable.append(p)
                     continue
                 found.append((p, st.st_size, st.st_mtime))
             if len(found) - last >= 2000:
@@ -54,10 +57,11 @@ def walk_roots(settings, progress=_noop, cancel=None):
 
 
 def scan(settings, progress=_noop, cancel=None, conn=None) -> dict:
+    """Returns {"total", "new_or_changed", "removed", "seconds", "unreadable": paths that could not be looked at}."""
     conn = conn or db.connect()
-    roots = settings.existing_roots()
+    roots, unreadable = settings.existing_roots(), []
     t0 = time.time()
-    found = walk_roots(settings, progress, cancel)
+    found = walk_roots(settings, progress, cancel, unreadable)
     existing = {r["path"]: (r["size"], r["mtime"]) for r in conn.execute("SELECT path, size, mtime FROM files")}
 
     # When the date/metadata rules change, INDEX_VERSION is bumped and every file is re-read once.
@@ -106,7 +110,7 @@ def scan(settings, progress=_noop, cancel=None, conn=None) -> dict:
     db.set_meta(conn, "last_scan", time.time())
     db.set_meta(conn, "index_version", INDEX_VERSION)
     conn.commit()
-    return {"total": len(found), "new_or_changed": len(todo), "removed": removed,
+    return {"total": len(found), "new_or_changed": len(todo), "removed": removed, "unreadable": unreadable,
             "seconds": round(time.time() - t0, 1)}
 
 

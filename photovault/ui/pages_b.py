@@ -393,7 +393,7 @@ class BackupPage(Page):
 
         def done(r):
             if r.get("ask"):
-                if confirm(self, "Backup", r["ask"]):
+                if confirm(self, "Backup", "\n".join([*r["notices"], r["ask"]])):
                     self.backup_now(r["yes"])
                 else:
                     big_result(self.result, "Nothing was backed up.", WARN)

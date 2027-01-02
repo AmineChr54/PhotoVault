@@ -328,11 +328,11 @@ def test_backup_source_that_drops_out_while_listing(env, monkeypatch):
     before = db.get_meta(conn, "last_backup")
     real = backup._listing
 
-    def listing(root, cancel=None, errors=None, linked=None):
+    def listing(root, cancel=None, errors=None, linked=None, unfinished=None):
         if root == str(org):
             os.rename(org, tmp / "unplugged")
             return {}
-        return real(root, cancel, errors, linked)
+        return real(root, cancel, errors, linked, unfinished)
     monkeypatch.setattr(backup, "_listing", listing)
     r = backup.run(conn, s)
     assert r["status"] == "incomplete" and r["archived"] == 0 and str(org) in r["missing_sources"]
@@ -409,8 +409,8 @@ def test_backup_never_replaces_an_unlisted_target_file(env, monkeypatch):
     write(str(org / "a.jpg"), b"new")
     write(str(tmp / "Backup" / "Photos" / "a.jpg"), b"older")
     real = backup._listing
-    monkeypatch.setattr(backup, "_listing", lambda root, cancel=None, errors=None, linked=None:
-                        {} if "Backup" in root else real(root, cancel, errors, linked))
+    monkeypatch.setattr(backup, "_listing", lambda root, cancel=None, errors=None, linked=None, unfinished=None:
+                        {} if "Backup" in root else real(root, cancel, errors, linked, unfinished))
     backup.run(conn, s)
     kept = [p.read_bytes() for p in (tmp / "Backup" / backup.ARCHIVE).rglob("a.jpg")]
     assert kept == [b"older"]

@@ -402,6 +402,102 @@ def test_what_nobody_misses_does_not_hold_up_the_date(two):
     assert go(two)["status"] == "ok"
 
 
+@pytest.mark.parametrize("what", ["file", "folder"])
+def test_a_lighter_copy_that_was_renamed_by_hand(two, what):
+    """In Explorer, and nothing was scanned since. F never had its original."""
+    (two.tmp / "F").rename(two.tmp / "away")
+    a, raw = make_lighter(two)
+    (two.tmp / "away").rename(two.tmp / "F")
+    now = two.lib / ("Trip/z.jpg" if what == "file" else "Sorted/a.jpg")
+    os.rename(a, now) if what == "file" else (two.lib / "Trip").rename(two.lib / "Sorted")
+    texts = []
+    r = drives.run(two.conn, two.s, lambda i, n, text="": texts.append(text))
+    assert (r["status"], r["originals"]) == ("ok", 1) and len(full(two, "F", raw)) == 1 and last(two, 2) == [True, True]
+    assert texts[0] == "Looking for new and moved files" and any(t.startswith("Working out which originals") for t in texts)
+    assert [x[0] for x in two.conn.execute("SELECT path FROM files WHERE path LIKE '%Trip%' OR path LIKE '%Sorted%'")] == [str(now)]
+
+
+def test_the_library_is_looked_at_even_if_it_is_no_library_folder(two):
+    (two.tmp / "F").rename(two.tmp / "away")
+    a, raw = make_lighter(two)
+    (two.tmp / "away").rename(two.tmp / "F")
+    os.rename(a, two.lib / "z.jpg")
+    two.s.library_roots = [str(two.tmp / "nothing")]
+    assert drives.run(two.conn, two.s)["status"] == "ok" and len(full(two, "F", raw)) == 1
+
+
+def test_no_new_date_when_looking_for_files_fails(two, monkeypatch):
+    def broken(*a):
+        raise sqlite3.OperationalError("disk I/O error")
+    monkeypatch.setattr(scanner, "scan", broken)
+    r = drives.run(two.conn, two.s)
+    assert [d["status"] for d in r["drives"]] == ["failed"] * 2 and "disk I/O error" in r["error_list"][0] and last(two, 2) == [False, False]
+    assert r["copied"] == 4 and read(mirror(two, "E") / "Chats" / "b.jpg") == b"B" * 60  # what is there is saved anyway
+
+
+def test_no_new_date_when_a_folder_can_not_be_looked_at(two, monkeypatch):
+    real = scanner.walk_roots
+
+    def walk(s, progress, cancel, unreadable):
+        unreadable += [str(two.tmp / "elsewhere" / "x"), *([str(two.lib / "Chats")] if bad else [])]
+        return real(s, progress, cancel, unreadable)
+    monkeypatch.setattr(scanner, "walk_roots", walk)
+    bad = True
+    r = drives.run(two.conn, two.s)
+    assert r["status"] == "incomplete" and "Chats could not be read" in r["error_list"][0] and last(two, 2) == [False, False]
+    bad = False
+    assert drives.run(two.conn, two.s)["status"] == "ok"
+
+
+def test_unreadable_folders_are_told_by_the_scan(two, monkeypatch):
+    real = os.scandir
+
+    def scandir(p):
+        if str(p) == str(two.lib / "Chats"):
+            raise PermissionError(13, "Access is denied", str(p))
+        return real(p)
+    assert scanner.scan(two.s, conn=two.conn)["unreadable"] == []
+    monkeypatch.setattr(os, "scandir", scandir)
+    assert scanner.scan(two.s, conn=two.conn)["unreadable"] == [str(two.lib / "Chats")]
+
+
+@pytest.mark.parametrize("when", ["Looking for new", "Working out which"])
+def test_stopped_before_anything_is_copied(two, when):
+    stop = threading.Event()
+    r = drives.run(two.conn, two.s, lambda i, n, text="": text.startswith(when) and stop.set(), stop)
+    assert r["status"] == "cancelled" and [d["status"] for d in r["drives"]] == ["cancelled"] * 2 and last(two, 2) == [False, False]
+    assert not mirror(two, "E").exists() and db.get_meta(two.conn, "last_backup") is None
+
+
+# ---------- what was cut off ----------
+def test_unfinished_copies_of_an_earlier_backup_go(two):
+    go(two)
+    put(two, "new.jpg", b"new photo" * 9)
+    for d in "EF":
+        for n, data in (("new.jpg.99999999.pvtmp", b"new photo" * 4), ("Chats/b.jpg.99999999.pvtmp", b"B" * 60),  # ours
+                        ("Chats/gone.jpg.99999999.pvtmp", b"B" * 9), ("2026/2026-05/a.jpg.99999999.pvtmp", b"AAx"),  # has something of its own
+                        ("b.jpg.pvtmp", b"B"), ("notes.pvtmp", b"n")):
+            (mirror(two, d) / n).write_bytes(data)
+        for p in (two.tmp / d / "Mine" / phone.STORE / phone.TEMP, two.tmp / d / "Mine" / phone.STORE / "Old" / phone.TEMP, two.tmp / d / "Mine" / "c.jpg.1.pvtmp"):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"half")
+    r = go(two)
+    assert (r["status"], r["copied"], r["archived"]) == ("ok", 2, 0)
+    for d in "EF":
+        left = sorted(str(p.relative_to(two.tmp / d / "Mine")).replace(os.sep, "/") for p in (two.tmp / d).rglob("*.pvtmp"))
+        assert left == ["Phone/Old/photovault-copy.pvtmp", "Photos/2026/2026-05/a.jpg.99999999.pvtmp", "Photos/Chats/gone.jpg.99999999.pvtmp",
+                        "Photos/b.jpg.pvtmp", "Photos/notes.pvtmp", "c.jpg.1.pvtmp"]
+
+
+def test_nothing_is_cleaned_in_a_folder_that_is_not_ours(two):
+    two.s.phone_targets, two.s.backup_target = [], str(two.tmp / "Disk")
+    tmp = two.tmp / "Disk" / "Photos" / "Chats" / "b.jpg.123.pvtmp"
+    tmp.parent.mkdir(parents=True)
+    tmp.write_bytes(b"B")
+    assert go(two)["status"] == "ok" and tmp.exists()
+    assert go(two)["status"] == "ok" and not tmp.exists()  # by now it is the mirror of this app
+
+
 # ---------- files that are only somewhere else now ----------
 def test_sorting_the_library_only_moves_files_in_the_backup(two, monkeypatch):
     for i in range(40):

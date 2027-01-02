@@ -62,7 +62,7 @@ let toastTimer;
 function toast(text, label, fn, more) {  // more: [label, what it does] of a second button
   const t = $("#toast"); t.hidden = false; if (label === "Undo") fn = didStep(fn, true);
   t.replaceChildren(text, ...(label ? [h("button", { class: "btn", onclick: () => { t.hidden = true; fn(); } }, label)] : []), ...(more ? [h("button", { class: "btn", onclick: () => { t.hidden = true; more[1](); } }, more[0])] : []));
-  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.hidden = true, label ? 9000 : 5000);
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.hidden = true, Math.max(label ? 9000 : 5000, t.textContent.length * 60));  // long texts need longer
 }
 const act = fn => async (...a) => { try { await fn(...a); } catch (e) { toast(e.message); if (e.message.startsWith("The library has changed")) { dialog.close(); await reload(); } } };
 const num = n => n.toLocaleString("en");
@@ -614,13 +614,13 @@ const draw = {
 };
 const noPhotos = p => h("div", { class: "none" }, h("p", {}, "No photos from this time yet."), p.others?.length ? h("p", { class: "dim" }, `${count(p.others.length, "picture looks", "pictures look")} like a screenshot, a wallpaper or something from the web.`, view.period ? "" : " ", view.period ? "" : h("button", { class: "btn", onclick: () => go("periods", p.id) }, "Look at them")) : "", ...(p.childhood ? [h("p", { class: "dim" }, "Old prints and pictures your family sent you are often filed under a much later date."), h("button", { class: "main-btn", onclick: () => go("childhood") }, "Find childhood photos")] : []));
 const learned = r => `Learned from your answers. ${[r.named && `${count(r.named, "more face has", "more faces have")} a name`, r.forgotten && `${count(r.forgotten, "wrong looking one", "wrong looking ones")} taken out`].filter(Boolean).join(", ") || "Nothing new for now"}.`;
-function backedUp(r) {  // one line for each drive that did not get everything
+function backedUp(r) {  // one line for each drive that did not get everything, then what else the user should know
   const good = r.drives.filter(d => d.status === "ok").map(d => d.name), files = r.copied + r.updated + r.originals;
   return [good.length ? `Backup finished on ${good.join(" and ")}${files ? `, ${count(files, "file", "files")} copied` : ", nothing new to copy"}` : "Backup not finished",
-    ...(r.status === "ok" ? [] : r.error_list.slice(0, r.drives.length + 1))].map(t => t.replace(/\.$/, "")).join(". ");
+    ...(r.status === "ok" ? [] : r.error_list.slice(0, r.drives.length + 1)), ...r.notices].map(t => t.replace(/\.$/, "")).join(". ");
 }
 function askBackup(r) {  // a large part of the backup would go to its archive: only after a yes
-  dialog.replaceChildren(h("h1", {}, "Is this right?"), ...r.ask.split("\n").map(t => h("p", {}, t)),
+  dialog.replaceChildren(h("h1", {}, "Is this right?"), ...[...(r.notices || []), ...r.ask.split("\n")].map(t => h("p", {}, t)),
     h("div", { class: "end" }, h("button", { class: "btn", onclick: () => dialog.close() }, "Cancel"), h("button", { class: "main-btn", onclick: act(async () => { dialog.close(); await api("backup", { yes: r.yes }); poll(); }) }, "Yes, back up")));
   dialog.showModal();
 }

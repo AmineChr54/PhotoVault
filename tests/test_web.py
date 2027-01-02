@@ -3,8 +3,11 @@ import gzip
 import http.client
 import json
 import os
+import shutil
+import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 from PIL import Image
@@ -210,6 +213,31 @@ def test_backup_to_two_drives(site, tmp_path, monkeypatch):
     (tmp_path / "E").rename(tmp_path / "away too")
     b = ask("/api/care")[1]["backup"]
     assert not b["ready"] and b["message"] == "Connect one of the drives."
+
+
+def _js(call):
+    """The result of a few functions of the page, without a browser."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("needs Node.js")
+    text = (Path(config.__file__).parents[1] / "web" / "static" / "app.js").read_text(encoding="utf-8")
+    parts = [text[(a := text.index(start)):text.index(end, a)] for start, end in (("const num = ", "const monthName"), ("function backedUp(", "function confirmUndo("))]
+    fake = """const said = [], dialog = { replaceChildren: (...x) => said.push(...x.flat(9)), showModal() {} };
+              const h = (tag, a, ...kids) => tag === "button" ? [] : kids, act = f => f;"""
+    r = subprocess.run([node, "-"], input=f"{fake}\n{''.join(parts)}\nconsole.log(JSON.stringify({call}))", capture_output=True, text=True, encoding="utf-8")
+    assert r.returncode == 0, r.stderr
+    return json.loads(r.stdout)
+
+
+def test_the_page_says_what_else_there_is_to_know_about_a_backup():
+    r = {"status": "ok", "copied": 1, "updated": 0, "originals": 0, "drives": [{"name": "Blue", "status": "ok"}], "error_list": [], "notices": []}
+    done = "Backup finished on Blue, 1 file copied"
+    assert _js(f"backedUp({json.dumps(r)})") == done
+    less = "Blue: There are far fewer faces than in the last backup, 0 instead of 500. The copy from before stays there as ai until 2027-01-02.db"
+    assert _js(f"backedUp({json.dumps({**r, 'notices': [less]})})") == f"{done}. {less}"
+    bad = {**r, "status": "incomplete", "error_list": ["Red: It is not connected"], "notices": [less]}
+    assert _js(f"backedUp({json.dumps(bad)})") == f"{done}. Red: It is not connected. {less}"
+    assert _js(f"(askBackup({json.dumps({**r, 'ask': 'One\nTwo', 'notices': [less]})}), said)") == ["Is this right?", less, "One", "Two"]
 
 
 def test_backup_asks_before_a_large_part_is_archived(site):

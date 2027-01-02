@@ -24,6 +24,7 @@ import mmap
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1103,19 +1104,30 @@ def run_on(conn, settings, phone, ids=None, partly=False, progress=_noop, cancel
     return all_
 
 
-def _wanted(conn, settings) -> list:
+def _wanted(conn, settings, progress=_noop, cancel=None) -> list:
     """What every chosen drive should have in full, each content once: imported files, files that were here already in another way,
     and everything of which the library only has a lighter copy. Without what is in the sorted library in full: that gets to the
-    drives as it is (core/backup.py). Imported files go there at once, so that lighter copies can be made."""
-    out = {}
-    for r in conn.execute("""SELECT MIN(state) AS state, model, path, size, mtime, hash, sha256 FROM phone_files
-                             WHERE state IN ('done', 'known') AND hash IS NOT NULL GROUP BY size, hash ORDER BY mtime, id""").fetchall():
+    drives as it is (core/backup.py). Imported files go there at once, so that lighter copies can be made. It goes by the index, so
+    that should know where the files are now."""
+    out, text = {}, "Working out which originals the drives should have"
+    progress(0, 0, text)
+    imported = conn.execute("""SELECT MIN(state) AS state, model, path, size, mtime, hash, sha256 FROM phone_files
+                             WHERE state IN ('done', 'known') AND hash IS NOT NULL GROUP BY size, hash ORDER BY mtime, id""").fetchall()
+    light = conn.execute(f"""SELECT l.orig_size AS size, l.orig_mtime AS mtime, l.orig_hash AS hash, files.path AS path,
+                             (SELECT sha256 FROM checksums c WHERE c.hash=l.orig_hash AND c.size=l.orig_size) AS sha256
+                             FROM lightened l JOIN files ON files.size=l.size AND {marks.KEY}=l.key
+                             GROUP BY l.orig_size, l.orig_hash ORDER BY l.orig_mtime, l.id""").fetchall()
+
+    def each(rows, before=0):
+        for i, r in enumerate(rows, before + 1):
+            if i % 200 == 0:
+                _check(cancel)
+                progress(i, len(imported) + len(light), f"{text} {i:,}/{len(imported) + len(light):,}")
+            yield r
+    for r in each(imported):
         if r["state"] == "done" or not _sorted_in_full(conn, settings, r["size"], r["hash"]):
             out[r["size"], r["hash"]] = {**dict(r), "name": r["path"].rpartition("/")[2]}
-    for r in conn.execute(f"""SELECT l.orig_size AS size, l.orig_mtime AS mtime, l.orig_hash AS hash, files.path AS path,
-                              (SELECT sha256 FROM checksums c WHERE c.hash=l.orig_hash AND c.size=l.orig_size) AS sha256
-                              FROM lightened l JOIN files ON files.size=l.size AND {marks.KEY}=l.key
-                              GROUP BY l.orig_size, l.orig_hash ORDER BY l.orig_mtime, l.id""").fetchall():
+    for r in each(light, len(imported)):
         if (r["size"], r["hash"]) not in out and _in_library(conn, r["size"], r["hash"]) and \
                 not _sorted_in_full(conn, settings, r["size"], r["hash"]):
             root = settings.organized_root
@@ -1135,6 +1147,14 @@ def _sources(conn, row) -> list:
                                            (row["size"], row["hash"]))]
     out += [r["path"] for r in conn.execute("SELECT path FROM originals WHERE size=? AND hash=?", (row["size"], row["hash"]))]
     return [p for p in out if (st := stat_of(p)) and st.st_size == row["size"]]
+
+
+def _clean(goal) -> None:
+    """Take away the one unfinished copy a drive can have when it was unplugged. The next copy would only write over it."""
+    tmp = os.path.join(goal["path"], STORE, TEMP)
+    with contextlib.suppress(OSError):
+        if stat.S_ISREG(os.lstat(tmp).st_mode) and originals.volume_of(goal["root"]) == goal["volume"]:
+            os.remove(tmp)
 
 
 def _bring(conn, settings, goal, row, sources, skip, cancel, tick) -> str:
@@ -1184,10 +1204,14 @@ def catch_up(conn, settings, progress=_noop, cancel=None) -> dict:
         return bool(st) and st.st_size == row["size"] and not in_archive(path) and \
             (not in_mirror(path) or bool(_in_library(conn, row["size"], row["hash"])))
     try:
-        wanted = _wanted(conn, settings) if goals else []
         for g in goals:
-            for row in wanted:
+            _clean(g)
+        wanted = _wanted(conn, settings, progress, cancel) if goals else []
+        for n, g in enumerate(goals):
+            for i, row in enumerate(wanted, n * len(wanted)):
                 _check(cancel)
+                if i % 200 == 0:
+                    progress(i, len(wanted) * len(goals), f"Looking for originals on the drives {i:,}/{len(wanted) * len(goals):,}")
                 have = conn.execute("SELECT path FROM originals WHERE volume=? AND size=? AND hash=?",
                                     (g["volume"], row["size"], row["hash"])).fetchall()
                 if not any(counts(r[0], row) for r in have):
