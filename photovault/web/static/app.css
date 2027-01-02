@@ -172,3 +172,4 @@ figure b { position: absolute; left: 12px; top: 12px; padding: 4px 12px; border-
 .ask .where .whole { transform-origin: 0 0; transition: transform .25s cubic-bezier(.2,.8,.2,1); } .ask .where .ring { transition: opacity .15s; } .ask .where.near { cursor: zoom-in; } .ask .where.near .ring { opacity: 0; }
 @media (max-height: 760px) { .ask { gap: 13px; } .ask .like .round { width: 48px; height: 48px; } .ask .answers button { padding-block: 10px; } }
 @media (max-width: 760px) { .ask .look .big { width: 110px; height: 110px; } .ask .look { flex-direction: column; } .ask .whole { max-width: 86vw; max-height: 30vh; } .ask .answers button { min-width: 92px; padding: 13px 14px; } .ask kbd { display: none; } }
+@media (max-width: 1500px) { .choosing #size { display: none; } }  /* the bar for what is selected needs the room */

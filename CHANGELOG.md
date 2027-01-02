@@ -4,6 +4,8 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 
 ## Unreleased
 ### Added
+- Tidy up: "Keep" (or the key K, also in the large view) takes photos you are sure about off the list for good, "Keep all" a whole page, both with Undo.
+- Tidy up: a black picture or a document can be set aside also if it was the last one of a near-identical series, and one changed photo no longer blocks the whole selection.
 - "Is this them?" works the same quick way: the likely answer is marked and Enter takes it, every answer has a key, and the next face is there at once. Nobody is asked about a face any more if its photo is not in the library, and long names stay inside their button.
 - Faces from the side: rest the pointer on the photo (or press Z) to see the face from close by, without the square and brighter if it is dark. Each answer has a key, the likely person is marked and Enter takes it, sure ones come first, five suggestions instead of three, and the next face is there at once.
 - One backup for all your drives: "Back up now" brings three things to each drive you chose for the originals: the originals that are missing there, a copy of your sorted folders just like on this PC, and all names, faces and dates. Care shows each drive with its last backup. A drive that is not connected or full is named and never stops the other one. Without such drives the backup works as before, and now also saves the names of people.

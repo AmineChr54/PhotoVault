@@ -13,7 +13,7 @@ import pytest
 from PIL import Image
 
 from photovault.ai import learn
-from photovault.core import config, db, marks, periods, places, scanner
+from photovault.core import config, db, junk, marks, periods, places, scanner
 
 
 def photo(path, date=None, color=(90, 120, 200)):
@@ -1170,3 +1170,53 @@ def test_the_face_in_a_photo_is_seen_from_close_by(at):
     if max(x2 - x1, y2 - y1) < .5:  # all of the face is in the frame
         for a, b, k in ((x1, x2, "x"), (y1, y2, "y")):
             assert -1e-9 <= a * here["z"] + here[k] and b * here["z"] + here[k] <= 1 + 1e-9
+
+
+def _kind(app, conn, ids):  # as if they had been found as almost black
+    found = {r[0]: tuple(r)[1:] for r in conn.execute("SELECT id, path, size, mtime FROM files")}
+    app.found = app.found[0] if app.found else [], [{"kind": "blank", "title": "Almost black", "why": "", "ids": ids}], found
+
+
+def _aside(ask, app, ids, suggested):
+    r, d = ask("/api/set_aside", "POST", {"ids": ids, "lib": ask("/api/timeline")[1]["version"], "suggested": suggested})
+    while app.short.state["running"]:
+        time.sleep(.02)
+    return (r.status, d["error"]) if r.status != 200 else (200, app.short.state["result"]["moved"], app.short.state["result"]["skipped"])
+
+
+def test_single_photos_go_also_if_the_rest_of_their_series_is_gone(series):
+    ask, app, conn, lib = series
+    s = ask("/api/suggestions")[1]["series"][0]
+    other = conn.execute(f"SELECT id FROM files WHERE id NOT IN ({','.join(map(str, s['ids']))})").fetchone()[0]
+    _kind(app, conn, [s["best"], other])
+    assert _aside(ask, app, [i for i in s["ids"] if i != s["best"]], "series") == (200, 2, 0)
+    status, error = _aside(ask, app, [s["best"], other], "series")
+    assert status == 400 and "should stay" in error  # on the page that says so
+    assert _aside(ask, app, [s["best"], other], "kind") == (200, 2, 0)
+    assert not conn.execute("SELECT 1 FROM files WHERE id IN (?,?)", (s["best"], other)).fetchone()
+
+
+def test_one_changed_photo_does_not_hold_up_the_others(series):
+    ask, app, conn, lib = series
+    a, b = [r[0] for r in conn.execute("SELECT id FROM files ORDER BY id LIMIT 2")]
+    _kind(app, conn, [a, b])
+    app.found[2][a] = ("elsewhere.jpg", 1, 1.0)  # the suggestion was about another file
+    assert _aside(ask, app, [a, b], "kind") == (200, 1, 1)
+    assert [r[0] for r in conn.execute("SELECT id FROM files WHERE id IN (?,?)", (a, b))] == [a]
+    status, error = _aside(ask, app, [a], "kind")
+    assert status == 400 and "Look again" in error
+
+
+def test_a_suggestion_can_be_kept_and_that_can_be_undone(series):
+    ask, app, conn, lib = series
+    a, b = [r[0] for r in conn.execute("SELECT id FROM files ORDER BY id LIMIT 2")]
+    _kind(app, conn, [a, b])
+    shown = lambda: [k["ids"] for k in ask("/api/suggestions")[1]["kinds"]]  # noqa: E731
+    now = ask("/api/timeline")[1]["version"]
+    assert shown() == [[a, b]]
+    ask("/api/keep", "POST", {"ids": [a], "lib": now})
+    assert shown() == [[b]] and len(ask("/api/suggestions")[1]["series"]) == 1
+    ask("/api/keep", "POST", {"ids": [a], "lib": now, "undo": True})
+    assert shown() == [[a, b]] and not conn.execute("SELECT 1 FROM kept_suggestions").fetchone()
+    ask("/api/keep", "POST", {"ids": [a, b], "lib": now})
+    assert shown() == [] and not {a, b} & {i for k in junk.find(conn) for i in k["ids"]}

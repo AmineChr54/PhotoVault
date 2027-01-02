@@ -194,3 +194,11 @@ def keep(conn, ids) -> None:
         raise LookupError("A selected photo is not there any more")
     conn.executemany("INSERT OR IGNORE INTO kept_suggestions(key) VALUES (?)", [tuple(r) for r in rows])
     conn.commit()
+
+
+def unkeep(conn, ids) -> None:
+    """Undo keep(): they may be suggested again."""
+    _table(conn)
+    for i in ids:
+        conn.execute(f"DELETE FROM kept_suggestions WHERE key=(SELECT {marks.KEY} FROM files WHERE id=?)", (int(i),))
+    conn.commit()

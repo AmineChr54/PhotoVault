@@ -291,7 +291,13 @@ function drawPicks() {
     b("heart", fav ? "Not a favourite" : "Favourite", () => setMark(sel, "favorite", !fav)), b(hid ? "show" : "hide", hid ? "Show again" : "Hide", () => setMark(sel, "hidden", !hid)),
     b("date", "Change date", () => changeDate(sel)), b("copy", "Copy to folder", async () => { const r = await api("copy_to", sel); if (!r.cancelled) poll(); }),
     view.person ? b("people", `Not ${view.person.name}`, () => somebodyElse(view.person, sel)) : "", view.pet ? b("people", view.pet.no ? `This is ${view.pet.name}` : `Not ${view.pet.name}`, () => petPicks(view.pet, sel)) : "",
-    b("aside", "Set aside", () => setAside(sel)), view.keep ? b("heart", "Keep, don't suggest", async () => { await api("keep", sel); view.forget(ids); unpick(ids); view.redraw(); }) : "", b("close", "Cancel", dropPicks));
+    view.keep ? b("check", "Keep", () => keepThem(sel)) : "", b("aside", "Set aside", () => setAside(sel)), b("close", "Cancel", dropPicks));
+}
+async function keepThem(sel) {  // they leave this page of Tidy up and are not suggested again
+  const here = view, ids = [...sel.ids]; changes++; here.forget(ids); unpick(ids); here.redraw();
+  const back = () => { changes++; here.forget(ids, true); if (view === here) here.redraw(); };
+  try { await api("keep", { ...sel, ids }); } catch (e) { back(); if (view === here) await pickAgain(ids, sel.lib); throw e; }
+  toast(ids.length > 1 ? `${num(ids.length)} items stay. They won't be suggested again` : "It stays. It won't be suggested again", "Undo", act(async () => { await api("keep", { ...sel, ids, undo: true }); back(); toast("Suggested again"); }));
 }
 let changes = 0;  // what the page changed by itself: a list that was asked for before that is out of date
 async function setMark(sel, key, on, quiet) {  // shown at once, taken back if it could not be saved
@@ -365,7 +371,7 @@ function changeDate(sel) {
   dialog.replaceChildren(form); dialog.showModal();
 }
 function setAside(sel) {  // a few go at once, with Undo; many, and whole suggestions, only after a question
-  const ids = sel.ids, suggested = view.page === "tidy", on = new Set(view.tl?.ids || ids), unseen = ids.filter(i => !on.has(i)).length; if (ids.length <= 20 && !unseen && view.fresh) return act(putAside)(sel, suggested);
+  const ids = sel.ids, suggested = view.page === "tidy" && (view.keep ? "kind" : "series"), on = new Set(view.tl?.ids || ids), unseen = ids.filter(i => !on.has(i)).length; if (ids.length <= 20 && !unseen && view.fresh) return act(putAside)(sel, suggested);
   dialog.replaceChildren(h("h1", {}, `Set aside ${count(ids.length, "item", "items")}?`), unseen ? h("p", { class: "warn" }, `${count(unseen, "of them is", "of them are")} not shown with this filter.`) : "", h("p", {}, "They leave your library and wait in quarantine. Nothing is deleted, and Undo in Care brings them back."),
     h("div", { class: "end" }, h("button", { class: "btn", onclick: () => dialog.close() }, "Cancel"), h("button", { class: "main-btn", onclick: act(async () => { dialog.close(); if (view.fresh) return putAside(sel, suggested); const here = view; await api("set_aside", { ...sel, suggested }); const r = await finished(); here.busy = false; closeViewer(); unpick(ids); toast(outcome({ result: r })); if (view === here) await reload(); }) }, "Set aside")));
   dialog.showModal();
@@ -388,6 +394,7 @@ addEventListener("keydown", e => {
   if (e.key === "Escape" && picked.size) dropPicks();
   else if (e.ctrlKey && e.key === "a") { e.preventDefault(); view.tl.items.forEach(i => picked.add(lib.id[i])); drawPicks(); }
   else if (e.key === "+" || e.key === "=" || e.key === "-") { e.preventDefault(); view.tl.zoomTo(zoom + (e.key === "-" ? -1 : 1)); }
+  else if (e.key === "k" && picked.size && view.keep) act(keepThem)({ ids: [...picked], lib: lib.version });
   else if (e.key === "Delete" && picked.size && !view.bar) setAside({ ids: [...picked], lib: lib.version });
 });
 
@@ -450,7 +457,7 @@ function showItem() {
     h("div", { class: "stage" }, box,
       rail, shown.pos > 0 && ico("prev", "Previous", () => step(-1), { class: "ico side prev" }), shown.pos < shown.tl.items.length - 1 && ico("next", "Next", () => step(1), { class: "ico side next" })),
     h("div", { class: "bar" }, ico("back", "Back", leaveViewer), title, shown.fav, ico("date", "Change date", () => changeDate(sel)), flag("hidden", "show", "hide", "Show again", "Hide"),
-      video ? "" : ico("edit", "Edit", act(() => editPhoto(ix, sel))), ico("aside", "Set aside", () => setAside(sel)), ico("talk", "Feedback about this photo", act(() => writeFeedback(sel))), shown.info, ico("more", "More", null, { popovertarget: "more" }),
+      video ? "" : ico("edit", "Edit", act(() => editPhoto(ix, sel))), view?.keep ? shown.keep = ico("check", "Keep, don't suggest again (K)", act(() => keepThem(sel))) : "", ico("aside", "Set aside", () => setAside(sel)), ico("talk", "Feedback about this photo", act(() => writeFeedback(sel))), shown.info, ico("more", "More", null, { popovertarget: "more" }),
       h("div", { id: "more", popover: "auto" }, view?.period && item("Use as cover", async () => { await api("cover", { period: view.period, file: id }); toast("This picture stays the cover"); }),
         ...petItems(item, sel), item("Open in another app", () => api("reveal", { id, open: true })), item("Show in folder", () => api("reveal", { id })))), panel);
   if (!video) zoomable(box, viewer.querySelector(".stage")); fit(); wake();
@@ -519,7 +526,7 @@ addEventListener("keydown", e => {
   if (viewer.classList.contains("editing")) { if (e.key === "Escape") shown.cancel(); return; }
   if (shown.unmark && !["Escape", "+", "=", "-", "0"].includes(e.key)) return;
   if (e.key === "+" || e.key === "=") shown.zoom?.(1.4); else if (e.key === "-") shown.zoom?.(1 / 1.4); else if (e.key === "0") shown.zoom?.(0);
-  else if (e.key === "f") shown.fav.click(); else if (e.key === "Delete") setAside({ ids: [lib.id[shown.tl.items[shown.pos]]], lib: lib.version });
+  else if (e.key === "f") shown.fav.click(); else if (e.key === "k" && view?.keep) shown.keep.click(); else if (e.key === "Delete") setAside({ ids: [lib.id[shown.tl.items[shown.pos]]], lib: lib.version });
   else if (e.key === "i") shown.info.click(); else if (e.key === "Escape") leaveViewer(); else if (e.key === "ArrowLeft") step(-1); else if (e.key === "ArrowRight") step(1);
 });
 

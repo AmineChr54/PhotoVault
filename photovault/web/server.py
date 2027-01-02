@@ -416,8 +416,9 @@ class App:
             return {"ready": False, "series": [], "kinds": []}
         series, kinds, was = self.found
         same, free = set(), set()
+        kept = "SELECT key FROM kept_suggestions" if self.conn.execute("SELECT 1 FROM sqlite_master WHERE name='kept_suggestions'").fetchone() else "NULL"
         lighter = {(r["path"], r["size"], r["mtime"]): (r["path"], r["orig_size"], r["orig_mtime"]) for r in self.conn.execute("SELECT * FROM lightened")}
-        for r in self.conn.execute(f"SELECT id, path, size, mtime, {marks.HIDDEN} AS hidden, {junk.LOOKED_AFTER} AS kept FROM files"):
+        for r in self.conn.execute(f"SELECT id, path, size, mtime, {marks.HIDDEN} AS hidden, {junk.LOOKED_AFTER} OR {marks.KEY} IN ({kept}) AS kept FROM files"):
             now = r["path"], r["size"], r["mtime"]
             if was.get(r["id"]) in (now, lighter.get(now, now)):
                 if not r["hidden"]:
@@ -428,14 +429,15 @@ class App:
                 "kinds": [{**k, "ids": left} for k in kinds if (left := [i for i in k["ids"] if i in free])]}
 
     def keep(self, b):
-        """Don't suggest these again: a whole series, or single photos of the other kinds."""
+        """Don't suggest these again: a whole series, or single photos of the other kinds. undo: single ones may be suggested again."""
         ids = [r["id"] for r in self._chosen(b)]
-        (bestshot if b.get("series") else junk).keep(self.conn, ids)
+        if not b.get("series"):
+            (junk.unkeep if b.get("undo") is True else junk.keep)(self.conn, ids)
+            return {}
+        bestshot.keep(self.conn, ids)
         if self.found:
             series, kinds, was = self.found
-            gone = set(ids)
-            self.found = ([s for s in series if not (b.get("series") and gone >= set(s["ids"]))],
-                          kinds if b.get("series") else [{**k, "ids": [i for i in k["ids"] if i not in gone]} for k in kinds], was)
+            self.found = [s for s in series if not set(ids) >= set(s["ids"])], kinds, was
             self._keep_found()
         return {}
 
@@ -959,9 +961,15 @@ class App:
         return {"count": n, "of": len(what[1])}
 
     def set_aside(self, b):
-        rows, asked = self._chosen(b), {int(i) for i in b["ids"]}
-        chosen = {r["id"]: (r["path"], r["size"], r["mtime"]) for r in rows}
+        """suggested: from the tidy-up pages. "kind": single photos, chosen on the page of blurry ones, documents and so on. Otherwise
+        near-identical ones, and the page has said that one of each series stays."""
+        rows, asked, single = self._chosen(b), {int(i) for i in b["ids"]}, b.get("suggested") == "kind"
         series, _, was = self.found if b.get("suggested") and self.found else ([], [], {})
+        if single:  # one that changed since doesn't hold up the others
+            rows = [r for r in rows if self._same(was.get(r["id"]), r)]
+            if not rows:
+                raise LookupError("The library has changed since these suggestions were made. Look again.")
+        chosen = {r["id"]: (r["path"], r["size"], r["mtime"]) for r in rows}
 
         def check(c):  # ids from the tidy-up pages must still be the files the suggestion was about
             if not all(self._same(was.get(r["id"]), r, c) for r in rows):
@@ -970,11 +978,11 @@ class App:
                 rest = [i for i in s["ids"] if i not in asked]
                 if rest and len(rest) < len(s["ids"]) and not any((r := self.file_row(i, c)) and self._same(was.get(i), r, c) and unchanged(r) for i in rest):
                     raise LookupError("The photo that should stay is not there any more. Look for new photos first.")
-        if b.get("suggested"):
+        if b.get("suggested") and not single:
             check(self.conn)
 
         def fn(c, p, x):  # it may have waited for a long job: everything is looked at again
-            if b.get("suggested"):
+            if b.get("suggested") and not single:
                 check(c)
             now = [r for i, w in chosen.items() if (r := self.file_row(i, c)) is not None and self._same(w, r, c)]
             items = [(r["path"], None) for r in now if unchanged(r)]

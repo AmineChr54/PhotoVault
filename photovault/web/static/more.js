@@ -176,8 +176,11 @@ draw.tidy = async kind => {
   if (kind === "series") { await bringChoices(); if (view !== here) return; return series(d.series, at); }
   const k = d.kinds.find(k => k.kind === kind);
   if (k) {
-    view.keep = true; const kept = new Set(), from = these(k.ids); view.forget = ids => ids.forEach(i => kept.add(i));
-    showTimeline(() => from().filter(i => !kept.has(lib.id[i])), k.title, k.why, null, { plain: true }); tools.replaceChildren(h("button", { class: "btn", onclick: () => go("tidy") }, "All suggestions")); return;
+    view.keep = true; const kept = new Set(), from = these(k.ids); view.forget = (ids, back) => ids.forEach(i => back ? kept.delete(i) : kept.add(i));
+    showTimeline(() => from().filter(i => !kept.has(lib.id[i])), k.title, `${k.why} Sure about one? Select it and press Keep.`, null, { plain: true });
+    const all = () => { const ids = from().map(i => lib.id[i]).filter(i => !kept.has(i) && !lib.gone?.has(i)), sel = { ids, lib: lib.version }; if (!ids.length) return;
+      dialog.replaceChildren(h("h1", {}, `Keep all ${count(ids.length, "item", "items")}?`), h("p", {}, "They stay in your library and won't be suggested again."), h("div", { class: "end" }, h("button", { class: "btn", onclick: () => dialog.close() }, "Cancel"), h("button", { class: "main-btn", onclick: act(async () => { dialog.close(); await keepThem(sel); }) }, "Keep all"))); dialog.showModal(); };
+    tools.replaceChildren(h("button", { class: "btn", onclick: all }, "Keep all"), h("button", { class: "btn", onclick: () => go("tidy") }, "All suggestions")); return;
   }
   tools.replaceChildren(again());
   const card = (id, title, sub, to) => { const i = at.get(id); return h("div", { class: "card" }, h("button", { onclick: () => go("tidy", to) }, i !== undefined && h("img", { src: thumb(id, lib.v[i], "m"), alt: "" }), h("div", { class: "over" }, h("b", {}, title), h("span", {}, sub)))); };
