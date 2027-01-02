@@ -23,12 +23,6 @@ query.onkeydown = e => { if (e.key !== "Escape") return; if (query.value) { quer
 function toSearch() { query.focus(); query.select(); }
 function newPage(name) { clearTimeout(typing); if (name !== "search") { query.value = ""; query.blur(); $("#find .found").replaceChildren(); } where(); }
 
-/* ---------- what is running ---------- */
-function showJob(j, how) {  // the same button stays while the text changes, so a click on it always counts
-  const box = $("#job"); if (!box.firstChild) box.append(h("span"), h("button", {}, "Stop"));
-  const [s, b] = box.children; s.textContent = s.title = j.text || j.title; b.onclick = act(() => api("cancel", how)); box.hidden = false;
-}
-
 /* ---------- undo the last step: what this page can take back by itself, else the last thing the app did with files ---------- */
 const steps = []; let toastStep = null, undoing = false;
 function didStep(fn, told) {  // gives back the function for the button in the message

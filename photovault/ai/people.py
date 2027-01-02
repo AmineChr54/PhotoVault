@@ -547,6 +547,12 @@ def person_faces(conn, pid: int, limit=8):
         "SELECT id FROM face WHERE person_id=? AND rejected=0 ORDER BY manual DESC, score DESC LIMIT ?", (pid, limit))]
 
 
+def best_faces(conn) -> dict:
+    """{person: their best face}, the first of person_faces() for everybody at once."""
+    return {r["person_id"]: r["id"] for r in conn.execute("SELECT person_id, id, MAX(manual * 1000 + COALESCE(score, 0)) FROM face "
+                                                          "WHERE rejected=0 AND person_id IS NOT NULL GROUP BY person_id")}
+
+
 def parse_query(conn, query: str):
     """Split 'Mom and Nils at the beach' into (['Mom','Nils'], 'at the beach')."""
     main = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM person WHERE hidden=0 AND kind=''")}

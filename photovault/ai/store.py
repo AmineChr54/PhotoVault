@@ -109,6 +109,10 @@ def _migrate(conn):
     if conn.execute(f"SELECT 1 FROM person WHERE {lost}").fetchone():
         conn.execute(f"UPDATE person SET kind='unclear' WHERE {lost}")
     conn.execute("CREATE INDEX IF NOT EXISTS ix_photo_taken ON photo(taken_ts)")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_seen_hash ON seen(hash, path)")
+    # all about a face except the vector: most questions need nothing else, and the vectors make the table 20 times as large
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_face_small ON face(person_id, rejected, manual, score, hash, cluster, marked, side)")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_face_photo ON face(hash, rejected, person_id, manual)")
     conn.commit()
 
 

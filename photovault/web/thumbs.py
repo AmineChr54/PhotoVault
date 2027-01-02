@@ -21,6 +21,20 @@ def cache_path(row, size="") -> str:
     return os.path.join(config.APP_DIR, "previews", key[:2], key + (f"-{size}" if size else "") + ".webp")
 
 
+def made() -> set:
+    """File names of all small previews there are."""
+    out = set()
+    try:
+        with os.scandir(os.path.join(config.APP_DIR, "previews")) as folders:
+            for d in folders:
+                if d.is_dir():
+                    with os.scandir(d.path) as files:
+                        out.update(f.name for f in files)
+    except OSError:  # none yet
+        pass
+    return out
+
+
 def _video_frame(path, width=SIZE * 2):
     exe = shutil.which("ffmpeg")
     if not exe:

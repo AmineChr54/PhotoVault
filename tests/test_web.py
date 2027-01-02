@@ -387,7 +387,10 @@ def test_a_list_from_a_moment_ago_still_counts(site):
     conn.execute("UPDATE files SET path=path || 'x' WHERE id=?", (pid,))  # the id now means another file
     conn.commit()
     assert ask("/api/mark", "POST", {"lib": old["version"], "ids": [pid], "favorite": True})[0].status >= 400
-    for _ in range(5):
+    assert ask("/api/timeline")[1]["version"] == ask("/api/timeline")[1]["version"]  # nothing was written: the same list
+    for n in range(5):
+        conn.execute("UPDATE files SET camera=? WHERE id=?", (f"Camera {n}", pid))
+        conn.commit()
         ask("/api/timeline")
     other = old["id"][1]
     assert ask("/api/mark", "POST", {"lib": old["version"], "ids": [other], "favorite": True})[0].status >= 400

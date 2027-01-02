@@ -7,7 +7,9 @@ The face model itself stays as it is. On top of it, this learns from the faces n
 Only faces it is almost certain about are named. What is more likely right than wrong becomes a question, see questions(), and nobody is
 asked about the rest. A face without eyes, nose and mouth to go by (people.NO_CLUE) never gets a name by itself: half of those were wrong."""
 import bisect
+import functools
 import heapq
+import importlib.util
 import json
 import math
 from datetime import datetime
@@ -139,20 +141,30 @@ def behind(conn) -> int:
     return named_by_hand(conn) - (how.get("faces", 0) if how.get("version") == sure.VERSION else 0)
 
 
-def learn(conn, write=None) -> dict | None:
+def learn(conn, write=None, think=None) -> dict | None:
     """Learn from everything said so far and look at all other faces again. What was named by hand is never changed.
     Returns {"named": faces that got a name or another one, "forgotten": that lost a wrong looking one, "questions", "same",
     "found"}, or None if there is too little to learn from. Nothing is locked while it thinks. write: runs the function that
-    saves the result, so that it can be taken back (undo.Log)."""
+    saves the result, so that it can be taken back (undo.Log). think: think.apart, to do the arithmetic in another process."""
+    if importlib.util.find_spec("numpy") is None:
+        return None
+    with conn:
+        ready(conn)
+    got = (think or globals()["think"])(conn)
+    return got and (write or (lambda save: save()))(lambda: _save(conn, got))
+
+
+def think(conn, tell=None) -> dict | None:
+    """The arithmetic of learn(). Only reads. tell(how far from 0 to 1, what it is doing)"""
     try:
         import numpy as np
     except ImportError:
         return None
     from . import sure
-    with conn:
-        ready(conn)
+    tell = tell or (lambda at, text: None)
+    tell(0, "Looking at the faces you named")
     n = named_by_hand(conn)
-    then = dict(conn.execute("SELECT id, name FROM person").fetchall()), dict(conn.execute("SELECT id, person_id FROM face").fetchall())
+    then = [[list(r) for r in conn.execute(q)] for q in ("SELECT id, name FROM person", "SELECT id, person_id FROM face")]
     w = sure.World(conn)
     own = w.own[w.hand]
     _, each = np.unique(own[own != NOBODY], return_counts=True)
@@ -160,20 +172,27 @@ def learn(conn, write=None) -> dict | None:
         return None
     how = state(conn)
     if how.get("version") != sure.VERSION or abs(n - how["faces"]) > .05 * how["faces"]:
-        how = sure.study(w)
+        how = sure.study(w, lambda at: tell(.03 + .72 * at, "Testing myself on faces I already know"))
         if how is None:
             return None
+        begin = .75
+    else:
+        begin = .03
+    tell(begin, "Looking at all the other faces again")
     limits = {**how, "faces": n, "sure": sure.SURE, "keep": sure.KEEP, "maybe": sure.ASK}
-    face, who, p = sure.judge(w, how)
-    got = [int(i) for i in w.ids[face]], [int(x) for x in who], [float(x) for x in p], _pairs(w)
-    may_be = {i for i, x, s in zip(*got[:3]) if x in w.someone and s >= sure.MAYBE}
+    face, who, p = sure.judge(w, how, lambda at: tell(begin + (.97 - begin) * at, "Looking at all the other faces again"))
+    got = [int(i) for i in w.ids[face]], [int(x) for x in who], [float(x) for x in p]
+    may_be = {i for i, x, s in zip(*got) if x in w.someone and s >= sure.MAYBE}
     unlikely = [int(i) for i in w.ids[~w.hand] if int(i) not in may_be]
-    return (write or (lambda save: save()))(lambda: _save(conn, limits, then, *got, unlikely))
+    tell(.98, "Saving what I learned")
+    return {"limits": limits, "then": then, "found": got, "alike": _pairs(w), "unlikely": unlikely}
 
 
 @_whole
-def _save(conn, limits, then, ids, who, sure, alike, unlikely=()) -> dict:
-    """then: the names of people and the owners of faces when learn() began. What changed since is left as it is now."""
+def _save(conn, got) -> dict:
+    """got: from think(). "then" are the names of people and the owners of faces when it began. What changed since is left as it is now."""
+    limits, then, (ids, who, sure) = got["limits"], [{k: v for k, v in x} for x in got["then"]], got["found"]
+    alike, unlikely = got["alike"], got["unlikely"]
     _write(conn)
     face = {r["id"]: r for r in conn.execute("SELECT id, hash, person_id, manual, rejected, marked, side FROM face")}
     never = {(r["face_id"], r["person_id"]) for r in conn.execute("SELECT face_id, person_id FROM not_person")}
@@ -281,14 +300,17 @@ def guesses(conn) -> dict:
     return {r["cluster"]: {"person": r["person_id"], "name": r["name"]} for r in rows if r["s"] >= size[r["cluster"]] / 3}
 
 
+@functools.lru_cache(65536)
+def _when(text):
+    try:
+        return datetime.fromisoformat((text or "")[:19]).timestamp()
+    except (ValueError, OSError):
+        return None
+
+
 def around(conn, photos) -> dict:
     """{photo: {person: (in how many photos of the same hour, and of the same half day, they were named by hand)}}"""
-    def when(text):
-        try:
-            return datetime.fromisoformat((text or "")[:19]).timestamp()
-        except (ValueError, OSError):
-            return None
-    at = {r["hash"]: t for r in conn.execute("SELECT hash, date_taken FROM photo WHERE date_taken IS NOT NULL") if (t := when(r["date_taken"]))}
+    at = {r["hash"]: t for r in conn.execute("SELECT hash, date_taken FROM photo WHERE date_taken IS NOT NULL") if (t := _when(r["date_taken"]))}
     known = sorted({(at[r["hash"]], r["person_id"], r["hash"]) for r in conn.execute(
         "SELECT hash, person_id FROM face WHERE manual=1 AND rejected=0 AND person_id IS NOT NULL") if r["hash"] in at})
     out = {}
@@ -308,6 +330,8 @@ def _others(conn, asked, n=3, sure=None) -> dict:
     already. Tried on faces with a known name: for those hard to recognise, the right one is among three in 84 instead of 37 of 100.
     The most likely one of all also has "sure", how likely that is right, see _sure(). If that is the person it is asked about, it
     goes into the dictionary `sure`: {face: how likely}."""
+    if not asked:
+        return {}
     try:
         import numpy as np
     except ImportError:
@@ -325,10 +349,17 @@ def _others(conn, asked, n=3, sure=None) -> dict:
     there = {(r["hash"], r["person_id"]) for r in conn.execute(
         f"SELECT hash, person_id FROM face WHERE rejected=0 AND person_id IS NOT NULL AND (manual=1 OR id NOT IN ({','.join(map(str, asked)) or 0}))")}
     near_by, era = around(conn, {face[i]["hash"] for i in ids}), eras.Eras(conn)
-    rows, out = {int(p): np.flatnonzero(own == p) for p in np.unique(own)}, {}
+    order = np.argsort(own, kind="stable")
+    have, x, own = have[order], x[order], own[order]
+    who, start, many = np.unique(own, return_index=True, return_counts=True)
+    three = np.minimum(many, 3)
+    out = {}
     for i, near in zip(map(int, ids), _unit(q) @ x.T):
         then = near_by[face[i]["hash"]]
-        fits = [(float(np.sort(near[r])[-3:].mean()) + _there(*then.get(p, (0, 0))) + era.fits(p, face[i]["hash"]), p, int(have[r[near[r].argmax()]])) for p, r in rows.items()
+        by = np.lexsort((-near, own))  # person by person, the most alike first
+        z = near[by]
+        like = sum(np.where(k < three, z[np.minimum(start + k, len(z) - 1)], 0) for k in range(3)) / three
+        fits = [(s + _there(*then.get(p, (0, 0))) + era.fits(p, face[i]["hash"]), p, f) for p, s, f in zip(who.tolist(), like.tolist(), have[by[start]].tolist())
                 if (i, p) not in never and (face[i]["hash"], p) not in there]
         out[i] = [{"person": p, "name": name[p], "face": f} for _, p, f in sorted(x for x in fits if x[1] != asked[i])[:-n - 1:-1]]
         if len(fits) > 1:

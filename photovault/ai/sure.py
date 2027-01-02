@@ -185,13 +185,15 @@ def _top(z, n=3):
     return np.partition(z, -n, axis=1)[:, -n:].mean(1)
 
 
-def rows(w: World, m, faces) -> tuple:
+def rows(w: World, m, faces, tell=None) -> tuple:
     """(face, person, numbers) for the people each face may be. Who is in the photo by hand already is left out."""
     import numpy as np
 
     from . import learn
     place, who, out_f, out_p, out = {int(p): j for j, p in enumerate(m.people)}, m.people, [], [], []
     for s in range(0, len(faces), 700):
+        if tell:
+            tell(s / len(faces))
         part = faces[s:s + 700]
         q = learn._unit(w.x[part] @ m.space)
         share = _share(q, m.head)
@@ -259,7 +261,7 @@ def best(face, person, p) -> tuple:
     return face[o], person[o], p[o], o
 
 
-def study(w: World) -> dict | None:
+def study(w: World, tell=None) -> dict | None:
     """Find out how much each number counts: {"weights", "mean", "spread", "found", "right"}. found, right: of 100 faces of people who can
     be known, how many would get their name by themselves, and how many of the names given are right, each tried on faces it was not fitted to."""
     import numpy as np
@@ -271,6 +273,8 @@ def study(w: World) -> dict | None:
     part = np.random.default_rng(3).integers(PARTS, size=len(some))[np.searchsorted(some, group)]
     got = []
     for k in range(PARTS):
+        if tell:
+            tell(k / PARTS)
         new = hand[part == k]
         if len(new) and len(new) < len(hand):
             m = model(w, new)
@@ -295,7 +299,7 @@ def study(w: World) -> dict | None:
     return how
 
 
-def judge(w: World, how: dict) -> tuple:
+def judge(w: World, how: dict, tell=None) -> tuple:
     """(faces, likeliest person of each, how sure) for everything not named by hand."""
     import numpy as np
     m, rest = model(w), np.flatnonzero(~w.hand)
@@ -305,7 +309,7 @@ def judge(w: World, how: dict) -> tuple:
     who, like = m.guess(w.x[rest])
     plain = np.array([s >= PLAIN and c != -1 and (k, p) not in never and p not in w.by_hand.get(h, ())
                       for k, p, s, c, h in zip(rest.tolist(), who.tolist(), like.tolist(), w.side[rest].tolist(), w.photo[rest].tolist())], bool)
-    face, person, z = rows(w, m, rest[~plain])
+    face, person, z = rows(w, m, rest[~plain], tell and (lambda at: tell(.4 + .6 * at)))
     fits = np.array([x not in never for x in zip(face.tolist(), person.tolist())], bool)
     face, person, p, _ = best(face[fits], person[fits], value(how, z[fits]) if fits.any() else np.zeros(0))
     p = np.where(w.side[face] == -1, np.minimum(p, KEEP - .001), p)  # no eyes, nose and mouth: never by itself, but the photo may tell

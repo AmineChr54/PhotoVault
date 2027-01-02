@@ -25,10 +25,11 @@ from .. import __version__
 from ..core import (backup, bestshot, config, db, drives, edits, export, feedback, joblock, junk, lighten, marks, periods, phone, places,
                     quarantine, scanner, wall)
 from ..ai import paths as ai_paths
-from ..ai import byhand, childhood, circles, family, learn, moved, people, pets, sides, store
+from ..ai import byhand, childhood, circles, family, learn, moved, people, pets, sides, store, think
 from ..ai import wall as ai_wall
 from ..ai import undo as people_log
 from . import speech, thumbs
+from .answers import Answers
 from .search import Encoder, Search
 
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -124,7 +125,8 @@ class App:
         self.found = self._read_found()  # the last tidy-up suggestions
         self.on_phone = self.off_phone = None  # what is new on the phone, and what could be cleared from it
         self.originals = None  # what the last look at a drive with originals said
-        self.learning = threading.Lock()
+        self.learning, self.learned = threading.Lock(), {"at": 0, "text": ""}  # how far it is
+        self.answers = Answers(str(config.DB_FILE), str(ai_paths.AI_DB))
         self.moved = moved.Follower()  # tells ai.db where files are now
         self.said = people_log.Log()  # the last changes to people, to take them back
         self.encoder = Encoder()
@@ -155,6 +157,42 @@ class App:
 
     def file_row(self, file_id, conn=None):
         return (conn or self.conn).execute("SELECT * FROM files WHERE id=?", (int(file_id),)).fetchone()
+
+    # ----- answers that stay true until something is written, see answers.py. True: they also depend on ai.db
+    KEEP = {"timeline": False, "map": False, "hints": True, "people": True, "person": True, "questions": True, "pets": True}
+    FIRST = (("timeline", ()), ("people", ()), ("questions", ()), ("hints", ()), ("map", ()))  # what most visits begin with
+
+    def answer_to(self, name, q) -> bytes:
+        """What the page gets for a question, as JSON."""
+        make = lambda: json.dumps(getattr(self, name)(q), separators=(",", ":")).encode()
+        if name not in self.KEEP:
+            return make()
+        if self.KEEP[name]:
+            self.ai, self.conn  # opened, and up to date with the files, before the answer gets its stamp  # noqa: B018
+        return self.answers.get((name, tuple(sorted(q.items()))), make, self.KEEP[name])
+
+    def keep_ready(self, stop, calm=2.5) -> None:
+        """While the user does nothing for a moment: work out again what they looked at lately, so that it is there when they come back."""
+        was, since, begin = None, 0., time.monotonic()
+        while "now" not in self.odd and time.monotonic() - begin < 6 and not stop.wait(.1):
+            pass  # the page the app opens with goes first
+        for name, q in self.FIRST:
+            if stop.is_set():
+                return
+            self._ahead(name, q)
+        while not stop.wait(.5):
+            now = self.answers.stamp()
+            if now != was:
+                was, since = now, time.monotonic()
+            elif time.monotonic() - since > calm and not (self.jobs.state["running"] or self.short.state["running"] or self.learning.locked()):
+                if old := self.answers.old()[:6]:
+                    self._ahead(*old[0])
+
+    def _ahead(self, name, q) -> None:
+        try:
+            self.answer_to(name, dict(q))
+        except (sqlite3.Error, LookupError, ValueError, OSError):  # for example a person who is gone: whoever asks gets to know it
+            self.answers.forget((name, tuple(q)))
 
     # ----- reads
     def timeline(self, _q):
@@ -497,10 +535,10 @@ class App:
         return self.local.ai
 
     def people(self, q):
-        c, show, have = self.ai, min(max(int(q.get("show") or 24), 1), 2000), self._pictures()
+        c, best, show, have = self.ai, people.best_faces(self.ai), min(max(int(q.get("show") or 24), 1), 2000), self._pictures()
 
         def card(p):
-            return {**p, "face": next(iter(people.person_faces(c, p["id"], 1)), None)}
+            return {**p, "face": best.get(p["id"])}
         total = self.conn.execute("SELECT COUNT(*) FROM files WHERE kind='image'").fetchone()[0]
         # Once it has learned who is who, only groups that look like somebody with a name are asked about, and large ones
         guess, learned = learn.guesses(c), "version" in learn.state(c)
@@ -540,16 +578,19 @@ class App:
         if not self.learning.acquire(blocking=False):
             return {"busy": True}
         try:
-            undo = []
+            undo, self.learned = [], {"at": 0, "text": ""}
 
             def keep(save):
                 out, n = self.said.run(self.ai, save)
                 undo.append(n)
                 return out
-            r = learn.learn(self.ai, keep)
+            r = learn.learn(self.ai, keep, lambda c: think.apart(c, lambda at, text: self.learned.update(at=at, text=text)))
             return {**r, "undo": undo[0]} if r else {"little": True}
         finally:
             self.learning.release()
+
+    def learn_state(self, _q):
+        return {"running": self.learning.locked(), **self.learned}
 
     def questions(self, q):
         """Is this them? With the photo each face is from, and where in it the face is. With side: who
@@ -1211,8 +1252,9 @@ class App:
     def warm_previews(self, stop):
         """Build missing previews in the background, newest first, so scrolling never has to wait for them."""
         from concurrent.futures import ThreadPoolExecutor
-        rows = self.conn.execute("SELECT name, path, size, mtime, kind FROM files WHERE kind IN ('image','video') "
-                                 "ORDER BY date_taken DESC").fetchall()
+        there = thumbs.made()  # asking for each of them alone took seconds after every start
+        rows = [r for r in self.conn.execute("SELECT name, path, size, mtime, kind FROM files WHERE kind IN ('image','video') ORDER BY date_taken DESC")
+                if os.path.basename(thumbs.cache_path(r)) not in there]
 
         def one(r):
             while (self.jobs.state["running"] or self.short.state["running"]) and not stop.is_set():
@@ -1248,7 +1290,7 @@ class App:
         return {}
 
 
-GET = {"timeline", "pets", "pet", "periods", "item", "care", "job", "people", "person", "group", "notes", "search", "hints", "map", "suggestions", "light", "phone", "family", "friends", "circle", "questions", "face_photo", "picks", "childhood", "wall"}
+GET = {"timeline", "pets", "pet", "periods", "item", "care", "job", "people", "person", "group", "notes", "search", "hints", "map", "suggestions", "light", "phone", "family", "friends", "circle", "questions", "face_photo", "picks", "childhood", "wall", "learn_state"}
 POST = {"pet_add", "pet_edit", "pet_remove", "pet_restore", "pet_more", "pet_say", "pet_undo", "pet_cover",
         "save_period", "remove_period", "cover", "wall_hide", "wall_show", "reveal", "scan", "backup", "undo", "cancel", "classic",
         "name_group", "this_is", "mark_face", "unmark_face", "label_group", "ask_again", "take_out", "move_faces", "learn", "answer", "undo_answer", "same_person", "undo_same", "hide_group", "hide_person", "rename_person",
@@ -1262,6 +1304,7 @@ POST = {"pet_add", "pet_edit", "pet_remove", "pet_restore", "pet_more", "pet_say
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    wbufsize, disable_nagle_algorithm = 1 << 16, True  # head and body in one go, or a small picture waits for the receipt of its head
     app: App = None
 
     def log_message(self, *a):
@@ -1300,7 +1343,7 @@ class Handler(BaseHTTPRequestHandler):
         parts = url.path.strip("/").split("/")
         try:
             if parts[0] == "api" and len(parts) == 2 and parts[1] in GET:
-                return self._json(getattr(self.app, parts[1])(q))
+                return self._send(200, self.app.answer_to(parts[1], q), headers=[("Cache-Control", "no-store")])
             if parts[0] in ("thumb", "file") and len(parts) == 2:
                 row = self.app.file_row(parts[1])
                 if row and parts[0] == "thumb":

@@ -5,6 +5,7 @@ import sys
 import threading
 
 from ..core import config, db, quarantine
+from ..ai import think
 from . import server, titlebar
 
 
@@ -21,6 +22,7 @@ def main():
 
     def fresh():
         """After the window is up: look for new photos, then build missing previews."""
+        threading.Thread(target=app.keep_ready, args=(stop,), daemon=True).start()
         threading.Thread(target=lambda: app.finder.load(app.ai), daemon=True).start()  # so the first search is quick
         app.scan({})
         if app.jobs.thread:
@@ -39,6 +41,7 @@ def main():
         webview.start(icon=ICON)
     finally:
         stop.set()
+        think.stop()
         app.short.close()
         app.jobs.close()
         app.encoder.close()

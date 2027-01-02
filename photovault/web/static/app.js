@@ -64,7 +64,11 @@ function toast(text, label, fn, more) {  // more: [label, what it does] of a sec
   t.replaceChildren(text, ...(label ? [h("button", { class: "btn", onclick: () => { t.hidden = true; fn(); } }, label)] : []), ...(more ? [h("button", { class: "btn", onclick: () => { t.hidden = true; more[1](); } }, more[0])] : []));
   clearTimeout(toastTimer); toastTimer = setTimeout(() => t.hidden = true, Math.max(label ? 9000 : 5000, t.textContent.length * 60));  // long texts need longer
 }
-const act = fn => async (...a) => { try { await fn(...a); } catch (e) { toast(e.message); if (e.message.startsWith("The library has changed")) { dialog.close(); await reload(); } } };
+const pend = e => {  // the button that was pressed shows that something is going on, if it takes longer than a blink. Not while it asks something
+  const b = e instanceof Event && e.currentTarget; if (!(b instanceof HTMLButtonElement) || b.matches(".shutter, .tile, .check, #brand")) return () => {};
+  const late = setTimeout(() => { if (!$("dialog[open]") || b.closest("dialog")) { b.classList.add("pending"); b.setAttribute("aria-busy", "true"); } }, 220); return () => { clearTimeout(late); b.classList.remove("pending"); b.removeAttribute("aria-busy"); };
+};
+const act = fn => async (...a) => { const done = pend(a[0]); try { await fn(...a); } catch (e) { toast(e.message); if (e.message.startsWith("The library has changed")) { dialog.close(); await reload(); } } finally { done(); } };
 const num = n => n.toLocaleString("en");
 const count = (n, one, many) => `${num(n)} ${n === 1 ? one : many}`;
 const monthName = ym => `${MONTHS[+ym.slice(5, 7) - 1]} ${ym.slice(0, 4)}`;
@@ -314,11 +318,11 @@ async function setMark(sel, key, on, quiet) {  // shown at once, taken back if i
 }
 const asides = [];  // waiting to be moved into quarantine, one after the other
 async function finished() {  // what was just started next to the long jobs; its progress shows only if it takes a while
-  const box = $("#job"), since = Date.now();
+  const since = Date.now();
   for (;;) {
     const j = await api("job?short=1");
-    if (!j.running) { box.hidden = true; if (j.error) throw new Error(j.error); return j.result || {}; }
-    if (Date.now() - since > 900) showJob(j, { short: true });
+    if (!j.running) { hideJob(); if (j.error) throw new Error(j.error); return j.result || {}; }
+    if (Date.now() - since > 350) showJob(j, { short: true });
     await new Promise(r => setTimeout(r, 120));
   }
 }
@@ -733,12 +737,11 @@ function refreshSoon() {  // show what a job changed, but never while someone is
 let polling = false, told = -1;  // told: the last job whose outcome was shown
 async function poll() {
   if (polling) return; polling = true;
-  const box = $("#job");
   try {
     for (;;) {
       const j = await api("job");
       if (!j.running) {
-        document.body.classList.remove("working"); const news = told >= 0 && j.n !== told; told = j.n; box.hidden = true; if (news) { if (!j.error && j.result?.ask && !dialog.open) askBackup(j.result); else toast(j.error ? `${j.title}: ${j.error}` : outcome(j)); refreshSoon(); }
+        document.body.classList.remove("working"); const news = told >= 0 && j.n !== told; told = j.n; hideJob(); if (news) { if (!j.error && j.result?.ask && !dialog.open) askBackup(j.result); else toast(j.error ? `${j.title}: ${j.error}` : outcome(j)); refreshSoon(); }
         break;
       }
       if (told < 0) told = j.n - 1; showJob(j, {}); document.body.classList.add("working");
@@ -777,7 +780,8 @@ async function route() {
   closeViewer(); savePicks(); view?.leave?.(); if (view) view.picks = null; if (picked.size) clearPicks(); view?.tl?.destroy(); view?.map?.destroy(); view = { page: name, restore: lifeScroll, open: was?.open || new Set(), groups: was?.groups }; const home = view;
   tools.replaceChildren(); newPage(name);
   main.scrollTop = 0; $("#size").hidden = true; tabs(PAGES[name] ? name : { spot: "map", tidy: "care", light: "care", phone: "care", family: "people", friends: "people", pets: "people", ask: "people" }[name] || "periods");
-  try { await draw[name](id); } catch (e) { main.replaceChildren(h("div", { class: "page" }, h("p", {}, e.message))); }
+  const there = soonWaiting(name, home);
+  try { await draw[name](id); } catch (e) { main.replaceChildren(h("div", { class: "page" }, h("p", {}, e.message))); } finally { there(); }
   if (view !== home) return; if (was) main.scrollTop = was.y;
   const pos = photo && view.tl ? view.tl.items.findIndex(ix => lib.id[ix] === photo) : -1; if (pos >= 0) { view.tl.scrollToItem(pos); openViewer(view.tl, pos); }
 }

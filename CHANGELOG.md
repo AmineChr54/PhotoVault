@@ -4,6 +4,8 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 
 ## Unreleased
 ### Added
+- Whenever something takes a moment, the shutter of the logo shows it: it opens as far as the work is done, with what is happening and how long it still takes. Click what is running in the top bar to see it large, and press the shutter while you wait.
+- Photo Vault is much faster: pages you have seen are there at once as long as nothing changed, People and its questions need a fraction of the time, and learning runs beside the app instead of slowing it down.
 - Who is this? and Is this them? go photo by photo and day by day, the newest first. Above the photo you see the trip or section of life, the date, the place and who is named in it already.
 - Suggestions for faces know who was around at that time and in that country: a friend who was never in photos from there moves down.
 - Photo Vault no longer asks about side faces that look like nobody you named. They wait in the background and come up if they look like somebody you name later. "I don't know these" (R) answers for everybody left in a photo at once.

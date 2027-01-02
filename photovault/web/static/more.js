@@ -118,8 +118,9 @@ draw.ask = async id => {
     picks = []; on = -1; if (at >= todo.length) await line; if (view !== here) return;
     if (at >= todo.length) {
       const said = done.filter(a => !a.later).length;
-      main.replaceChildren(h("div", { class: "ask" }, h("h1", {}, todo.length ? "Learning from your answers" : "No questions"), h("p", { class: "dim" }, todo.length ? "This takes a few seconds." : side ? "No faces from the side are waiting." : "Every face I am unsure about has an answer."), todo.length ? "" : others(d.rest)));
-      const r = said ? await api("learn", {}).catch(() => ({})) : {}; if (view !== here) return; const now = said ? await ask() : d, left = said && now.questions.length; if (view !== here) return;
+      const box = said && waiting("Learning from your answers", "", h("button", { class: "btn", onclick: back }, "Back to people"));
+      main.replaceChildren(box || h("div", { class: "ask" }, h("h1", {}, "No questions"), h("p", { class: "dim" }, side ? "No faces from the side are waiting." : "Every face I am unsure about has an answer."), others(d.rest)));
+      const r = said ? await learning(box, api("learn", {})).catch(() => ({})) : {}; if (view !== here) return; const now = said ? await ask() : d, left = said && now.questions.length; if (view !== here) return;
       main.replaceChildren(h("div", { class: "ask" }, h("h1", {}, said ? "Thank you" : "No more questions for now"), said ? h("p", { class: "dim" }, r.named === undefined ? "Your answers are saved." : `${learned(r)}${r.found ? ` Of 100 new faces of people I know, I now name about ${r.found} by myself.` : ""}`) : "",
         h("div", { class: "answers" }, h("button", { class: left ? "btn" : "main-btn", onclick: back }, "Done"), left ? h("button", { class: "main-btn", onclick: route }, "Go on") : ""), left ? "" : others(now.rest))); return;
     }

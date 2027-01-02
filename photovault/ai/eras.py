@@ -21,10 +21,20 @@ SENT = re.compile(r"whatsapp|messenger|telegram|instagram|facebook|signal|snapch
 
 def day_of(text) -> int | None:
     """Number of the day a date starts with, or None."""
+    return _day((text or "")[:10])
+
+
+@functools.lru_cache(16384)
+def _day(text):
     try:
-        return date.fromisoformat((text or "")[:10]).toordinal()
+        return date.fromisoformat(text).toordinal()
     except ValueError:
         return None
+
+
+@functools.lru_cache(65536)
+def _sent(path):
+    return SENT.search(path) is not None
 
 
 @functools.lru_cache(8192)
@@ -42,7 +52,7 @@ class Eras:
                 if r["lat"] is not None and r["lon"] is not None and (c := _country(round(r["lat"], 2), round(r["lon"], 2))):
                     self.land.setdefault(d, Counter())[c] += 1
                     self.own[r["hash"]] = c
-                elif SENT.search(r["path"] or ""):
+                elif _sent(r["path"] or ""):
                     self.sent.add(r["hash"])
         self.placed, where = sorted(self.land), {}
         for r in conn.execute("SELECT DISTINCT f.hash, f.person_id FROM face f JOIN person p ON p.id=f.person_id WHERE f.rejected=0 AND p.kind=''"):
