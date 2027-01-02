@@ -158,8 +158,8 @@ def test_learning_does_not_forget_somebody_known_only_from_a_mark(conn):  # noqa
     blank(conn, "m", ada)
     with conn:
         learn.ready(conn)
-    then = dict(conn.execute("SELECT id, name FROM person").fetchall()), dict(conn.execute("SELECT id, person_id FROM face").fetchall())
-    learn._save(conn, {"sure": .5, "maybe": .3, "found": 0}, then, [found], [learn.NOBODY], [.1], [])
+    then = [conn.execute(q).fetchall() for q in ("SELECT id, name FROM person", "SELECT id, person_id FROM face")]
+    learn._save(conn, {"limits": {"sure": .5, "maybe": .3, "found": 0}, "then": then, "found": [[found], [learn.NOBODY], [.1]], "alike": [], "unlikely": []})
     assert conn.execute("SELECT person_id FROM face WHERE id=?", (found,)).fetchone()[0] == ada
 
 
