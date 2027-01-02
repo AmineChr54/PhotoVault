@@ -72,18 +72,18 @@ draw.pets = async path => {
   const p = await api(`pet?id=${id}`); await load(); if (view !== here) return;
   NAMES.pets = p.name; where("Photo Vault");
   if (what === "find") return findPet(p);
-  const no = what === "no", ids = r => new Set(no ? r.no : r.files), find = h("button", { class: "main-btn", onclick: () => go("pets", `${p.id}/find`) }, "Find more");
+  const no = what === "no", auto = what === "auto", ids = r => new Set(no ? r.no : auto ? r.auto : r.files), find = h("button", { class: "main-btn", onclick: () => go("pets", `${p.id}/find`) }, "Find more");
   let want = ids(p); const own = () => all().filter(i => want.has(lib.id[i])), mine = own(), days = mine.map(i => lib.day[i]).filter(Boolean);
-  const buttons = () => tools.prepend(find, no ? h("button", { class: "btn", onclick: () => go("pets", p.id) }, `Photos of ${p.name}`) : h("button", { class: "btn", onclick: () => go("people") }, "All people"), ico("more", `More for ${p.name}`, e => petMenu(p, e.currentTarget), { "aria-haspopup": "menu" }));
+  const buttons = () => tools.prepend(find, !no && !auto && p.auto.length ? h("button", { class: "btn", title: `Photo Vault added these by itself. Select wrong ones and choose Not ${p.name}`, onclick: () => go("pets", `${p.id}/auto`) }, `Added by itself (${num(p.auto.length)})`) : "", no || auto ? h("button", { class: "btn", onclick: () => go("pets", p.id) }, `Photos of ${p.name}`) : h("button", { class: "btn", onclick: () => go("people") }, "All people"), ico("more", `More for ${p.name}`, e => petMenu(p, e.currentTarget), { "aria-haspopup": "menu" }));
   if (!mine.length) {
     main.replaceChildren(h("div", { class: "page" }, h("h1", {}, no ? `Not ${p.name}` : p.name), h("p", { class: "dim" }, no ? "You did not say no to any picture." : `No photos yet. Photo Vault shows you pictures that may be ${p.name}, and you click the right ones.`), no ? "" : h("button", { class: "main-btn big", onclick: find.onclick }, `Find ${p.name}`)));
     if (no) buttons(); return;
   }
   view.pet = { id: p.id, name: p.name, no };
   const c = no ? undefined : mine.find(i => lib.id[i] === petList?.find(x => x.id === p.id)?.cover?.id) ?? mine.find(i => !lib.hidden[i] && !lib.video[i]);
-  showTimeline(own, no ? `Not ${p.name}` : p.name, days.length ? `${monthName(days.at(-1))} – ${monthName(days[0])}` : "In these photos", c !== undefined && { id: lib.id[c], v: lib.v[c] },
+  showTimeline(own, no ? `Not ${p.name}` : auto ? `${p.name}, added by itself` : p.name, days.length ? `${monthName(days.at(-1))} – ${monthName(days[0])}` : "In these photos", c !== undefined && { id: lib.id[c], v: lib.v[c] },
     { fresh: async () => { const r = await api(`pet?id=${p.id}`); return () => { want = ids(r); }; } });
-  buttons(); if (!no) petHints({ id: p.id, photos: mine.length }).then(n => { if (n && view === here) find.textContent = `Find more (${num(n)})`; });
+  buttons(); if (!no) petHints({ id: p.id, photos: mine.length }).then(n => { if (n && view === here) find.textContent = `Check ${num(n)}`; });
 };
 
 /* ---------- which ones are theirs? ---------- */

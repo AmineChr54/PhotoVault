@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from photovault.ai import pets, store
+from photovault.ai import pets, petsort, store
 from photovault.core import lighten, marks
 from tests.test_web import photo, site  # noqa: F401 - site is a fixture
 
@@ -293,3 +293,73 @@ def test_answers_survive_moving_a_file(home):
     conn.execute("UPDATE files SET path=? WHERE id=?", (str(lib / "2019" / "a.jpg"), ids["a"]))  # the AI still knows only the old place
     conn.commit()
     assert ask(f"/api/pet?id={p}")[1]["files"] == [ids["a"]]
+
+
+# ---------- added by itself ----------
+def told(conn, pool, n_yes=30, n_no=20):
+    """A cat with answers. Returns (pet, what is open of it, what is open of others)."""
+    pet = pets.add(conn, "Mimi")
+    mine, others = [h for h in pool if h.startswith("mine")], [h for h in pool if h.startswith("other")]
+    pets.answer(conn, pet, mine[:n_yes], True)
+    pets.answer(conn, pet, others[:n_no], False)
+    return pet, mine[n_yes:], others[n_no:]
+
+
+@pytest.fixture
+def many(ai):
+    fill(ai)
+    return ai, list(cats(ai))
+
+
+def test_the_sure_ones_are_added_and_few_are_asked_about(many):
+    ai, pool = many
+    pet, mine, others = told(ai, pool)
+    assert petsort.learn(ai, pet, pool)
+    added, ask, rest = (petsort.pile(ai, pet, p) for p in (petsort.MINE, petsort.ASK, petsort.OTHER))
+    assert all(h.startswith("mine") for h in added) and len(added) > len(mine) * .6
+    third = [h for h in pool if h.startswith("third")]
+    assert len(ask) <= max(petsort.FEW, (len(pool) - 50) * petsort.SHARE) and sorted(added + ask + rest) == sorted(mine + others + third)
+    assert set(pets.mine(ai, pet)) == set(added) | set(pets.said(ai, pet))
+
+
+def test_the_user_has_the_last_word(many):
+    ai, pool = many
+    pet, *_ = told(ai, pool)
+    petsort.learn(ai, pet, pool)
+    wrong = petsort.pile(ai, pet, petsort.MINE)[0]
+    said = pets.answer(ai, pet, [wrong], False)
+    assert wrong not in pets.mine(ai, pet)  # at once, before anything is learned again
+    petsort.learn(ai, pet, pool)
+    assert wrong not in pets.mine(ai, pet)
+    pets.undo_answer(ai, said)
+    petsort.learn(ai, pet, pool)
+    assert wrong in pets.mine(ai, pet) and wrong not in pets.said(ai, pet)
+
+
+def test_few_answers_add_nothing(many):
+    ai, pool = many
+    pet, *_ = told(ai, pool, petsort.YES_NEEDED - 1)
+    assert petsort.learn(ai, pet, pool) is False and pets.mine(ai, pet) == pets.said(ai, pet)
+
+
+def test_learned_again_only_after_a_change(many, monkeypatch):
+    ai, pool = many
+    pet, mine, _ = told(ai, pool)
+    calls, real = [], petsort.scores
+    monkeypatch.setattr(petsort, "scores", lambda *a: calls.append(1) or real(*a))
+    for _ in range(3):
+        assert petsort.learn(ai, pet, pool)
+    pets.answer(ai, pet, mine[:1], True)
+    petsort.learn(ai, pet, pool)
+    petsort.learn(ai, pet, pool[:-1])
+    assert len(calls) == 3
+
+
+def test_the_same_moment_as_a_no_is_not_added(many):
+    ai, pool = many
+    pet, mine, _ = told(ai, pool)
+    vec = ai.execute("SELECT vec FROM embedding WHERE hash=?", (mine[0],)).fetchone()["vec"]
+    ai.execute("INSERT INTO embedding(hash, vec) VALUES ('twin',?)", (vec,))
+    pets.answer(ai, pet, ["twin"], False)
+    petsort.learn(ai, pet, pool)
+    assert mine[0] in petsort.pile(ai, pet, petsort.OTHER)

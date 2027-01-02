@@ -165,7 +165,7 @@ def state(conn) -> dict:
 
 def named_by_hand(conn) -> int:
     """Changes with everything there is to learn from."""
-    return conn.execute("SELECT (SELECT COUNT(*) FROM face WHERE manual=1 AND person_id IS NOT NULL AND rejected=0) "
+    return conn.execute("SELECT (SELECT COUNT(*) FROM face WHERE manual=1 AND person_id IS NOT NULL AND rejected=0 AND marked<2) "
                         "+ (SELECT COUNT(*) FROM not_person WHERE person_id>0)").fetchone()[0]
 
 
@@ -201,11 +201,11 @@ def learn(conn) -> dict | None:
 def _save(conn, limits, then, ids, who, sure, alike) -> dict:
     """then: the names of people and the owners of faces when learn() began. What changed since is left as it is now."""
     _write(conn)
-    face = {r["id"]: r for r in conn.execute("SELECT id, hash, person_id, manual, rejected FROM face")}
+    face = {r["id"]: r for r in conn.execute("SELECT id, hash, person_id, manual, rejected, marked FROM face")}
     never = {(r["face_id"], r["person_id"]) for r in conn.execute("SELECT face_id, person_id FROM not_person")}
     people_now = conn.execute("SELECT id, name, hidden FROM person").fetchall()
     alive = {r["id"] for r in people_now if then[0].get(r["id"]) == r["name"]}  # an id can belong to somebody else by now
-    by_hand = {r["person_id"] for r in face.values() if r["manual"] and not r["rejected"]}
+    by_hand = {r["person_id"] for r in face.values() if r["manual"] and not r["rejected"] and r["marked"] < 2}
     # hidden people stay hidden in every photo, and somebody without a face named by hand can't be recognised again
     keep = {r["id"] for r in people_now if r["hidden"] or r["id"] not in by_hand}
     taken = {(r["hash"], r["person_id"]) for r in face.values() if r["manual"] and r["person_id"] is not None}

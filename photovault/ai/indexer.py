@@ -13,11 +13,11 @@ import xxhash
 from PIL import Image, ImageOps
 
 from ..core import config
-from . import autotag, moved, paths, sides, store
+from . import autotag, byhand, moved, paths, sides, store
+from .byhand import save_face_crop
 
 DECODE_MAX = 1600
 MIN_FACE = 28  # px on the decoded image; smaller faces are unreliable
-CROP = 144
 THUMB_MAX = 384
 BATCH = 16
 IMG_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
@@ -138,15 +138,6 @@ def save_thumb(img, h):
         t.save(out, "JPEG", quality=82)
 
 
-def save_face_crop(img, box, face_id):
-    paths.FACE_CROPS.mkdir(parents=True, exist_ok=True)
-    x1, y1, x2, y2 = (float(v) for v in box)
-    m = 0.25 * max(x2 - x1, y2 - y1)
-    c = img.crop((max(0, x1 - m), max(0, y1 - m), min(img.width, x2 + m), min(img.height, y2 + m)))
-    c.thumbnail((CROP, CROP), Image.Resampling.LANCZOS)
-    c.save(paths.FACE_CROPS / f"{face_id}.jpg", "JPEG", quality=88)
-
-
 def run(limit=None, use_faces=True, prefer_gpu=True, cancel=None, workers=4, sample_every=None):
     from .models import Faces, SigLIP
     conn = store.connect()
@@ -164,6 +155,8 @@ def run(limit=None, use_faces=True, prefer_gpu=True, cancel=None, workers=4, sam
 
     def look_back():  # faces found before the app knew about views from the side
         try:
+            if use_faces:
+                byhand.fill(conn, cancel)
             n = sides.fill(conn, cancel) if use_faces else 0
             if n:
                 emit(event="sides", faces=n)

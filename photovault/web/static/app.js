@@ -395,7 +395,7 @@ addEventListener("keydown", e => {
 let shown = null;
 function zoomable(img, stage) {  // wheel or double click zooms to the pointer, drag moves
   let z = 1, x = 0, y = 0;
-  const show = () => { img.style.transform = z === 1 ? "" : `translate(${x}px,${y}px) scale(${z})`; stage.classList.toggle("zoomed", z > 1); shown && (shown.big = z > 1); };
+  const show = () => { img.style.setProperty("--z", z); img.style.transform = z === 1 ? "" : `translate(${x}px,${y}px) scale(${z})`; stage.classList.toggle("zoomed", z > 1); shown && (shown.big = z > 1); };
   const to = (next, e) => {
     next = Math.max(1, Math.min(10, next)); const r = stage.getBoundingClientRect();
     const cx = e ? e.clientX - r.left - r.width / 2 : 0, cy = e ? e.clientY - r.top - r.height / 2 : 0;
@@ -405,7 +405,7 @@ function zoomable(img, stage) {  // wheel or double click zooms to the pointer, 
   img.ondblclick = e => to(z > 1 ? 1 : 2.5, e);
   img.onpointerdown = e => { if (z === 1 || e.button) return; e.preventDefault(); img.setPointerCapture(e.pointerId); const sx = e.clientX - x, sy = e.clientY - y; img.onpointermove = m => { x = m.clientX - sx; y = m.clientY - sy; show(); }; img.onpointerup = img.onpointercancel = () => { img.onpointermove = null; }; };
   shown.zoom = f => to(f ? z * f : 1);
-  stage.addEventListener("pointerdown", e => { if (e.target === stage && z === 1) leaveViewer(); });
+  stage.addEventListener("pointerdown", e => { if (e.target === stage && z === 1 && !shown?.unmark) leaveViewer(); });
 }
 const frame = () => viewer.querySelector(".frame");
 function openViewer(tl, pos, img) {
@@ -415,12 +415,13 @@ function openViewer(tl, pos, img) {
 }
 function closeViewer() { if (!shown) return; const s = shown; shown = null; clearTimeout(idle); viewer.hidden = true; viewer.className = ""; viewer.replaceChildren(); s.tl.scrollToItem(s.pos); s.from?.focus?.({ preventScroll: true }); }
 function leaveViewer() {
+  if (shown?.unmark) return shown.unmark();  // first out of marking a face
   if (!shown || shown.leaving) return; shown.leaving = true; const { tl, pos } = shown, id = lib.id[tl.items[pos]];
   morph(shown.big ? null : frame(), closeViewer, () => view.tl?.lane.querySelector(`[data-id="${id}"] img`));
 }
 function step(d) { if (!shown) return; const p = shown.pos + d; if (p < 0 || p >= shown.tl.items.length) return; shown.pos = p; showItem(); }
 let idle = 0, details = false;
-function wake() { viewer.classList.remove("idle"); clearTimeout(idle); idle = setTimeout(() => { if (!viewer.querySelector(":popover-open") && !dialog.open && !viewer.classList.contains("editing")) viewer.classList.add("idle"); }, 2600); }
+function wake() { viewer.classList.remove("idle"); clearTimeout(idle); idle = setTimeout(() => { if (!viewer.querySelector(":popover-open") && !dialog.open && !viewer.matches(".editing, .marking")) viewer.classList.add("idle"); }, 2600); }
 viewer.addEventListener("pointermove", wake);
 function fit() {  // the frame is exactly as large as the picture, so it can grow out of its tile
   const f = frame(), s = f?.parentElement; if (!f) return; const w = Math.min(s.clientWidth, s.clientHeight * shown.ratio);
@@ -432,7 +433,7 @@ const bytes = n => n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : n >= 1e6 ? `${(n / 
 function showItem() {
   const ix = shown.tl.items[shown.pos], id = lib.id[ix], v = lib.v[ix], video = lib.video[ix], sel = { ids: [id], get lib() { return lib.version; } };
   const title = h("p", {}, lib.day[ix] ? (lib.rough[ix] ? about : dayName)(lib.day[ix]) : "No date"), panel = h("aside", { "aria-label": "Details" });
-  shown.ratio = 1; shown.zoom = null; shown.big = false; viewer.classList.toggle("open", details);
+  shown.unmark?.(); shown.ratio = 1; shown.zoom = null; shown.big = false; viewer.classList.toggle("open", details);
   const small = h("img", { src: thumb(id, v), alt: "", draggable: "false" }), full = video ? h("video", { src: `/file/${id}?v=${v}`, controls: true, autoplay: true }) : h("img", { src: `/file/${id}?v=${v}`, alt: "", class: "full", draggable: "false" });
   const box = h("div", { class: "frame" }, small, full);
   const shape = (w, t) => { if (w && t && shown && box.isConnected) { shown.ratio = w / t; fit(); } };
@@ -456,7 +457,7 @@ function showItem() {
   const next = shown.tl.items[shown.pos + 1];
   if (next !== undefined && !lib.video[next]) new Image().src = `/file/${lib.id[next]}?v=${lib.v[next]}`;
   const facts = () => api(`item?id=${id}`).then(r => {
-    if (!title.isConnected) return; title.querySelector("small")?.remove(); sideFaces(rail, r.faces || [], facts); const dated = r.date_taken && r.date_src !== "mtime";
+    if (!title.isConnected) return; title.querySelector("small")?.remove(); const add = r.faces && !video && (() => markFace(box, sel, facts)); sideFaces(rail, r.faces || [], facts, add); const dated = r.date_taken && r.date_src !== "mtime";
     if (dated) title.textContent = r.rough ? about(r.date_taken) : `${dayName(r.date_taken)}, ${r.date_taken.slice(11, 16)}`; if (r.caption) title.append(h("small", {}, r.caption));
     const note = h("textarea", { class: "field", rows: 2, id: "caption", placeholder: "Add a caption", "aria-label": "Caption" }); note.value = r.caption;
     const save = act(async () => { if (note.value.trim() === r.caption) return; r.caption = (await api("caption", { ...sel, text: note.value })).caption; toast(r.caption ? "Caption saved" : "Caption removed"); });
@@ -466,16 +467,45 @@ function showItem() {
       h("div", { class: "line" }, h("button", { class: "btn", onclick: () => changeDate(sel) }, "Change date"), h("button", { class: "btn", onclick: act(() => writeFeedback(sel)) }, "Something is wrong")), h("div", { class: "say" }, note, r.speech ? speakInto(note) : ""),
       ...(r.people.length ? [h("div", { class: "chips" }, ...r.people.map(p => h("button", { onclick: () => go("people", p.id) }, p.name)))] : []),
       ...(r.faces?.length ? [h("h3", {}, r.faces.length > 1 ? "Faces in this photo" : "Face in this photo"), h("div", { class: "who" }, ...r.faces.map(f => h("button", { onclick: () => whoIs(f, facts) }, h("span", { class: "round" }, h("img", { src: `/face/${f.id}`, alt: "", onerror: e => e.target.remove() })), h("span", {}, f.hidden ? "Hidden" : { stranger: "Unknown", nobody: "No person", unclear: "Can't tell" }[f.kind] || f.name || "Who?"))))]
-        : r.faces || video ? [] : [h("p", { class: "dim" }, "Not searched for faces yet.")]),
+        : video ? [] : [h("p", { class: "dim" }, r.faces ? "No face was found in this photo." : "Not searched for faces yet.")]), add && h("p", {}, h("button", { class: "btn", title: "Mark a face that was not found", onclick: add }, "Add a person")) || "",
       h("dl", {}, fact("Place", r.place), fact("Camera", r.camera), fact("Size", [r.width && r.height && `${num(r.width)} × ${num(r.height)}`, bytes(r.size)].filter(Boolean).join(", ")), fact("File", r.name), fact("Folder", r.path.slice(0, -r.name.length - 1))));
   }).catch(() => {});
   facts();
 }
-function sideFaces(rail, faces, done) {  // everybody in the photo next to it: one click shows all photos of them
+function markFace(box, sel, done) {  // a square around a face that was not found. Kept in parts of the picture, so it stays on the face at any zoom
+  if (shown.unmark || !box.classList.contains("ready")) return;
+  const square = h("div", { class: "square", hidden: true }, ...["nw", "ne", "sw", "se"].map(k => h("i", { "data-k": k }))), layer = h("div", { class: "marker" }, square), hint = h("span", { role: "status" }, "Click on the face, or drag a square around it.");
+  const next = h("button", { class: "main-btn", hidden: true }, "Who is this?"), bar = h("div", { class: "marks" }, hint, h("button", { class: "btn", onclick: () => stop() }, "Cancel"), next), me = shown;
+  let at = null, face = null, busy = false;  // at: left, top and side of the square. The picture is 1 high and as wide as its ratio
+  const stop = () => { layer.remove(); bar.remove(); if (me.unmark === stop) { me.unmark = null; viewer.classList.remove("marking"); } };
+  const spot = e => { const r = box.getBoundingClientRect(); return { x: (e.clientX - r.left) / r.height, y: (e.clientY - r.top) / r.height, px: 1 / r.height }; }, clamp = (v, most) => Math.max(0, Math.min(v, most));
+  const put = (x, y, s) => { const w = me.ratio; s = Math.min(s, w, 1); at = { x: clamp(x, w - s), y: clamp(y, 1 - s), s }; face = null;
+    Object.assign(square.style, { left: at.x / w * 100 + "%", top: at.y * 100 + "%", width: s / w * 100 + "%", height: s * 100 + "%" }); square.hidden = next.hidden = false; hint.textContent = "Fit the square to the face: drag it, or pull a corner."; };
+  const pull = (a, p) => { const left = p.x < a.x, up = p.y < a.y, s = Math.max(12 * p.px, Math.min(Math.max(Math.abs(p.x - a.x), Math.abs(p.y - a.y)), left ? a.x : me.ratio - a.x, up ? a.y : 1 - a.y)); put(left ? a.x - s : a.x, up ? a.y - s : a.y, s); };  // from a corner that stays to the pointer
+  layer.ondblclick = e => e.stopPropagation();
+  layer.onpointerdown = e => {
+    e.stopPropagation(); if (e.button) return; e.preventDefault(); layer.setPointerCapture(e.pointerId);
+    const from = spot(e), was = at, k = e.target.dataset.k, inside = e.target === square; let dragged = false;
+    const fixed = k ? { x: k[1] === "w" ? was.x + was.s : was.x, y: k[0] === "n" ? was.y + was.s : was.y } : from;
+    layer.onpointermove = m => { if (!dragged && Math.hypot(m.clientX - e.clientX, m.clientY - e.clientY) < 5) return; dragged = true; const p = spot(m); if (inside) put(was.x + p.x - from.x, was.y + p.y - from.y, was.s); else pull(fixed, p); };
+    layer.onpointerup = layer.onpointercancel = u => {
+      layer.onpointermove = layer.onpointerup = layer.onpointercancel = null;
+      if (!dragged && !inside && !k && u.type === "pointerup") { const s = was?.s || Math.min(innerWidth, innerHeight) * .2 * from.px; put(from.x - s / 2, from.y - s / 2, s); }
+      if (at) next.focus({ preventScroll: true });
+    };
+  };
+  next.onclick = act(async () => {
+    if (busy) return; busy = true; try { const w = me.ratio; face ||= (await api("mark_face", { ...sel, at: [at.x / w, at.y, (at.x + at.s) / w, at.y + at.s] })).face; } finally { busy = false; }  // not disabled: it would lose the focus, and Enter would do nothing after Cancel
+    if (me.unmark === stop) whoIs(face, r => { stop(); done(r); });
+  });
+  shown.unmark = stop; viewer.classList.add("marking"); viewer.classList.remove("idle"); box.append(layer); box.parentElement.append(bar);
+}
+function sideFaces(rail, faces, done, add) {  // everybody in the photo next to it: one click shows all photos of them
   const known = new Map(), rest = []; for (const f of faces) if (f.person && f.name && !f.hidden && !f.kind) known.has(f.person) || known.set(f.person, f); else if (!f.person && !f.kind) rest.push(f);
-  const named = [...known.values()], list = [...named, ...rest], most = Math.min(list.length, Math.max(2, Math.min(5, named.length + 2))), one = f => h("button", { title: f.person ? `All photos of ${f.name}` : "Who is this?", class: f.person ? null : "new", onclick: () => { if (!f.person) return whoIs(f, done); if (location.hash === `#people/${f.person}`) return closeViewer(); history.replaceState({ photo: lib.id[shown.tl.items[shown.pos]] }, ""); go("people", f.person); } },
+  const named = [...known.values()], list = [...named, ...rest], most = Math.min(list.length, Math.max(2, Math.min(5, named.length + 2))), one = f => h("button", { title: f.person ? `All photos of ${f.name}` : "Who is this?", class: f.person ? null : "new", onclick: () => { if (!f.person) return whoIs(f, done); if (location.hash === `#people/${f.person}`) return closeViewer(); history.replaceState({ ...history.state, photo: lib.id[shown.tl.items[shown.pos]] }, ""); go("people", f.person); } },
     h("span", { class: "round" }, h("img", { src: `/face/${f.id}`, alt: "", draggable: "false", onerror: e => e.target.remove() })), h("span", {}, f.name || "Who?"));
-  rail.replaceChildren(...list.slice(0, most).map(one), ...(list.length > most ? [h("button", { title: "All faces in this photo", onclick: () => { if (!details) shown.info.click(); } }, h("span", { class: "round" }, `+${list.length - most}`), h("span", {}, "more"))] : []));
+  rail.replaceChildren(...list.slice(0, most).map(one), ...(list.length > most ? [h("button", { title: "All faces in this photo", onclick: () => { if (!details) shown.info.click(); } }, h("span", { class: "round" }, `+${list.length - most}`), h("span", {}, "more"))] : []),
+    ...(add ? [h("button", { class: "add", title: "Add a person: mark a face that was not found", "aria-label": "Add a person", onclick: add }, h("span", { class: "round" }, icon("plus")), h("span", {}, "Add a person"))] : []));
 }
 function burst(b) {
   if (still.matches) return;
@@ -487,6 +517,7 @@ addEventListener("keydown", e => {
   if (viewer.hidden && !dialog.open && (e.key === "/" || (e.ctrlKey && e.key === "f")) && !/TEXTAREA|INPUT/.test(e.target.tagName)) { e.preventDefault(); return toSearch(); }
   if (viewer.hidden || dialog.open || /TEXTAREA|INPUT/.test(e.target.tagName) || viewer.querySelector(":popover-open")) return; wake();
   if (viewer.classList.contains("editing")) { if (e.key === "Escape") shown.cancel(); return; }
+  if (shown.unmark && !["Escape", "+", "=", "-", "0"].includes(e.key)) return;
   if (e.key === "+" || e.key === "=") shown.zoom?.(1.4); else if (e.key === "-") shown.zoom?.(1 / 1.4); else if (e.key === "0") shown.zoom?.(0);
   else if (e.key === "f") shown.fav.click(); else if (e.key === "Delete") setAside({ ids: [lib.id[shown.tl.items[shown.pos]]], lib: lib.version });
   else if (e.key === "i") shown.info.click(); else if (e.key === "Escape") leaveViewer(); else if (e.key === "ArrowLeft") step(-1); else if (e.key === "ArrowRight") step(1);
@@ -712,15 +743,27 @@ function tabs(name) {
 addEventListener("resize", () => tabs(nav.querySelector("[aria-current]")?.dataset.page || "periods"));
 main.addEventListener("scroll", () => { if (!view?.tl) where("Photo Vault"); }, { passive: true });
 let lifeScroll = 0;  // coming back from a chapter lands where you left
+const been = new Map();  // what the pages looked like when you left them, by their number in the history
+let stepNo = history.state?.n || 0; history.replaceState({ ...history.state, n: stepNo }, "");
+function goBack() {  // the button in the bar, Alt+Left and the back button of the mouse
+  if (dialog.open) return; if (!viewer.hidden) return viewer.classList.contains("editing") ? shown.cancel() : leaveViewer();
+  if (stepNo > 0) history.back();
+}
+addEventListener("keydown", e => { if (e.altKey && e.key === "ArrowLeft" && !e.ctrlKey && !e.shiftKey) { e.preventDefault(); goBack(); } });
+addEventListener("mouseup", e => { if (e.button === 3) { e.preventDefault(); goBack(); } });
 function go(page, id) { const to = "#" + page + (id ? "/" + id : ""); if (location.hash === to) route(); else location.hash = to; }
 async function route() {
-  const photo = history.state?.photo; if (photo) history.replaceState(null, "");  // back from a person: to the photo you came from
+  const { photo, n = stepNo + 1 } = history.state || {}, was = n !== stepNo && been.get(n);  // photo: back from a person, to the photo you came from
+  if (view && n !== stepNo) been.set(stepNo, { y: main.scrollTop, open: view.open, groups: view.groups });
+  if (history.state?.n === undefined) for (const k of been.keys()) if (k >= n) been.delete(k);  // a new way: those ahead are gone
+  stepNo = n; history.replaceState({ n }, ""); $("#back").disabled = !n;
   const [page, id] = (location.hash.slice(1) || "periods").split(/\/(.*)/), name = draw[page] ? page : "periods";
   if (view?.page === "periods" && !view.period) lifeScroll = main.scrollTop;
-  closeViewer(); savePicks(); view?.leave?.(); if (view) view.picks = null; if (picked.size) clearPicks(); view?.tl?.destroy(); view?.map?.destroy(); view = { page: name, restore: lifeScroll };
+  closeViewer(); savePicks(); view?.leave?.(); if (view) view.picks = null; if (picked.size) clearPicks(); view?.tl?.destroy(); view?.map?.destroy(); view = { page: name, restore: lifeScroll, open: was?.open || new Set(), groups: was?.groups }; const home = view;
   tools.replaceChildren(); newPage(name);
   main.scrollTop = 0; $("#size").hidden = true; tabs(PAGES[name] ? name : { spot: "map", tidy: "care", light: "care", phone: "care", family: "people", friends: "people", pets: "people", ask: "people" }[name] || "periods");
   try { await draw[name](id); } catch (e) { main.replaceChildren(h("div", { class: "page" }, h("p", {}, e.message))); }
+  if (view !== home) return; if (was) main.scrollTop = was.y;
   const pos = photo && view.tl ? view.tl.items.findIndex(ix => lib.id[ix] === photo) : -1; if (pos >= 0) { view.tl.scrollToItem(pos); openViewer(view.tl, pos); }
 }
 addEventListener("hashchange", route);  // more.js draws the first page

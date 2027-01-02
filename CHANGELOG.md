@@ -4,7 +4,11 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 
 ## Unreleased
 ### Added
+- Who is this? shows the whole photo: rest the mouse on a face to see it, or click for a large one with the name below and arrows through the other photos of that person.
+- "Add a person" in a photo: mark a face the app did not find, and say who it is.
+- Pets: after about 30 answers Photo Vault adds the sure pictures by itself and asks only about the closest calls, at most a tenth of what is open. "Added by itself" shows them, and your answers always count more.
 - Import of a Google Photos export (#70), still without a page in the app: new pictures and videos go from the Takeout zips to the external drives in full and as lighter copies into the library, with the date and place Google knows if the file has none, and your favourites. Photos that were here already get these too. The notes of Google (JSON files) can be kept in one zip on each drive. A check then says for every file in the zips whether it is on two external drives. The zips are never changed or deleted.
+- A back button in the top bar (also Alt+Left and the back button of the mouse) that returns to the exact place. On People, opened lists stay open after a change, and empty groups are gone.
 - Sorting and lighter copies can be undone in any order. Before sorting, whatever a crash left half done is repaired first.
 - Clearer folders when sorting: years at the top, a trip in its own folder (2026-04 Berlin), chats by app, own folders keep their name. Zip files are never moved.
 - Better pictures on Life (#70): a period named after a place shows photos from there, and blurry, dark and accidental pictures, screens and documents stay away. The pictures are spread over the whole time and change each time. Each one has a menu, also with a right click: "Use as cover", "Don't show here" (with Undo, the photo itself stays) and "Open photo". A button next to the name brings up other pictures.
@@ -12,7 +16,7 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 - Family and Friends at the top of People (#68). Friends are circles such as school or university: Photo Vault suggests who belongs together, you name them, and a circle shows the photos they are in together. Right click or the ... button on a person renames, joins, hides or adds them to a circle. Faces you cannot name have more answers under "Other", such as "Ask me later" and "These are different people". All of it has Undo.
 - Childhood photos, from Life and Care (#68): Photo Vault finds pictures of old prints and old photos your family sent you. Pick them, say how old you were, and they move to the right time in Life with a rough date ("About 2009"). Only the library remembers it, and Undo brings the old date back. Life no longer fills periods with screenshots, wallpapers and pictures from the web; a button in each period still shows them.
 - Pets, on the People page: add a cat, a dog or another animal, click the right pictures, and the app puts the ones most like them first. "Add to a pet" is also in the More menu of a photo, and search knows the name.
-- The top of the window is now one slim bar (#68): a menu under the logo, search that works from every page, what is running with Stop, and the buttons of Windows. Ctrl+Z undoes the last step.
+- The top of the window is now one slim bar (#68): a menu under the logo, search that works from every page, what is running with Stop, and window buttons in the same style as the rest. Ctrl+Z undoes the last step.
 - The people in a photo are shown next to it as round faces: one click opens all photos of them, and Back returns to the photo (#68).
 - Faces (#65): Photo Vault learns from every face you name or take out, only on this PC. It finds more of the people you know, takes back matches that look wrong, and asks "Is this them?" about the rest. It also asks when two people may be one.
 - People (#65): select photos of a person and press "Not ..." to move them to somebody else, also under Faces. New answer: "I can't tell from the picture".

@@ -97,6 +97,11 @@ def _migrate(conn):
             conn.execute("ALTER TABLE face ADD COLUMN side REAL")
         except sqlite3.OperationalError:
             pass
+    if "marked" not in {r[1] for r in conn.execute("PRAGMA table_info(face)")}:  # 0: found, 1 and 2: marked by hand, see byhand.py
+        try:
+            conn.execute("ALTER TABLE face ADD COLUMN marked INTEGER NOT NULL DEFAULT 0")
+        except sqlite3.OperationalError:
+            pass
     named = "kind<>'' AND name NOT GLOB 'Stranger [0-9]*' AND name NOT GLOB 'No person [0-9]*' AND name NOT GLOB 'Can''t tell [0-9]*'"  # an older version knows no labels
     if conn.execute(f"SELECT 1 FROM person WHERE {named}").fetchone():
         conn.execute(f"UPDATE person SET kind='' WHERE {named}")

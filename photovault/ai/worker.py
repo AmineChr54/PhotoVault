@@ -14,7 +14,19 @@ def main(argv=None):
     ix.add_argument("--workers", type=int, default=4)
     sub.add_parser("sides", help="find out which known faces are seen from the side and take them out of the groups")
     sub.add_parser("retag", help="re-score auto 'thing' tags for all indexed photos")
+    f = sub.add_parser("face", help="look at a face marked by hand: where it is, as parts of the upright picture")
+    f.add_argument("path")
+    f.add_argument("at", type=float, nargs=4)
     a = ap.parse_args(argv)
+    if a.cmd == "face":
+        import base64
+        import json
+
+        from . import byhand
+        from .models import Faces
+        vec, side = byhand.look(Faces(False), byhand.picture(a.path), a.at)
+        print(json.dumps({"vec": vec and base64.b64encode(vec).decode(), "side": side}))
+        return
     if a.cmd == "retag":
         from . import autotag, store
         from .models import SigLIP

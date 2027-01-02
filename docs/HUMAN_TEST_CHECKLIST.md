@@ -42,3 +42,9 @@ Things the AI cannot verify. Tick only after trying it yourself on a real machin
 - [ ] "Don't show here" takes the picture away at once, and Undo brings it back.
 - [ ] Faces from the side: the ring is around the right face, and the right person is usually among the three suggestions.
 - [ ] While lighter copies are made, the PC still feels quick, also when a video plays or a photo is set aside.
+
+## Window buttons, whole photos, marking faces, pets
+- [ ] Minimise, maximise and close look like part of the bar and work with the real mouse. Resting on maximise shows the snap layouts of Windows 11. Double click on the bar, dragging it to an edge and Alt+F4 work.
+- [ ] People, Who is this?: resting on a face shows the whole photo with the ring around the right face.
+- [ ] "Add a person" on a small or blurry old photo: the name is saved, and search finds the photo.
+- [ ] Pets, "Added by itself": none of them is another animal.

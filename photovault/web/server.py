@@ -25,7 +25,7 @@ from .. import __version__
 from ..core import (backup, bestshot, config, db, edits, export, feedback, joblock, junk, lighten, marks, periods, phone, places,
                     quarantine, scanner, wall)
 from ..ai import paths as ai_paths
-from ..ai import childhood, circles, family, learn, moved, people, pets, sides, store
+from ..ai import byhand, childhood, circles, family, learn, moved, people, pets, sides, store
 from ..ai import wall as ai_wall
 from ..ai import undo as people_log
 from . import speech, thumbs
@@ -135,7 +135,7 @@ class App:
         self.redated = {}  # what Undo on the childhood page needs
         self.watching, self.odd = threading.Lock(), {}  # see _for_life()
         self.pick_folder = lambda: None  # the window puts its folder dialog here
-        self.bar = self.paint = None  # and, if the page is its title bar, the size of the buttons of Windows and how to colour them
+        self.bar, self.place = False, None  # and whether the page is its title bar, see titlebar.py
         self.token = secrets.token_urlsafe(24)
         self.jobs = Jobs()
         self.short = Jobs()  # what the user does, while a long job goes on in self.jobs
@@ -527,13 +527,19 @@ class App:
         side = bool(q.get("side"))
         rows = sides.questions(self.ai, self._pictures()) if side else learn.questions(self.ai, int(q["person"]) if q.get("person") else None, 40)
         for r in rows:
-            r["photo"] = None
-            for s in self.ai.execute("SELECT s.path, f.x1, f.y1, f.x2, f.y2 FROM face f JOIN seen s ON s.hash=f.hash WHERE f.id=?", (r["face"],)).fetchall():
-                f = self.conn.execute("SELECT * FROM files WHERE path=?", (s["path"],)).fetchone()
-                if f:
-                    r["photo"] = {"id": f["id"], "v": file_version(f), "at": [s[k] for k in ("x1", "y1", "x2", "y2")]}
-                    break
+            r["photo"] = self._photo_of(r["face"])
         return {"questions": rows, "same": [] if side or q.get("person") else learn.same(self.ai)}
+
+    def _photo_of(self, face: int):
+        """The photo a face is from and where in it the face is, or None if the library does not have it any more."""
+        for s in self.ai.execute("SELECT s.path, f.x1, f.y1, f.x2, f.y2 FROM face f JOIN seen s ON s.hash=f.hash WHERE f.id=?", (int(face),)).fetchall():
+            f = self.conn.execute("SELECT * FROM files WHERE path=?", (s["path"],)).fetchone()
+            if f:
+                return {"id": f["id"], "v": file_version(f), "at": [s[k] for k in ("x1", "y1", "x2", "y2")], "day": (f["date_taken"] or "")[:10] if f["date_src"] not in (None, "mtime") else ""}
+        return None
+
+    def face_photo(self, q):
+        return {"photo": self._photo_of(int(q["face"]))}
 
     def _pictures(self) -> set:
         return {r["path"] for r in self.conn.execute("SELECT path FROM files WHERE kind='image'")}
@@ -594,6 +600,21 @@ class App:
     def this_is(self, b):
         """Who one face in a photo is: a name, a label, or hide them."""
         return people.this_is(self.ai, int(b["face"]), None if b.get("hide") is True else str(b.get("name") or ""), str(b.get("label") or ""))
+
+    def mark_face(self, b):
+        """A face the user drew a square around ("at"), for the same questions as any other. Nothing is saved until it has a name."""
+        r = self._chosen(b)[0]
+        if r["kind"] != "image" or not unchanged(r):
+            raise LookupError("The photo has changed. Open it again.")
+        face = byhand.add(self.ai, r["path"], r["size"], r["mtime"], b.get("at"))
+        if face.get("new"):
+            byhand.look_later(face["id"], r["path"], b["at"])
+        return {"face": face}
+
+    @undoable
+    def unmark_face(self, b):
+        byhand.remove(self.ai, int(b["face"]))
+        return {}
 
     def family(self, _q):
         return family.tree(self.ai)
@@ -723,7 +744,7 @@ class App:
     def pets(self, _q):
         files, out = pets.Files(self.conn, self.ai), []
         for p in pets.listing(self.ai):
-            yes = pets.said(self.ai, p["id"])
+            yes = pets.mine(self.ai, p["id"])
             found = files.find(yes, pictures=True)
             cover = next(iter(found.get(p["cover"]) or [i for h in reversed(yes) for i in found[h]]), None)
             r = self.file_row(cover) if cover else None
@@ -735,7 +756,7 @@ class App:
         """Library ids of its photos, and of those the user said no to."""
         p = pets.get(self.ai, int(q["id"]))
         return {"id": p["id"], "name": p["name"], "kind": p["kind"], "files": pets.photos(self.conn, self.ai, p["id"]),
-                "no": pets.photos(self.conn, self.ai, p["id"], False)}
+                "no": pets.photos(self.conn, self.ai, p["id"], False), "auto": pets.photos(self.conn, self.ai, p["id"], "auto")}
 
     def pet_add(self, b):
         return {"id": pets.add(self.ai, str(b.get("name") or ""), str(b.get("kind") or ""))}
@@ -801,13 +822,13 @@ class App:
         return self.jobs.state
 
     # ----- actions
-    def bar_color(self, b):
-        """The buttons of Windows get the colour of what is beside them."""
-        color = str(b.get("color"))
-        if not re.fullmatch("#[0-9a-f]{6}", color):
-            raise ValueError("Not a colour")
-        if self.paint:
-            self.paint(color)
+    def bar_size(self, b):
+        """How large the page drew the three buttons of the window, in real pixels."""
+        size = b.get("width"), b.get("height")
+        if not all(type(n) is int and 0 < n < 2000 for n in size):
+            raise ValueError("Not a size")
+        if self.place:
+            self.place(size)
         return {}
 
     def save_period(self, b):
@@ -1173,13 +1194,13 @@ class App:
         return {}
 
 
-GET = {"timeline", "pets", "pet", "periods", "item", "care", "job", "people", "person", "group", "notes", "search", "hints", "map", "suggestions", "light", "phone", "family", "friends", "circle", "questions", "picks", "childhood", "wall"}
+GET = {"timeline", "pets", "pet", "periods", "item", "care", "job", "people", "person", "group", "notes", "search", "hints", "map", "suggestions", "light", "phone", "family", "friends", "circle", "questions", "face_photo", "picks", "childhood", "wall"}
 POST = {"pet_add", "pet_edit", "pet_remove", "pet_restore", "pet_more", "pet_say", "pet_undo", "pet_cover",
         "save_period", "remove_period", "cover", "wall_hide", "wall_show", "reveal", "scan", "backup", "undo", "cancel", "classic",
-        "name_group", "this_is", "label_group", "ask_again", "take_out", "move_faces", "learn", "answer", "undo_answer", "same_person", "undo_same", "hide_group", "hide_person", "rename_person",
+        "name_group", "this_is", "mark_face", "unmark_face", "label_group", "ask_again", "take_out", "move_faces", "learn", "answer", "undo_answer", "same_person", "undo_same", "hide_group", "hide_person", "rename_person",
         "person_join", "ask_later", "split_group", "people_undo", "circle_make", "circle_add", "circle_out", "circle_rename", "circle_remove", "circle_merge", "circle_no", "send_note", "remove_note",
         "mark", "set_date", "set_aside", "copy_to", "caption", "find_suggestions", "keep", "auto_edit",
-        "save_edit", "say", "save_picks", "bar_color", "follow", "find_originals", "lighten",
+        "save_edit", "say", "save_picks", "bar_size", "follow", "find_originals", "lighten",
         "family_add", "family_share", "family_unlink", "family_me", "family_off", "family_start", "family_name", "family_undo",
         "add_drive", "phone_look", "phone_copy", "phone_clearable", "phone_clear", "catch_up",
         "set_birth", "date_childhood", "not_childhood", "undo_childhood"}
@@ -1251,7 +1272,7 @@ class Handler(BaseHTTPRequestHandler):
                 with open(os.path.join(STATIC, name), "rb") as f:
                     body = f.read()
                 if name == "index.html" and self.app.bar:  # this page is also the title bar of its window
-                    body = body.replace(b"<html ", b'<html class="window" data-buttons="%d %d" ' % self.app.bar, 1)
+                    body = body.replace(b"<html ", b'<html class="window" ', 1)
                 return self._send(200, body, TYPES[ext], [("Cache-Control", "no-cache")])
             self._send(404)
         except (LookupError, ValueError) as e:

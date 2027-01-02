@@ -1,6 +1,35 @@
 "use strict";
 /* People: who is who, naming faces, and what can be said about a face that has no name. Loaded after app.js. */
 const facePic = (f, cls = "round") => h("div", { class: cls }, f && h("img", { src: `/face/${f}`, alt: "", loading: "lazy", draggable: "false", onerror: e => e.target.remove() }));
+/* ---------- the whole photo a face is from: a small face alone says little ---------- */
+const whole = ({ id: p, v, at: [x1, y1, x2, y2] }) => {  // with a ring, as there can be several people in it
+  const w = (x2 - x1) * .2, t = (y2 - y1) * .2, ring = h("span", { class: "ring" }); Object.assign(ring.style, { left: `${(x1 - w) * 100}%`, top: `${(y1 - t) * 100}%`, width: `${(x2 - x1 + 2 * w) * 100}%`, height: `${(y2 - y1 + 2 * t) * 100}%` });
+  return h("div", { class: "where" }, h("img", { class: "whole", src: thumb(p, v, "l"), alt: "The whole photo", onerror: e => e.target.parentElement.remove() }), ring);
+};
+const facePhotos = new Map(), photoOf = f => { if (!facePhotos.has(f)) facePhotos.set(f, api(`face_photo?face=${f}`).then(r => r.photo).catch(() => { facePhotos.delete(f); return null; })); return facePhotos.get(f); };
+function peek(el, f) {  // shown beside the face while the pointer rests on it, or while it has the keyboard focus
+  let wait, box; const off = () => { clearTimeout(wait); box?.remove(); box = null; };
+  const on = () => { off(); wait = setTimeout(async () => {
+    const p = await photoOf(f); if (!p || box || !el.isConnected || !el.matches(":hover, :focus-visible")) return;
+    box = h("div", { class: "peek", "aria-hidden": "true" }, whole(p), p.day && h("span", { class: "dim" }, dayName(p.day))); (dialog.open ? dialog : document.body).append(box);
+    const put = () => { if (!box) return; const r = el.getBoundingClientRect(), b = box.getBoundingClientRect(), right = r.right + 14 + b.width < innerWidth;
+      box.style.left = `${Math.max(8, right ? r.right + 14 : r.left - b.width - 14)}px`; box.style.top = `${Math.max(8, Math.min(r.top + r.height / 2 - b.height / 2, innerHeight - b.height - 8))}px`; };
+    put(); box.querySelector("img").onload = put;
+  }, 160); };
+  el.addEventListener("pointerenter", on); el.addEventListener("pointerleave", off); el.addEventListener("focus", on); el.addEventListener("blur", off); el.addEventListener("click", off); return el;
+}
+function lookAt(g, at, done) {  // the faces of a group one after the other, each in its photo, and the name below
+  let faces = g.faces, n = Math.max(0, faces.indexOf(at)); const pic = h("div", { class: "big" }), line = h("p", { class: "dim" }), name = h("input", { class: "field", placeholder: "Name", "aria-label": "Name", list: "everyone", autocomplete: "off", required: true });
+  const show = async () => { const f = faces[n], p = await photoOf(f); if (faces[n] !== f) return; pic.replaceChildren(p ? whole(p) : facePic(f)); line.textContent = [faces.length > 1 && `${num(n + 1)} of ${num(faces.length)}`, p ? p.day && dayName(p.day) : "The photo is not in the library any more"].filter(Boolean).join(", "); prev.hidden = next.hidden = faces.length < 2; };
+  const step = by => { n = (n + by + faces.length) % faces.length; return show(); }, prev = ico("prev", "Previous photo", () => step(-1)), next = ico("next", "Next photo", () => step(1));
+  const form = h("form", { class: "wide lookat" }, h("h1", {}, "Who is this?"), h("div", { class: "stage" }, prev, pic, next), line, name, everyone(),
+    h("div", { class: "end" }, h("button", { type: "button", class: "btn left", onclick: act(() => showFaces(g, done)) }, "All faces"), h("button", { type: "button", class: "btn", onclick: () => dialog.close() }, "Cancel"),
+      h("button", { type: "button", class: "btn", "aria-haspopup": "menu", onclick: e => menu(e.currentTarget, groupChoices(g, (text, r) => { dialog.close(); done(text, r); })) }, "Other"), h("button", { class: "main-btn" }, "Save")));
+  form.onkeydown = e => { if (!name.value && (e.key === "ArrowLeft" || e.key === "ArrowRight") && !e.altKey) { e.preventDefault(); step(e.key === "ArrowLeft" ? -1 : 1); } };
+  form.onsubmit = act(async e => { e.preventDefault(); const r = await api("name_group", { cluster: g.cluster, name: name.value.trim() }); dialog.close(); done(`${r.name}: ${count(r.faces, "face", "faces")} saved`, r); });
+  dialog.replaceChildren(form); dialog.showModal(); name.focus(); show();
+  api(`group?cluster=${g.cluster}`).then(r => { if (r.faces.length && form.isConnected) { const f = faces[n]; faces = r.faces; n = Math.max(0, faces.indexOf(f)); show(); } }).catch(() => {});
+}
 const lostName = p => /^Forgot \d+$/.test(p.name || "");
 async function again() {  // the same page with what is true now, at the same spot
   const y = main.scrollTop; if (view.page === "people" && !view.person) await draw.people(); else await route(); main.scrollTop = y;
@@ -9,6 +38,12 @@ function saved(text, r, then = again) {  // r: the answer of the server, with th
   toast(text, r.undo ? "Undo" : null, act(async () => { await api("people_undo", { n: r.undo }); await then(); }));
 }
 const atPointer = e => ({ getBoundingClientRect: () => new DOMRect(e.clientX, e.clientY, 0, 0), closest: s => e.target.closest(s) });
+const fold = (key, title, ...inside) => h("details", { open: view.open.has(key), ontoggle: e => e.target.open ? view.open.add(key) : view.open.delete(key) }, h("summary", {}, title), ...inside);  // stays open when the page is drawn again
+function redrawn(page) {  // faces that are on the screen already are taken along, so nothing flickers
+  const old = new Map([...main.querySelectorAll("img")].filter(i => i.complete && i.naturalWidth).map(i => [i.getAttribute("src"), i]));
+  for (const i of page.querySelectorAll("img")) { const o = old.get(i.getAttribute("src")); if (o) { old.delete(i.getAttribute("src")); i.replaceWith(o); } }
+  main.replaceChildren(page);
+}
 const rightClick = open => e => { e.preventDefault(); open(atPointer(e)); };
 
 /* ---------- a face without a name: the same choices everywhere ---------- */
@@ -30,7 +65,7 @@ function whoIs(f, done, quiet) {  // one face: name them, hide them, or say that
   const hide = async () => { const r = lost ? await api("hide_person", { id: f.person, hidden: true }) : await api("this_is", { face: f.id, hide: true }); return [`Hidden${others(r)}. The photos stay.`, r]; };
   const inGroup = f.group != null, later = inGroup ? { cluster: f.group } : { face: f.id };
   const choices = () => nameless({ say, not: f.kind || (lost ? "forgot" : ""), whole: inGroup ? () => { dialog.close(); return showFaces({ cluster: f.group }, (text, r) => { saved(text, r, done); done(r); }); } : f.person && !quiet && !f.hidden ? () => { dialog.close(); return showFaces({ id: f.person, name: f.name }, null, false, done); } : null,
-    later: f.person && !quiet ? null : run(async () => ["I'll ask again in a month", await api("ask_later", later)]), hide: run(hide) });
+    later: f.new || f.person && !quiet ? null : run(async () => ["I'll ask again in a month", await api("ask_later", later)]), hide: run(hide) }).concat(f.marked && !f.new ? [["Remove this mark", run(async () => ["Mark removed", await api("unmark_face", { face: f.id })])]] : []);  // new: drawn just now, Cancel is enough
   const form = h("form", {}, h("h1", {}, f.hidden ? "This person is hidden" : f.name && !lost ? `This is ${f.name}` : "Who is this?"), facePic(f.id, "round big"),
     f.name && !lost ? h("p", { class: "dim" }, "If it is somebody else, type the right name or press Other. Only this face and ones like it change.") : null, everyone(), name,
     h("div", { class: "end" }, f.person && h("button", { type: "button", class: "btn left", onclick: () => { dialog.close(); go("people", f.person); } }, "All photos"),
@@ -67,7 +102,7 @@ async function showFaces(x, named, split, done = route) {
     const n = wrong.size; if (instead) instead.hidden = !n; if (other) other.hidden = named ? !!n : !n; if (apart) { apart.hidden = !split && !n; apart.disabled = !n; } if (!named) save.disabled = !n;
     say.textContent = split ? (n ? `${count(n, "face goes", "faces go")} into a group of their own.` : "Click every face of one person. They become a group of their own.") : n ? `${count(n, "face", "faces")} taken out.${named ? " You can name them afterwards." : ""}` : "Click the faces that are somebody else.";
   };
-  const one = f => { const b = h("button", { type: "button", class: "round", "aria-pressed": "false", "aria-label": split ? "This person" : "Somebody else", onclick: () => { wrong.has(f) ? wrong.delete(f) : wrong.add(f); b.setAttribute("aria-pressed", wrong.has(f)); tell(); } }, h("img", { src: `/face/${f}`, alt: "", loading: "lazy", onerror: e => e.target.remove() })); return b; };
+  const one = f => { const b = h("button", { type: "button", class: "round", "aria-pressed": "false", "aria-label": split ? "This person" : "Somebody else", onclick: () => { wrong.has(f) ? wrong.delete(f) : wrong.add(f); b.setAttribute("aria-pressed", wrong.has(f)); tell(); } }, h("img", { src: `/face/${f}`, alt: "", loading: "lazy", onerror: e => e.target.remove() })); return peek(b, f); };
   const form = h("form", { class: split ? "wide split" : "wide" }, h("h1", {}, split ? "These are different people" : named ? "Who is this?" : `Faces of ${x.name}`), say, h("div", { class: "faces" }, ...faces.map(one)),
     size > faces.length && h("p", { class: "dim" }, `The clearest ${num(faces.length)} of ${num(size)}.`), name, instead, everyone(),
     h("div", { class: "end" }, h("button", { type: "button", class: "btn", onclick: () => dialog.close() }, "Cancel"), other, apart, save));
@@ -157,7 +192,7 @@ draw.people = async id => {
   const group = g => {
     const box = h("form", { class: "group" }), input = h("input", { class: "field", placeholder: "Name", title: "Nicknames after a comma: Samuel, Sam", "aria-label": `Name for this group of ${g.size} faces`, list: "names", autocomplete: "off" });
     const done = (text, r) => { const next = box.nextElementSibling?.querySelector("input"); box.remove(); next?.focus({ preventScroll: true }); saved(text, r); if (!main.querySelector(".group")) again(); }, open = from => menu(from, groupChoices(g, done));
-    const all = h("button", { type: "button", class: "strip", title: "See all faces", "aria-label": `See all ${g.size} faces`, onclick: act(() => showFaces(g, done)) }, ...g.faces.slice(0, 4).map(f => facePic(f)));
+    const all = h("div", { class: "strip" }, ...g.faces.slice(0, 4).map((f, i) => peek(h("button", { type: "button", class: "one", "aria-label": `See the whole photo, face ${i + 1} of ${g.size}`, onclick: () => lookAt(g, f, done) }, facePic(f)), f)));
     box.append(all, h("div", { class: "line" }, input, h("button", { class: "btn" }, "Save"), h("button", { type: "button", class: "btn", "aria-haspopup": "menu", onclick: e => open(e.currentTarget) }, "Other")));
     all.oncontextmenu = rightClick(open);
     box.onsubmit = act(async e => { e.preventDefault(); const r = await api("name_group", { cluster: g.cluster, name: input.value.trim() }); done(`${r.name}: ${count(r.faces, "face", "faces")} saved`, r); });
@@ -166,7 +201,7 @@ draw.people = async id => {
   d.people = d.people.filter(p => p.photos);  // without photos: only in the tree
   const missing = d.photos - d.scanned, lost = d.people.filter(lostName), known = d.people.filter(p => !lostName(p)), cards = (list, more) => h("div", { class: "people" }, ...list.map(p => personCard({ ...p, ...more })));
   if (d.behind >= 20) api("learn", {}).then(r => { if (r.busy || r.little || view !== home) return; toast(learned(r)); if (!/INPUT/.test(document.activeElement?.tagName) && !dialog.open && !$(".menu")) again(); }).catch(() => {});
-  main.replaceChildren(h("div", { class: "page" }, names, doors(d.top),
+  redrawn(h("div", { class: "page" }, names, doors(d.top),
     d.questions || d.same ? h("div", { class: "teach" }, h("div", {}, h("b", {}, "Help me recognise people"), h("p", {}, [d.questions && `${count(d.questions, "face looks", "faces look")} like somebody you know`, d.same && `${count(d.same, "pair", "pairs")} may be the same person`].filter(Boolean).join(", ") + ". Yes or no is enough, and I learn from every answer.")), h("button", { class: "main-btn", onclick: () => go("ask") }, "Answer")) : null,
     known.length ? cards(known) : null, petsRow(),
     d.groups.length ? h("h2", {}, "Who is this?") : null, d.groups.length ? h("div", { class: "groups" }, ...d.groups.map(group)) : null,
@@ -174,8 +209,8 @@ draw.people = async id => {
     !d.groups.length && h("p", { class: "dim" }, !d.faces ? "No faces found yet. The face scan has to run first." : d.people.length ? "Every larger group has a name." : `${count(d.faces, "face", "faces")} found. They still have to be sorted into groups.`),
     d.sides ? h("div", { class: "teach sides" }, h("div", {}, h("b", {}, "Faces from the side"), h("p", {}, `${count(d.sides, "face", "faces")} I can't recognise by the face alone. You see each one in its whole photo${d.sides > 40 ? ", 40 at a time, the clearest first" : ""}.`)), h("button", { class: "main-btn", onclick: () => go("ask", "side") }, "Who is this?")) : null,
     missing > 50 && d.faces ? h("p", { class: "dim" }, `${count(missing, "photo is", "photos are")} not scanned for faces yet.`) : null,
-    d.later.length ? h("details", {}, h("summary", {}, `${count(d.later.length, "group", "groups")} for later`), h("div", { class: "groups" }, ...d.later.map(g => group({ ...g, later: true })))) : null,
-    lost.length ? h("details", {}, h("summary", {}, `${count(lost.length, "person", "people")} whose name you forgot`), cards(lost)) : null,
-    ...[["stranger", n => `${count(n, "person", "people")} you don't know`], ["nobody", n => `${count(n, "group", "groups")} without a real person`], ["unclear", n => `${count(n, "group", "groups")} where you can't tell`]].map(([kind, text]) => d[kind].length ? h("details", {}, h("summary", {}, text(d[kind].length)), cards(d[kind], { kind })) : null),
-    d.hidden.length ? h("details", {}, h("summary", {}, count(d.hidden.length, "hidden person", "hidden people")), h("p", {}, h("button", { class: "btn", onclick: act(async () => { const r = await api("ask_again", { people: d.hidden.map(({ id, name }) => ({ id, name })) }); await again(); saved([r.asked && `${count(r.asked, "group is", "groups are")} back under Who is this?`, r.shown && `${count(r.shown, "person", "people")} with a name shown again`].filter(Boolean).join(". "), r); }) }, "Ask me again about all of them")), cards(d.hidden, { hidden: true })) : null));
+    d.later.length ? fold("later", `${count(d.later.length, "group", "groups")} for later`, h("div", { class: "groups" }, ...d.later.map(g => group({ ...g, later: true })))) : null,
+    lost.length ? fold("lost", `${count(lost.length, "person", "people")} whose name you forgot`, cards(lost)) : null,
+    ...[["stranger", n => `${count(n, "person", "people")} you don't know`], ["nobody", n => `${count(n, "group", "groups")} without a real person`], ["unclear", n => `${count(n, "group", "groups")} where you can't tell`]].map(([kind, text]) => d[kind].length ? fold(kind, text(d[kind].length), cards(d[kind], { kind })) : null),
+    d.hidden.length ? fold("hidden", count(d.hidden.length, "hidden person", "hidden people"), h("p", {}, h("button", { class: "btn", onclick: act(async () => { const r = await api("ask_again", { people: d.hidden.map(({ id, name }) => ({ id, name })) }); await again(); saved([r.asked && `${count(r.asked, "group is", "groups are")} back under Who is this?`, r.shown && `${count(r.shown, "person", "people")} with a name shown again`].filter(Boolean).join(". "), r); }) }, "Ask me again about all of them")), cards(d.hidden, { hidden: true })) : null));
 };

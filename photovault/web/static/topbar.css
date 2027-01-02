@@ -1,10 +1,11 @@
-/* The bar at the top, in the window also its title bar: see titlebar.py and topbar.js. --buttons: the place of the three buttons of Windows. */
-:root { --bar: 44px; --buttons: 0px; } :root.window { --buttons: 146px; --own: 1; }
+/* The bar at the top, in the window also its title bar: see titlebar.py and topbar.js. --buttons: the place of the three buttons of the window. */
+:root { --bar: 44px; --buttons: 0px; } :root.window { --buttons: 132px; }
 #bar { position: fixed; inset: 0 0 auto; height: var(--bar); z-index: 5; display: grid; grid-template-columns: minmax(auto, 1fr) minmax(170px, min(480px, 38vw)) minmax(auto, 1fr); align-items: center; gap: 12px; padding-left: 8px; user-select: none;
-  background: linear-gradient(90deg, rgb(26 32 15 / .76), rgb(26 32 15 / .76) calc(100% - var(--buttons) - 90px), #1a200f calc(100% - var(--buttons))); backdrop-filter: blur(20px) saturate(1.5); }
+  background: rgb(26 32 15 / .76); backdrop-filter: blur(20px) saturate(1.5); }
 #bar .left, #bar .right { display: flex; align-items: center; gap: 6px; } #bar .right { justify-content: flex-end; padding-right: calc(var(--buttons) + 8px); }
 #brand { flex: none; display: grid; place-items: center; width: 38px; height: 36px; border-radius: 11px; } #brand:hover, #bar .ico:hover { background: rgb(255 255 255 / .1); } #brand svg { width: 28px; height: 28px; stroke: none; stroke-width: 3.4; }
 #brand .blades { transform-origin: 32px 32px; transition: transform .8s var(--spring); } #brand:hover .blades { transform: rotate(60deg); } .working #brand .blades { animation: turn 2.4s linear infinite; }
+#bar #back { margin-right: -2px; } #bar #back:disabled { opacity: .28; background: none; }
 #where { flex: 1 1 0; min-width: 72px; padding: 6px 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; font-size: 15px; } #where b { font-weight: 600; } #where span { margin-left: 9px; color: var(--dim); font-variant-numeric: tabular-nums; } #where span:empty { display: none; } #where:active { scale: none; }
 #find { position: relative; display: flex; align-items: center; gap: 9px; height: 32px; padding: 0 12px; border-radius: 99px; background: rgb(255 255 255 / .09); transition: background .2s, box-shadow .2s; } #find:hover { background: rgb(255 255 255 / .13); } #find:focus-within { background: rgb(8 11 3 / .6); box-shadow: 0 0 0 2px var(--accent); }
 #find > svg { width: 16px; height: 16px; color: var(--dim); } #find input { flex: 1; min-width: 0; background: none; border: 0; outline: 0; font-size: 14px; user-select: text; } #find input::placeholder { color: var(--dim); } #find input::-webkit-search-cancel-button { filter: grayscale(1); } #find > kbd { color: var(--dim); font: inherit; font-size: 12px; } #find:focus-within > kbd, #find input:not(:placeholder-shown) ~ kbd { display: none; }
@@ -21,6 +22,12 @@
 #tools :is(.ico, .btn, select) { background: var(--glass); backdrop-filter: blur(20px) saturate(1.5); box-shadow: 0 8px 30px rgb(0 0 0 / .34); } #tools .btn:hover { background: var(--line); }
 .pmap .tools.tools { top: calc(var(--bar) + 16px); } .fam .keys { top: calc(var(--bar) + 62px); } .fam .tray, .fam .hint { top: calc(var(--bar) + 16px); }
 @media (max-width: 860px) { .fam .tray { top: auto; } }
+
+/* the three buttons of the window, above everything. The mouse never gets here: the pane in titlebar.py has it and says how they look */
+#win { position: fixed; inset: 0 0 auto auto; width: var(--buttons); height: var(--bar); margin: 0; padding: 0; border: 0; overflow: visible; background: none; color: var(--text); pointer-events: none; } #win:popover-open { display: grid; grid-template-columns: repeat(3, 1fr); place-items: center; }
+#win i { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 11px; transition: background .2s, scale .3s var(--spring); } #win svg { width: 20px; height: 20px; transition: opacity .2s; } #win.away svg { opacity: .45; }
+:is(#win.over-min .min, #win.over-max .max) { background: rgb(255 255 255 / .1); } #win.over-close .close { background: #d23b2e; color: #fff; } #win[class*=over-] svg { opacity: 1; } :is(#win.down.over-min .min, #win.down.over-max .max, #win.down.over-close .close) { scale: .94; }
+#win:not(.zoomed) .max svg + svg, #win.zoomed .max svg:first-child { display: none; } #viewer:not([hidden]) ~ #win { color: #fff; } #viewer.idle:not([hidden]) ~ #win:not([class*=over-]) i { background: rgb(0 0 0 / .4); }
 
 /* free parts of the bar move the window. What opens above the bar does not */
 .window #bar { app-region: drag; } .window :is(#bar :is(button, form, #job, .found), #viewer .bar > :not(p), dialog, .menu, #more) { app-region: no-drag; } .window:has(.menu) #bar { app-region: no-drag; }

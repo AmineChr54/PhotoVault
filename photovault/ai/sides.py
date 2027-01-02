@@ -44,7 +44,7 @@ def fill(conn, cancel=None, faces=None, limit=None, tell=None) -> int:
     their groups. Returns how many it did."""
     import numpy as np
     from PIL import Image
-    todo = conn.execute("SELECT id, hash FROM face WHERE side IS NULL AND rejected=0 "
+    todo = conn.execute("SELECT id, hash FROM face WHERE side IS NULL AND rejected=0 AND marked<2 "
                         "ORDER BY person_id IS NOT NULL, COALESCE(cluster, -1)<0, manual DESC, id DESC LIMIT ?", (-1 if limit is None else limit,)).fetchall()
     done, out = 0, []
 
@@ -81,7 +81,7 @@ def fill(conn, cancel=None, faces=None, limit=None, tell=None) -> int:
 
 # ---------- asking ----------
 # Not those who are in a group, or about whom there is a yes or no question
-OPEN = (f"FROM face f LEFT JOIN photo p ON p.hash=f.hash WHERE f.person_id IS NULL AND f.rejected=0 AND f.{people.FROM_SIDE} AND COALESCE(f.cluster, -1)<0 "
+OPEN = (f"FROM face f LEFT JOIN photo p ON p.hash=f.hash WHERE f.person_id IS NULL AND f.rejected=0 AND f.marked<2 AND f.{people.FROM_SIDE} AND COALESCE(f.cluster, -1)<0 "
         f"AND f.id NOT IN ({people.LATER}) AND NOT EXISTS (SELECT 1 FROM question q WHERE q.face_id=f.id AND NOT EXISTS "
         "(SELECT 1 FROM not_person n WHERE n.face_id=q.face_id AND n.person_id=q.person_id))")
 

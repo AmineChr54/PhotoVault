@@ -254,7 +254,6 @@ def take_out(conn, pid: int, faces) -> int:
 def move(conn, pid: int, faces, name="", kind="") -> dict:
     """These faces of pid are somebody else: whoever has this name, or one of LABELS. Without either they are asked about as an
     unnamed group. Returns {"faces", "person", "name"}."""
-    from . import family
     _write(conn)
     faces = [int(i) for i in faces if conn.execute("SELECT 1 FROM face WHERE id=? AND person_id=? AND rejected=0", (int(i), pid)).fetchone()]
     if not faces:
@@ -270,12 +269,18 @@ def move(conn, pid: int, faces, name="", kind="") -> dict:
         else:
             conn.execute("DELETE FROM not_person WHERE face_id=? AND person_id=?", (i, to))
             conn.execute("UPDATE face SET person_id=?, manual=1 WHERE id=?", (to, i))
-    was = conn.execute("SELECT * FROM person WHERE id=?", (pid,)).fetchone()
-    if not real_name(was) and not conn.execute("SELECT 1 FROM face WHERE person_id=?", (pid,)).fetchone():  # an empty "Forgot 3"
-        family.leave(conn, pid)
-        conn.execute("DELETE FROM person WHERE id=?", (pid,))
+    leave_if_empty(conn, pid)
     who = to and conn.execute("SELECT name FROM person WHERE id=?", (to,)).fetchone()["name"]
     return {"faces": len(faces), "person": to, "name": who}
+
+
+def leave_if_empty(conn, pid: int) -> None:
+    """An empty "Forgot 3" is nobody any more. Part of a larger change, so it does not commit."""
+    from . import family
+    was = conn.execute("SELECT * FROM person WHERE id=?", (pid,)).fetchone()
+    if not real_name(was) and not conn.execute("SELECT 1 FROM face WHERE person_id=?", (pid,)).fetchone():
+        family.leave(conn, pid)
+        conn.execute("DELETE FROM person WHERE id=?", (pid,))
 
 
 def real_name(p) -> bool:
@@ -310,10 +315,11 @@ def clusters(conn, limit=60, min_size=2, later=None):
 
 
 def persons(conn, hidden=False, kind=""):
-    """Everyone with a name, or those with one of the LABELS, or the hidden ones. "? 1" is an empty place in the family tree."""
+    """Everyone with a name, or those with one of the LABELS, or the hidden ones. "? 1" is an empty place in the family tree.
+    A label without faces is left out: they all belong to somebody else by now."""
     return [dict(r) for r in conn.execute(
         "SELECT p.id, p.name, COUNT(f.id) faces, COUNT(DISTINCT f.hash) photos FROM person p "
-        "LEFT JOIN face f ON f.person_id=p.id AND f.rejected=0 WHERE p.hidden=? AND (p.hidden=1 OR p.kind=?) GROUP BY p.id HAVING photos>0 OR p.name NOT GLOB '[?] [0-9]*' ORDER BY photos DESC",
+        "LEFT JOIN face f ON f.person_id=p.id AND f.rejected=0 WHERE p.hidden=? AND (p.hidden=1 OR p.kind=?) GROUP BY p.id HAVING photos>0 OR p.kind='' AND p.name NOT GLOB '[?] [0-9]*' ORDER BY photos DESC",
         (int(hidden), kind))]
 
 
@@ -449,12 +455,12 @@ def in_photo(conn, path: str) -> list:
 
 
 def faces_in(conn, path: str) -> list | None:
-    """Every face in one photo, from left to right: {id, person, name, hidden, kind, group}, group: the unnamed one it is in. None if it was not scanned yet. Hidden people
+    """Every face in one photo, from left to right: {id, person, name, hidden, kind, group, marked}, group: the unnamed one it is in, marked: by hand. None if it was not scanned yet. Hidden people
     have no name here."""
     seen = conn.execute("SELECT hash FROM seen WHERE path=?", (path,)).fetchone()
     return seen and [{"id": r["id"], "person": r["person_id"], "name": None if r["hidden"] else r["name"], "hidden": bool(r["hidden"]), "kind": r["kind"] or "",
-                      "group": r["cluster"] if r["person_id"] is None and (r["cluster"] if r["cluster"] is not None else -1) >= 0 else None}
-                     for r in conn.execute("SELECT f.id, f.person_id, f.cluster, p.name, p.hidden, p.kind FROM face f LEFT JOIN person p ON p.id=f.person_id "
+                      "group": r["cluster"] if r["person_id"] is None and (r["cluster"] if r["cluster"] is not None else -1) >= 0 else None, "marked": r["marked"] > 0}
+                     for r in conn.execute("SELECT f.id, f.person_id, f.cluster, f.marked, p.name, p.hidden, p.kind FROM face f LEFT JOIN person p ON p.id=f.person_id "
                                            "WHERE f.hash=? AND f.rejected=0 ORDER BY f.x1, f.id", (seen["hash"],))]
 
 
@@ -464,7 +470,7 @@ def this_is(conn, face_id: int, name=None, kind="") -> dict:
     unnamed group comes along (not for NO_FACE), and so do faces nobody named by hand that look more like this one than like the person they were given to.
     Returns {"person", "name", "faces": how many, "more": how many of them were found by likeness}."""
     _write(conn)
-    face = conn.execute("SELECT * FROM face WHERE id=? AND rejected=0", (face_id,)).fetchone()
+    face = conn.execute("SELECT * FROM face WHERE id=? AND (rejected=0 OR marked>0)", (face_id,)).fetchone()  # a mark is not shown until it has a name
     if not face:
         raise ValueError("The faces have changed. Open the photo again")
     pid, old = _labelled(conn, kind) if kind else _hidden_person(conn) if name is None else _typed(conn, name), face["person_id"]
@@ -479,7 +485,7 @@ def this_is(conn, face_id: int, name=None, kind="") -> dict:
         if old is not None:
             conn.execute("INSERT OR IGNORE INTO not_person(face_id, person_id) VALUES (?,?)", (face_id, old))
         conn.execute("DELETE FROM not_person WHERE face_id=? AND person_id=?", (face_id, pid))
-        conn.executemany("UPDATE face SET person_id=?, manual=1 WHERE id=?", [(pid, i) for i in ids])
+        conn.executemany("UPDATE face SET person_id=?, manual=1, rejected=0 WHERE id=?", [(pid, i) for i in ids])
     more = [] if kind in NO_FACE else _alike(conn, pid, ids)  # a blurry spot is like many others
     conn.executemany("UPDATE face SET person_id=?, manual=0 WHERE id=?", [(pid, i) for i in more])
     who = conn.execute("SELECT name FROM person WHERE id=?", (pid,)).fetchone()["name"]
@@ -551,8 +557,9 @@ def parse_query(conn, query: str):
 
 # ---------- numpy / sklearn (worker) ----------
 def _load_faces(conn, where):
+    """(ids, vectors). The only way to the vectors, for everything that compares faces: a face marked by hand without one is left out here."""
     import numpy as np
-    rows = conn.execute(f"SELECT id, emb FROM face WHERE rejected=0 AND {where}").fetchall()
+    rows = conn.execute(f"SELECT id, emb FROM face WHERE rejected=0 AND marked<2 AND {where}").fetchall()
     if not rows:
         return [], np.zeros((0, 512), np.float32)
     return [r["id"] for r in rows], np.stack([store.blob_to_vec(r["emb"], np.float32) for r in rows])

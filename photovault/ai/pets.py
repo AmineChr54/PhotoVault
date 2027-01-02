@@ -1,7 +1,9 @@
-"""Pets: pictures of somebody without a human face. The user says which pictures are theirs, nothing is given to a pet by itself.
+"""Pets: pictures of somebody without a human face. The user says which pictures are theirs. With enough answers the sure ones are added
+by themselves, see petsort; what the user says always counts more.
 
-What the app does is sort: pictures that look like a cat (or a dog ...), those first that are most like the ones the user said yes
+What the app does here is sort: pictures that look like a cat (or a dog ...), those first that are most like the ones the user said yes
 to and least like the ones they said no to. All of it with the picture vectors of ai.db. No numpy here, see web/search.py."""
+import datetime as dt
 import heapq
 import json
 import math
@@ -195,9 +197,17 @@ class Files:
         return out
 
 
+def mine(ai, pet: int) -> list:
+    """Content hashes of its pictures: what was added by itself, then what the user said yes to."""
+    from . import petsort
+    return petsort.pile(ai, pet, petsort.MINE)[::-1] + said(ai, pet)
+
+
 def photos(conn, ai, pet: int, yes=True) -> list:
-    """Library ids of everything the user said yes (or no) to."""
-    return list(dict.fromkeys(i for ids in Files(conn, ai).find(said(ai, pet, yes)).values() for i in ids))
+    """Library ids of everything that is this pet, or of what the user said no to. yes="auto": only what was added by itself."""
+    from . import petsort
+    which = petsort.pile(ai, pet, petsort.MINE) if yes == "auto" else mine(ai, pet) if yes else said(ai, pet, False)
+    return list(dict.fromkeys(i for ids in Files(conn, ai).find(which).values() for i in ids))
 
 
 # ---------- sorting pictures ----------
@@ -437,11 +447,19 @@ class Finder:
         if looks is None and not self.vectors.state[1]:
             self.vectors.load(ai)
         files = Files(conn, ai)
-        where, skip, shown = {}, {int(i) for i in skip}, set()
-        for r in conn.execute(f"SELECT id, path, {marks.KEY} AS key FROM files WHERE kind='image' AND NOT {marks.HIDDEN} ORDER BY date_taken DESC, id DESC"):
+        where, skip, shown, days = {}, {int(i) for i in skip}, set(), {}
+        for r in conn.execute(f"SELECT id, path, date_taken, date_src, {marks.KEY} AS key FROM files WHERE kind='image' AND NOT {marks.HIDDEN} ORDER BY date_taken DESC, id DESC"):
             for h in files.of(r):
                 where.setdefault(h, r["id"])
+                if r["date_src"] not in (None, "mtime"):
+                    days.setdefault(h, dt.datetime.fromisoformat(r["date_taken"]).timestamp() / 86400)
                 if r["id"] in skip:
                     shown.add(h)
+        from . import petsort
+        if looks is not None and petsort.learn(ai, pet, [h for h in looks if h in where], days):
+            ask = [h for h in petsort.pile(ai, pet, petsort.ASK) if h in where and h not in shown]
+            rest = [h for h in petsort.pile(ai, pet, petsort.OTHER) if h in where and h not in shown]
+            got = (ask or rest)[:limit]  # never both on one page: after the last close one there is nothing that has to be answered
+            return {"state": "ready", "ids": list(dict.fromkeys(where[h] for h in got)), "likely": len(ask), "left": len(ask) + len(rest) - len(got)}
         got, likely, left = _suggest(ai, pet, None, limit, looks, self.vectors, shown, where)
         return {"state": "ready", "ids": list(dict.fromkeys(where[h] for h in got)), "likely": likely, "left": left}

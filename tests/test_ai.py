@@ -12,7 +12,7 @@ pytest.importorskip("sklearn")
 pytest.importorskip("xxhash")
 pytest.importorskip("PIL")
 
-from photovault.ai import paths, people, search, store  # noqa: E402
+from photovault.ai import byhand, paths, people, search, store  # noqa: E402
 from photovault.core import config  # noqa: E402
 
 
@@ -244,6 +244,15 @@ def test_labels_instead_of_a_name(conn):
     people.set_hidden(conn, who, True)
     assert people.ask_again(conn, [(who, "Lena")]) == {"asked": 0, "shown": 1}  # her name stays
     assert [p["name"] for p in people.persons(conn)] == ["Lena"] and people.also_called(conn, who) == ["Lenny"]
+
+
+def test_a_label_without_faces_is_not_shown(tmp_path):
+    """All faces of a "can't tell" group turned out to be somebody: nothing is left to look at. People in the tree stay."""
+    conn = store.connect(tmp_path / "ai.db")
+    for name, kind in (("Can't tell 1", "unclear"), ("Stranger 1", "stranger"), ("Ada", ""), ("? 1", "")):
+        conn.execute("INSERT INTO person(name, kind) VALUES (?,?)", (name, kind))
+    assert [people.persons(conn, kind=k) for k in people.LABELS] == [[], [], []]
+    assert [p["name"] for p in people.persons(conn)] == ["Ada"]
 
 
 def test_brackets_tell_two_people_apart(conn):
@@ -572,7 +581,7 @@ def test_save_thumb_and_face_crop(tmp_path, monkeypatch):
     indexer.save_thumb(img, "abc")
     assert max(Image.open(tmp_path / "thumbs" / "abc.jpg").size) <= indexer.THUMB_MAX
     indexer.save_face_crop(img, (900, 700, 1200, 1000), 7)   # box exceeding the image is clamped
-    assert max(Image.open(tmp_path / "crops" / "7.jpg").size) <= indexer.CROP
+    assert max(Image.open(tmp_path / "crops" / "7.jpg").size) <= byhand.CROP
 
 
 class FakeSigLIP:

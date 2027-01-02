@@ -18,7 +18,7 @@ draw.search = async start => {
   };
   const run = async () => {
     const text = input.value.trim(), my = ++turn, home = view;
-    history.replaceState(null, "", "#search" + (text ? "/" + encodeURIComponent(text) : ""));
+    history.replaceState(history.state, "", "#search" + (text ? "/" + encodeURIComponent(text) : ""));
     if (!text) { chips.replaceChildren(); return empty(); }
     const r = await api("search?q=" + encodeURIComponent(text)); if (my !== turn || view !== home) return;
     const found = ids => { const at = positions(); return ids.map(i => at.get(i)).filter(i => i !== undefined); }, items = found(r.ids);
@@ -59,10 +59,6 @@ draw.ask = async id => {
   const other = q => { const next = async r => { done.push({ undo: r.undo }); at++; await show(true); };  // not only yes or no: who else, or why nobody can say
     return nameless({ not: side && "unclear", say: async kind => next(await api("this_is", { face: q.face, ...asBody(kind) })) }); };
   const cant = act(async () => { if (busy || at >= todo.length) return; busy = true; try { done.push({ undo: (await api("this_is", { face: todo[at].face, label: "unclear" })).undo }); at++; } finally { busy = false; } await show(true); });
-  const whole = ({ id: p, v, at: [x1, y1, x2, y2] }) => {  // there can be several people in it
-    const w = (x2 - x1) * .2, t = (y2 - y1) * .2, ring = h("span", { class: "ring" }); Object.assign(ring.style, { left: `${(x1 - w) * 100}%`, top: `${(y1 - t) * 100}%`, width: `${(x2 - x1 + 2 * w) * 100}%`, height: `${(y2 - y1 + 2 * t) * 100}%` });
-    return h("div", { class: "where" }, h("img", { class: "whole", src: thumb(p, v, "l"), alt: "The whole photo", onerror: e => e.target.parentElement.remove() }), ring);
-  };
   let told = "";  // in the card and not in a message, which would cover the next answers
   const names = everyone(), really = act(async name => {  // not them, but this one: teaches more than a plain no
     name = name.trim(); if (busy || !name || at >= todo.length) return; busy = true;

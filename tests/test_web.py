@@ -439,6 +439,7 @@ def test_questions_and_moving_faces(faces):
     q = ask(f"/api/questions?person={ben}")[1]
     known = conn.execute("SELECT id FROM files WHERE path=?", (path,)).fetchone()
     assert [x["face"] for x in q["questions"]] == [face] and (q["questions"][0]["photo"] or {}).get("id") == (known and known["id"])
+    assert ask(f"/api/face_photo?face={face}")[1]["photo"] == q["questions"][0]["photo"] and ask("/api/face_photo?face=999999")[1] == {"photo": None}
     assert ask(f"/api/person?id={ben}")[1]["questions"] == ask("/api/people")[1]["questions"] == 1
     a = ask("/api/answer", "POST", {"face": face, "person": ben, "yes": True})[1]
     assert ai.execute("SELECT person_id, manual FROM face WHERE id=?", (face,)).fetchone()[:] == (ben, 1)

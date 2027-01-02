@@ -1,6 +1,6 @@
 "use strict";
 /* The bar at the top: menu, where you are, search from every page, what is running, feedback. In the window it is also the title bar
-   (see titlebar.py): Windows draws its three buttons at the right end, and the free parts of the bar move the window. */
+   (see titlebar.py): its three buttons are at the right end, and the free parts of the bar move the window. */
 const NAMES = { spot: "Map", tidy: "Tidy up", light: "Lighter copies", phone: "Phone", family: "Family tree", ask: "Who is this?" };
 function pageName() {
   const p = view?.page || "periods", part = view?.person?.name || (view?.period && periodList.find(x => x.id === view.period)?.name);
@@ -10,6 +10,7 @@ function where(text) {  // text: the month on screen, or "Photo Vault" for none
   const name = pageName(), at = !text || text === "Photo Vault" ? "" : text, [b, s] = $("#where").children;
   if (b.textContent !== name) b.textContent = name; if (s.textContent !== at) s.textContent = at;
 }
+$("#back").append(icon("back")); $("#back").onclick = goBack;
 $("#where").onclick = () => main.scrollTo({ top: 0, behavior: still.matches ? "auto" : "smooth" });
 
 /* ---------- search ---------- */
@@ -77,14 +78,22 @@ async function backUp() {  // like the button in Care; if it can't start, Care s
 }
 
 /* ---------- the window ---------- */
+Object.assign(ICONS, { smaller: "M6.500 12h11", larger: "M8.500 6.500h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-7a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2z", restore: "M8 10h4.500a1.500 1.500 0 0 1 1.500 1.500V16a1.500 1.500 0 0 1-1.500 1.500H8A1.500 1.500 0 0 1 6.500 16v-4.500A1.500 1.500 0 0 1 8 10zM10.500 6.500h4.500a2.500 2.500 0 0 1 2.500 2.500v4.500", shut: "M7 7l10 10M17 7L7 17" });
 {
-  const html = document.documentElement; let width = 0, color = "";
-  const room = () => width ? html.style.setProperty("--buttons", width / devicePixelRatio + "px") : html.style.removeProperty("--buttons");  // real pixels: also right when the page is zoomed
-  window.ownBar = w => { width = w; html.classList.toggle("window", w > 0); room(); paint(); };  // called by the window when its buttons change, 0: it has a normal title bar after all
-  const paint = () => {  // the buttons look like what is beside them
-    if (!width) return; const now = viewer.hidden ? (dialog.open ? "#0d1006" : "#1a200f") : dialog.open ? "#080a03" : "#0b0e05";
-    if (now !== color) api("bar_color", { color: color = now }).catch(() => {});
+  const html = document.documentElement; let win = null, told = "";
+  const raise = () => { if (!win) return; if (win.matches(":popover-open")) win.hidePopover(); win.showPopover(); };  // above the dialog that just opened
+  const size = () => {  // the window has to know where its buttons are, in real pixels
+    if (!win) return; const r = win.getBoundingClientRect(), [width, height] = [r.width, r.height].map(n => Math.round(n * devicePixelRatio));
+    if (told !== (told = width + " " + height)) api("bar_size", { width, height }).catch(() => {});
   };
-  addEventListener("resize", room); new MutationObserver(paint).observe(viewer, { attributes: true, attributeFilter: ["hidden"] }); new MutationObserver(paint).observe(dialog, { attributes: true, attributeFilter: ["open"] });
-  if (html.dataset.buttons) ownBar(parseInt(html.dataset.buttons, 10));
+  window.ownBar = look => {  // called by the window: how its buttons look, or null: it has a normal title bar after all
+    html.classList.toggle("window", look !== null); if (look === null) { win?.remove(); return win = null; }
+    if (!win) {
+      win = h("div", { id: "win", popover: "manual", "aria-hidden": "true" }, h("i", { class: "min" }, icon("smaller")), h("i", { class: "max" }, icon("larger"), icon("restore")), h("i", { class: "close" }, icon("shut")));
+      document.body.append(win); raise(); size();
+    }
+    win.className = look;
+  };
+  addEventListener("resize", size); new MutationObserver(() => dialog.open && raise()).observe(dialog, { attributes: true, attributeFilter: ["open"] });
+  if (html.classList.contains("window")) ownBar("");
 }
