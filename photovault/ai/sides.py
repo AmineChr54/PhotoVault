@@ -93,7 +93,7 @@ def waiting(conn, have=None) -> list:
     rows = conn.execute("SELECT f.id, f.hash, (f.y2-f.y1)*MAX(COALESCE(p.height, 0), COALESCE(p.width, 0)) AS px, "
                         f"(SELECT COUNT(*) FROM face o WHERE o.hash=f.hash AND o.rejected=0) AS n {OPEN}").fetchall()
     if have is not None:
-        there = {r["hash"] for r in conn.execute("SELECT path, hash FROM seen WHERE hash IS NOT NULL") if r["path"] in have}
+        there = learn.with_photo(conn, have)
         rows = [r for r in rows if r["hash"] in there]
     near = learn.around(conn, {r["hash"] for r in rows})
 

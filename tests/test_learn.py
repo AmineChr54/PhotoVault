@@ -397,3 +397,26 @@ def test_faces_from_the_side_with_a_sure_suggestion_come_first(world):
     asked = sides.questions(world.conn)
     assert {q["face"] for q in asked[:3]} == set(sure) and {q["face"] for q in asked[3:]} == set(unsure)
     assert [q["else"][0]["person"] for q in sorted(asked[:3], key=lambda q: q["face"])] == world.ids[:3]
+
+
+def test_nobody_is_asked_about_a_face_without_its_photo(world):
+    conn, a = world.conn, world.ids[0]
+    faces = [world.face(unit(world.who[0]), photo=f"p{k}") for k in range(3)]
+    learn.ready(conn)
+    conn.executemany("INSERT INTO question(face_id, person_id, score) VALUES (?,?,?)", [(f, a, .5 - k / 10) for k, f in enumerate(faces)])
+    conn.commit()
+    have = {"p1.jpg", "p2.jpg"}  # p0 was set aside
+    assert [q["face"] for q in learn.questions(conn, have=have)] == faces[1:] and learn.count(conn, have=have) == learn.count(conn, a, have) == 2
+    assert [q["face"] for q in learn.questions(conn, limit=1, have=have)] == [faces[1]]
+    assert learn.questions(conn, have=set()) == [] and learn.count(conn, have=set()) == 0 and learn.count(conn) == 3
+
+
+def test_a_question_says_how_sure_it_is(world):
+    conn, (a, b) = world.conn, world.ids[:2]
+    right, wrong = world.face(unit(world.who[0])), world.face(unit(world.who[1]))
+    learn.ready(conn)
+    conn.executemany("INSERT INTO question(face_id, person_id, score) VALUES (?,?,.5)", [(right, a), (wrong, a)])
+    conn.commit()
+    q = {x["face"]: x for x in learn.questions(conn)}
+    assert q[right]["sure"] > .9 and not any("sure" in e for e in q[right]["else"]) and a not in [e["person"] for e in q[right]["else"]]
+    assert "sure" not in q[wrong] and q[wrong]["else"][0]["person"] == b and q[wrong]["else"][0]["sure"] > .9

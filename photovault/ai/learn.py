@@ -212,15 +212,24 @@ OPEN = ("FROM question q JOIN face f ON f.id=q.face_id JOIN person p ON p.id=q.p
         f"AND q.face_id NOT IN ({people.LATER}) AND (?1 IS NULL OR q.person_id=?1)")
 
 
-def questions(conn, pid=None, limit=30) -> list:
+def with_photo(conn, have) -> set:
+    """The contents of these paths, as in face.hash."""
+    return {r["hash"] for r in conn.execute("SELECT path, hash FROM seen WHERE hash IS NOT NULL") if r["path"] in have}
+
+
+def questions(conn, pid=None, limit=30, have=None) -> list:
     """Is this them? [{"face", "person", "name", "like": faces of them, "else": who it could be instead}], the most likely first,
-    people with a real name before those whose name was forgotten."""
+    people with a real name before those whose name was forgotten. "sure": how likely it is them, if nobody is more likely; otherwise
+    the first one in "else" has it. have: the paths the library still has; without its photo nobody is asked."""
     ready(conn)
-    rows = conn.execute(f"SELECT q.face_id, q.person_id, p.name {OPEN} "
-                        "ORDER BY p.name GLOB 'Forgot [0-9]*', q.score DESC LIMIT ?2", (pid, limit)).fetchall()
+    rows = conn.execute(f"SELECT q.face_id, q.person_id, p.name, f.hash {OPEN} ORDER BY p.name GLOB 'Forgot [0-9]*', q.score DESC", (pid,)).fetchall()
+    there = None if have is None else with_photo(conn, have)
+    rows = [r for r in rows if there is None or r["hash"] in there][:limit]
     like = {p: people.person_faces(conn, p, 3) for p in {r["person_id"] for r in rows}}
-    other = _others(conn, {r["face_id"]: r["person_id"] for r in rows})
-    return [{"face": r["face_id"], "person": r["person_id"], "name": r["name"], "like": like[r["person_id"]], "else": other.get(r["face_id"], [])} for r in rows]
+    sure = {}
+    other = _others(conn, {r["face_id"]: r["person_id"] for r in rows}, 3, sure)
+    return [{"face": r["face_id"], "person": r["person_id"], "name": r["name"], "like": like[r["person_id"]], "else": other.get(r["face_id"], []),
+             **({"sure": sure[r["face_id"]]} if r["face_id"] in sure else {})} for r in rows]
 
 
 def guesses(conn) -> dict:
@@ -254,11 +263,12 @@ def around(conn, photos) -> dict:
     return out
 
 
-def _others(conn, asked, n=3) -> dict:
+def _others(conn, asked, n=3, sure=None) -> dict:
     """asked: {face: the person it is asked about, or None}. {face: [{"person", "name", "face": theirs that looks most like it}]}:
     who else it may be, by likeness and by who was there at that time, without those who were ruled out or are in that photo
     already. Tried on faces with a known name: for those hard to recognise, the right one is among three in 84 instead of 37 of 100.
-    The first one also has "sure", how likely it is right, see _sure()."""
+    The most likely one of all also has "sure", how likely that is right, see _sure(). If that is the person it is asked about, it
+    goes into the dictionary `sure`: {face: how likely}."""
     try:
         import numpy as np
     except ImportError:
@@ -280,10 +290,14 @@ def _others(conn, asked, n=3) -> dict:
     for i, near in zip(map(int, ids), _unit(q) @ x.T):
         then = near_by[face[i]["hash"]]
         fits = [(float(np.sort(near[r])[-3:].mean()) + _there(*then.get(p, (0, 0))), p, int(have[r[near[r].argmax()]])) for p, r in rows.items()
-                if p != asked[i] and (i, p) not in never and (face[i]["hash"], p) not in there]
-        out[i] = [{"person": p, "name": name[p], "face": f} for _, p, f in sorted(fits, reverse=True)[:n]]
+                if (i, p) not in never and (face[i]["hash"], p) not in there]
+        out[i] = [{"person": p, "name": name[p], "face": f} for _, p, f in sorted(x for x in fits if x[1] != asked[i])[:-n - 1:-1]]
         if len(fits) > 1:
-            out[i][0]["sure"] = _sure(*heapq.nlargest(2, (s for s, _, _ in fits)))
+            (one, first, _), (two, _, _) = heapq.nlargest(2, fits)
+            if first != asked[i]:
+                out[i][0]["sure"] = _sure(one, two)
+            elif sure is not None:
+                sure[i] = _sure(one, two)
     return out
 
 
@@ -299,9 +313,12 @@ def _there(hour, day) -> float:
     return .2 * bool(hour) + .1 * bool(day) + .1 * math.log1p(hour)
 
 
-def count(conn, pid=None) -> int:
+def count(conn, pid=None, have=None) -> int:
+    """How many questions there are. have: see questions()."""
     ready(conn)
-    return conn.execute(f"SELECT COUNT(*) {OPEN}", (pid,)).fetchone()[0]
+    asked = [r[0] for r in conn.execute(f"SELECT f.hash {OPEN}", (pid,))]
+    there = with_photo(conn, have) if asked and have is not None else asked
+    return sum(h in there for h in asked)
 
 
 @_whole

@@ -495,7 +495,7 @@ class App:
         return self.local.ai
 
     def people(self, q):
-        c, show = self.ai, min(max(int(q.get("show") or 24), 1), 2000)
+        c, show, have = self.ai, min(max(int(q.get("show") or 24), 1), 2000), self._pictures()
 
         def card(p):
             return {**p, "face": next(iter(people.person_faces(c, p["id"], 1)), None)}
@@ -510,8 +510,8 @@ class App:
                 "groups": ask[:show], "all_groups": len(ask), "rest": rest[:200], "learned": learned, "photos": total,
                 "later": people.clusters(c, limit=200, min_size=4, later=True), "top": None if show == 1 else circles.top(c),  # 1: only the names are needed
                 "scanned": c.execute("SELECT COUNT(*) FROM seen").fetchone()[0],
-                "questions": learn.count(c), "same": len(learn.same(c, 50)), "found": learn.state(c).get("found"),
-                "sides": 0 if show == 1 else len(sides.waiting(c, self._pictures())),
+                "questions": learn.count(c, None, have), "same": len(learn.same(c, 50)), "found": learn.state(c).get("found"),
+                "sides": 0 if show == 1 else len(sides.waiting(c, have)),
                 "behind": learn.named_by_hand(c) - learn.state(c).get("faces", 0),
                 "faces": c.execute("SELECT COUNT(*) FROM face WHERE rejected=0").fetchone()[0]}
 
@@ -522,7 +522,7 @@ class App:
             raise LookupError("That person is not there any more")
         want = set(people.person_paths(self.ai, p["id"]))
         return {"id": p["id"], "name": p["name"], "also": people.also_called(self.ai, p["id"]), "hidden": bool(p["hidden"]), "kind": p["kind"],
-                "questions": learn.count(self.ai, p["id"]), "files": [r["id"] for r in self.conn.execute("SELECT id, path FROM files WHERE kind='image'") if r["path"] in want]}
+                "questions": learn.count(self.ai, p["id"], self._pictures()), "files": [r["id"] for r in self.conn.execute("SELECT id, path FROM files WHERE kind='image'") if r["path"] in want]}
 
     def group(self, q):
         """Faces of an unnamed group, or of a person."""
@@ -550,10 +550,10 @@ class App:
             self.learning.release()
 
     def questions(self, q):
-        """Is this them? With the photo each face is from, if the library still has it, and where in it the face is. With side: who
+        """Is this them? With the photo each face is from, and where in it the face is. With side: who
         are the faces seen from the side?"""
         side = bool(q.get("side"))
-        rows = sides.questions(self.ai, self._pictures()) if side else learn.questions(self.ai, int(q["person"]) if q.get("person") else None, 40)
+        rows = sides.questions(self.ai, self._pictures()) if side else learn.questions(self.ai, int(q["person"]) if q.get("person") else None, 40, self._pictures())
         for r in rows:
             r["photo"] = self._photo_of(r["face"])
         return {"questions": rows, "same": [] if side or q.get("person") else learn.same(self.ai)}

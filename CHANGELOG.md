@@ -4,6 +4,7 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 
 ## Unreleased
 ### Added
+- "Is this them?" works the same quick way: the likely answer is marked and Enter takes it, every answer has a key, and the next face is there at once. Nobody is asked about a face any more if its photo is not in the library, and long names stay inside their button.
 - Faces from the side: rest the pointer on the photo (or press Z) to see the face from close by, without the square and brighter if it is dark. Each answer has a key, the likely person is marked and Enter takes it, sure ones come first, five suggestions instead of three, and the next face is there at once.
 - One backup for all your drives: "Back up now" brings three things to each drive you chose for the originals: the originals that are missing there, a copy of your sorted folders just like on this PC, and all names, faces and dates. Care shows each drive with its last backup. A drive that is not connected or full is named and never stops the other one. Without such drives the backup works as before, and now also saves the names of people.
 - A drive only gets a new "last backup" when every original is on it in full, also the originals of all lighter copies. They are brought over from the other drive, otherwise Care says how many are missing and why. The backup looks for new and moved files first, so files you renamed in Explorer count too.
