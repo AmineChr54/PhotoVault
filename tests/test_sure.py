@@ -22,6 +22,20 @@ def test_an_honest_number(world):  # noqa: F811
     assert len(face) == len(set(face.tolist())) == w.hand.sum()  # every face once, each tried without itself
 
 
+def test_training_finds_what_makes_somebody_different():
+    """Two people who are alike in everything except one small thing, one of them with many more photos."""
+    rng = np.random.default_rng(1)
+    both, small = rng.normal(size=(2, DIM))
+    a, b = (learn._unit(both + k * .35 * small + rng.normal(size=(n, DIM)) * .25) for k, n in ((1, 120), (-1, 12)))
+    other = learn._unit(rng.normal(size=DIM) + rng.normal(size=(20, DIM)) * .25)
+    x, y = np.r_[a[:60], b[:6], other].astype(np.float32), np.repeat([0, 1, 2], [60, 6, 20])
+    w = sure._head(x, y, 3)
+    for who, new in ((0, a[60:]), (1, b[6:])):
+        share = sure._share(new.astype(np.float32), w)
+        assert np.allclose(share.sum(1), 1, atol=1e-4) and (share.argmax(1) == who).mean() >= .8
+    assert np.array_equal(w, sure._head(x, y, 3))  # the same answers always give the same result
+
+
 def test_who_was_there_helps(world):  # noqa: F811
     a, c = (world.conn.execute("INSERT INTO person(name) VALUES (?)", (n,)).lastrowid for n in ("Kim", "Lou"))  # only on this trip
     b = world.ids[1]

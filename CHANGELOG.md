@@ -4,6 +4,7 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 
 ## Unreleased
 ### Added
+- People: Photo Vault now trains on all the faces you named, only on this PC, and learns what sets each person apart from all the others. On photos from new days it names clearly more faces by itself, as reliably as before.
 - Tidy up: "Keep" (or the key K, also in the large view) takes photos you are sure about off the list for good, "Keep all" a whole page, both with Undo.
 - Tidy up: a black picture or a document can be set aside also if it was the last one of a near-identical series, and one changed photo no longer blocks the whole selection.
 - "Is this them?" works the same quick way: the likely answer is marked and Enter takes it, every answer has a key, and the next face is there at once. Nobody is asked about a face any more if its photo is not in the library, and long names stay inside their button.

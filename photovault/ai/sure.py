@@ -20,11 +20,12 @@ EXAMPLE = .45   # so sure by likeness alone that a face named by itself is an ex
 HOUR, HALF_DAY, DAYS = 3600, 43200, 3 * 86400
 NAME_DATE = re.compile(r"(?<!\d)(20[012]\d)[-_]?([01]\d)[-_]?([0-3]\d)(?!\d)")
 PLAIN = .6      # so alike that nothing else has to be looked at: 1 of 3,000 was wrong
-SURE = .95      # named by itself from here on. Tried on faces named by hand: 3 of 5,420 names were wrong, with whole days hidden 19 of 4,880
+SURE = .95      # named by itself from here on. Tried on faces named by hand: 13 of 5,570 names were wrong, with whole days hidden 18 of 4,890
 KEEP = .9       # a name it got by itself is taken away again below this
 ASK = .6        # worth a question: about 8 of 10 are right
-NUMBERS = 21    # for each (face, person), see rows()
-VERSION = 1     # of what they mean
+NUMBERS = 23    # for each (face, person), see rows()
+VERSION = 2     # of what they mean
+ROUNDS, SHARP = 60, 16  # of training, see _head(). More rounds did not find more
 TRIED = []      # what study() saw last, for measuring
 
 
@@ -149,7 +150,32 @@ def model(w: World, hide=()):
     good = np.asarray(sure) >= EXAMPLE
     m.raw, m.more = w.x[rows], learn._unit(w.x[rest[good]] @ m.space)
     m.more_rows = [np.flatnonzero(who[good] == p) for p in m.people]
+    m.head = _head(m.x, np.searchsorted(m.people, w.own[rows]), len(m.people))
     return m
+
+
+def _head(x, y, n):
+    """Weights that tell n people apart, trained on the faces named by hand. Likeness looks at one person at a time; this looks for
+    what makes a person different from all the others. Somebody with many photos counts less for each of them."""
+    import numpy as np
+    w, m, v = (np.zeros((n, x.shape[1]), np.float32) for _ in range(3))
+    each = 1 / np.sqrt(np.bincount(y, minlength=n)[y])
+    each, at = (each / each.sum()).astype(np.float32)[:, None], np.arange(len(x))
+    for i in range(1, ROUNDS + 1):
+        p = _share(x, w)
+        p[at, y] -= 1
+        g = SHARP * (p * each).T @ x + 3e-4 * w
+        m, v = .9 * m + .1 * g, .99 * v + .01 * g * g
+        w -= .03 * (m / (1 - .9 ** i)) / (np.sqrt(v / (1 - .99 ** i)) + 1e-8)
+    return w
+
+
+def _share(x, w):
+    """For each face, how 1 is shared out among the people."""
+    import numpy as np
+    p = SHARP * (x @ w.T)
+    p = np.exp(p - p.max(1, keepdims=True))
+    return p / p.sum(1, keepdims=True)
 
 
 def _top(z, n=3):
@@ -167,6 +193,7 @@ def rows(w: World, m, faces) -> tuple:
     for s in range(0, len(faces), 700):
         part = faces[s:s + 700]
         q = learn._unit(w.x[part] @ m.space)
+        share = _share(q, m.head)
         near, mid, more, raw = q @ m.x.T, q @ m.centre.T, q @ m.more.T, w.x[part] @ m.raw.T
         a, b, c = (np.empty((len(part), len(who)), np.float32) for _ in range(3))
         for j, r in enumerate(m.rows):
@@ -201,7 +228,8 @@ def rows(w: World, m, faces) -> tuple:
                 out_p.append(p)
                 out.append((v, min(max(la, -.3), .15), min(max(la, -.3), 0), float(b[i, j]), min(max(lb, -.3), .15), float(c[i, j]), w.side[k] < .5, w.side[k] == -1, size,
                             w.score[k], math.log1p(w.often[p]), hour > 0, math.log1p(hour), day > 0, math.log1p(day), days > 0, dated and not day,
-                            w.company(k, p) if p in w.someone else 0., math.log1p(others), (day > 0) * v, (hour > 0) * max(la, -.3)))
+                            w.company(k, p) if p in w.someone else 0., math.log1p(others), (day > 0) * v, (hour > 0) * max(la, -.3),
+                            math.log(share[i, j] + 1e-5), share[i, j]))
     return np.array(out_f, np.int64), np.array(out_p, np.int64), np.array(out, np.float64).reshape(-1, NUMBERS)
 
 
