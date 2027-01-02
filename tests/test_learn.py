@@ -344,3 +344,35 @@ def test_notes_and_other_names_are_not_taken_for_answers(world):
     conn.execute("UPDATE person SET kind='' WHERE kind NOT IN ('', 'stranger', 'nobody') OR name NOT GLOB 'x*'")  # the version before
     store._migrate(conn)
     assert conn.execute("SELECT kind FROM person WHERE id=?", (u,)).fetchone()[0] == "unclear"
+
+
+def test_groups_of_strangers_are_no_mix_of_side_faces_and_not_asked_about(world):
+    c, ear = world.conn, unit(world.rng.normal(size=DIM))  # everybody looks like this from the side
+
+    def aside():
+        return unit(ear + world.rng.normal(size=DIM) * .03)
+    strangers = [c.execute("INSERT INTO person(name, kind) VALUES (?,'stranger')", (f"Stranger {k}",)).lastrowid for k in (1, 2)]
+    hand = [world.face(aside(), p, 1) for p in strangers for _ in range(4)]
+    added, loose = [world.face(aside(), p) for p in strangers for _ in range(3)], world.face(aside())
+    twin = [c.execute("INSERT INTO person(name) VALUES (?)", (n,)).lastrowid for n in ("Ella", "Forgot 1")]  # only known from the side
+    both = [world.face(aside(), p, 1) for p in twin for _ in range(4)]
+    c.executemany("UPDATE face SET side=.1 WHERE id=?", [(f,) for f in (*hand, *added, loose, *both)])
+    c.commit()
+    learn.learn(c)
+    assert all(world.owner(f) in strangers for f in hand) and all(world.owner(f) in twin for f in both)  # what was said stays
+    assert not any(world.owner(f) in strangers for f in (*added, loose))
+    assert not {x for r in c.execute("SELECT a, b FROM same_person") for x in r} & {*strangers, *twin}
+    c.execute("INSERT INTO same_person VALUES (?,?,.9)", strangers)  # left from an older version
+    c.commit()
+    assert not {s[k]["id"] for s in learn.same(c, 50) for k in "ab"} & set(strangers)
+
+
+def test_the_same_person_from_the_front_is_still_asked_about(world):
+    c = world.conn
+    one, two = [c.execute("INSERT INTO person(name) VALUES (?)", (n,)).lastrowid for n in ("Ella", "Forgot 7")]
+    for p in (one, two):
+        for _ in range(12):
+            world.face(unit(world.who[PEOPLE] + world.rng.normal(size=DIM) * .5), p, 1)
+    c.commit()
+    learn.learn(c)
+    assert [(s["a"]["id"], s["b"]["id"]) for s in learn.same(c, 50)] == [(one, two)]

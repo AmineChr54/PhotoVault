@@ -4,6 +4,7 @@ All notable changes. Format: Added / Changed / Fixed. Versions follow semver; ta
 
 ## Unreleased
 ### Added
+- "Is this the same person?" no longer asks about strangers, and compares only faces seen from the front. Side faces are not put into groups of strangers any more.
 - People are recognised more surely: besides the face, it counts how clear it is, who else was in the photos of that hour and day, and who is often together. Only faces it is almost certain about get a name, and that can be undone. Who is this? shows only groups that look like somebody you named, with the name to click; all others are under one quiet line.
 - Who is this? shows the whole photo: rest the mouse on a face to see it, or click for a large one with the name below and arrows through the other photos of that person.
 - "Add a person" in a photo: mark a face the app did not find, and say who it is.

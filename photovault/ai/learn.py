@@ -89,9 +89,12 @@ class Model:
 
 
 def _alike_people(x, own, photo) -> list:
-    """[(a, b, how alike)] of people who may be one and are never in one photo together."""
+    """[(a, b, how alike)] of people who may be one and are never in one photo together. Only with faces seen from the front: all ears
+    look alike, and so did groups of different people seen from the side."""
     import numpy as np
     who = [p for p in np.unique(own) if p != NOBODY]
+    if len(who) < 2:
+        return []
     rows = {p: np.flatnonzero(own == p) for p in who}
     mean = np.stack([x[rows[p]].mean(0) for p in who])
     alike, out = mean @ mean.T, []
@@ -100,6 +103,18 @@ def _alike_people(x, own, photo) -> list:
         if not {photo[k] for k in rows[who[i]]} & {photo[k] for k in rows[who[j]]}:
             out.append((a, b, float(alike[i, j])))
     return out
+
+
+def _pairs(w) -> list:
+    import numpy as np
+    k = np.flatnonzero(w.hand & (w.side >= .5) & np.isin(w.own, list(w.someone)))
+    there, both = {}, []
+    for j in np.flatnonzero(w.hand):  # also from the side: whoever is in one photo together is not one person
+        there.setdefault(int(w.own[j]), set()).add(int(w.photo[j]))
+    for a, b, s in _alike_people(w.x[k], w.own[k], w.photo[k].tolist()):
+        if not there[a] & there[b]:
+            both.append((a, b, s))
+    return both
 
 
 def state(conn) -> dict:
@@ -140,7 +155,7 @@ def learn(conn, write=None) -> dict | None:
             return None
     limits = {**how, "faces": n, "sure": sure.SURE, "keep": sure.KEEP, "maybe": sure.ASK}
     face, who, p = sure.judge(w, how)
-    got = [int(i) for i in w.ids[face]], [int(x) for x in who], [float(x) for x in p], _alike_people(w.x[w.hand], own, w.photo[w.hand].tolist())
+    got = [int(i) for i in w.ids[face]], [int(x) for x in who], [float(x) for x in p], _pairs(w)
     return (write or (lambda save: save()))(lambda: _save(conn, limits, then, *got))
 
 
@@ -148,7 +163,7 @@ def learn(conn, write=None) -> dict | None:
 def _save(conn, limits, then, ids, who, sure, alike) -> dict:
     """then: the names of people and the owners of faces when learn() began. What changed since is left as it is now."""
     _write(conn)
-    face = {r["id"]: r for r in conn.execute("SELECT id, hash, person_id, manual, rejected, marked FROM face")}
+    face = {r["id"]: r for r in conn.execute("SELECT id, hash, person_id, manual, rejected, marked, side FROM face")}
     never = {(r["face_id"], r["person_id"]) for r in conn.execute("SELECT face_id, person_id FROM not_person")}
     people_now = conn.execute("SELECT id, name, hidden, kind FROM person").fetchall()
     alive = {r["id"] for r in people_now if then[0].get(r["id"]) == r["name"]}  # an id can belong to somebody else by now
@@ -163,10 +178,12 @@ def _save(conn, limits, then, ids, who, sure, alike) -> dict:
         r = face.get(i)
         if not r or r["manual"] or r["rejected"] or r["person_id"] != then[1].get(i) or r["person_id"] in keep or p != NOBODY and p not in alive:
             continue
+        aside = r["side"] is not None and r["side"] < .5
         fits = p in alive and (i, p) not in never and (r["hash"], p) not in taken  # nobody is in a photo twice
+        fits = fits and not (aside and p in labels)  # strangers seen from the side all look alike: their groups were a mix of people
         stays = fits and (s >= limits["sure"] or s >= limits.get("keep", limits["maybe"]) and r["person_id"] == p)
         new = p if stays else None
-        if r["person_id"] in labels and (not stays or p in labels):
+        if r["person_id"] in labels and not aside and (not stays or p in labels):
             new = r["person_id"]
         if new != r["person_id"]:  # without a group until faces are grouped the next time
             conn.execute("UPDATE face SET person_id=?, cluster=CASE WHEN ?1 IS NULL THEN -1 ELSE cluster END WHERE id=? AND manual=0", (new, i))
@@ -322,6 +339,7 @@ def undo_answer(conn, a: dict) -> None:
 
 def same(conn, limit=10, once=True) -> list:
     """People who may be one: [{"a": {id, name, faces}, "b"}]. b would become a: whoever has a real name, or more photos.
+    Only people with a name, or whose name was forgotten: nobody cares which stranger is which.
     Not those who are in one photo together or both have a place in the family tree. once: everybody comes up once at a time."""
     from . import family
     ready(conn)
@@ -334,7 +352,7 @@ def same(conn, limit=10, once=True) -> list:
         if once and both & seen or both <= tree or conn.execute("SELECT 1 FROM face f JOIN face g ON g.hash=f.hash WHERE f.person_id=? AND g.person_id=? "
                                                        "AND f.rejected=0 AND g.rejected=0", (r["a"], r["b"])).fetchone():
             continue
-        if None in two or any(p["hidden"] or p["kind"] in people.NO_FACE or not p["n"] for p in two):
+        if None in two or any(p["hidden"] or p["kind"] or not p["n"] for p in two):
             continue
         seen |= both
         two.sort(key=lambda p: (people.real_name(p), p["n"]), reverse=True)
