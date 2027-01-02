@@ -403,7 +403,7 @@ class BackupPage(Page):
             big_result(self.result, f"Backup {r['status']}: {r['copied']:,} new, {r['updated']:,} updated, "
                                     f"{r['archived']:,} archived, {human(r['bytes'])} copied in "
                                     f"{r['seconds'] // 60}m {r['seconds'] % 60}s. Errors: {r['errors']:,}", color)
-            self._show_details(r["error_list"] + r["notices"])
+            self._show_details(r["error_list"] + r["notices"] + r.get("left_out", []))
             self.refresh_history()
             self.refresh_status()
 

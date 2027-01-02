@@ -438,15 +438,66 @@ def test_no_new_date_when_looking_for_files_fails(two, monkeypatch):
 def test_no_new_date_when_a_folder_can_not_be_looked_at(two, monkeypatch):
     real = scanner.walk_roots
 
-    def walk(s, progress, cancel, unreadable):
-        unreadable += [str(two.tmp / "elsewhere" / "x"), *([str(two.lib / "Chats")] if bad else [])]
-        return real(s, progress, cancel, unreadable)
+    def walk(s, progress, cancel, unreadable, roots):
+        unreadable += [str(two.lib / "System Volume Information"), *([str(two.lib / "Chats")] if bad else [])]  # the first one belongs to Windows
+        return real(s, progress, cancel, unreadable, roots)
     monkeypatch.setattr(scanner, "walk_roots", walk)
     bad = True
     r = drives.run(two.conn, two.s)
     assert r["status"] == "incomplete" and "Chats could not be read" in r["error_list"][0] and last(two, 2) == [False, False]
     bad = False
     assert drives.run(two.conn, two.s)["status"] == "ok"
+
+
+def test_no_new_date_when_another_library_folder_can_not_be_read(two, monkeypatch):
+    """The lighter copy is in there, and its original is not on F."""
+    old = two.tmp / "Old"
+    old.mkdir()
+    two.s.library_roots.append(str(old))
+    (two.tmp / "F").rename(two.tmp / "away")
+    a, raw = make_lighter(two)
+    shutil.move(a, old / "a.jpg")
+    go(two)
+    (two.tmp / "away").rename(two.tmp / "F")
+    real = os.scandir
+
+    def scandir(p):
+        if str(p) == str(old):
+            raise PermissionError(13, "Access is denied", str(p))
+        return real(p)
+    monkeypatch.setattr(os, "scandir", scandir)
+    r = drives.run(two.conn, two.s)
+    assert r["status"] == "incomplete" and f"{old} could not be read" in r["error_list"][0] and last(two, 2)[1] is False and full(two, "F", raw) == []
+    monkeypatch.setattr(os, "scandir", real)
+    assert drives.run(two.conn, two.s)["status"] == "ok" and len(full(two, "F", raw)) == 1
+
+
+def test_no_new_date_when_the_library_was_away_for_a_moment(two, monkeypatch):
+    (two.tmp / "F").rename(two.tmp / "away")
+    _, raw = make_lighter(two)
+    (two.tmp / "away").rename(two.tmp / "F")
+    real, before = scanner.scan, db.get_meta(two.conn, "last_backup:volume E:mine")
+
+    def blink(*a, **k):
+        two.lib.rename(two.tmp / "gone")
+        try:
+            return real(*a, **k)
+        finally:
+            (two.tmp / "gone").rename(two.lib)
+    monkeypatch.setattr(scanner, "scan", blink)
+    r = drives.run(two.conn, two.s)
+    assert [d["status"] for d in r["drives"]] == ["failed"] * 2 and "was not there for a moment" in r["error_list"][0] and r["archived"] == 0
+    assert last(two, 2)[1] is False and db.get_meta(two.conn, "last_backup:volume E:mine") == before
+    monkeypatch.setattr(scanner, "scan", real)
+    assert drives.run(two.conn, two.s)["status"] == "ok" and len(full(two, "F", raw)) == 1
+
+
+def test_what_a_crash_left_half_done_is_put_right_first(two, monkeypatch):
+    done = []
+    settle, scan = lighten.settle, scanner.scan
+    monkeypatch.setattr(lighten, "settle", lambda *a: done.append("settle") or settle(*a))
+    monkeypatch.setattr(scanner, "scan", lambda *a: done.append("scan") or scan(*a))
+    assert drives.run(two.conn, two.s)["status"] == "ok" and done == ["settle", "scan"]
 
 
 def test_unreadable_folders_are_told_by_the_scan(two, monkeypatch):
@@ -818,10 +869,11 @@ def test_library_files_outside_the_sorted_folders_are_named(two):
     old = two.tmp / "Old"
     (old / "x").mkdir(parents=True)
     two.s.library_roots.append(str(old))
-    assert go(two)["notices"] == []  # nothing in there
+    assert go(two)["left_out"] == []  # nothing in there
     (old / "x" / "1.jpg").write_bytes(b"1")
     r = go(two)
-    assert r["status"] == "ok" and r["uncovered"] == [str(old)] and "1 file in" in r["notices"][0]
+    assert r["status"] == "ok" and r["uncovered"] == [str(old)] and "1 file in" in r["left_out"][0]
+    assert r["notices"] == []  # Care shows it all the time, so it is not said after every backup
     two.s.library_roots = [str(two.tmp / "nothing")]
 
 

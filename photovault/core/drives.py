@@ -11,7 +11,7 @@ import dataclasses
 import os
 import time
 
-from . import backup, config, db, originals, phone, scanner
+from . import backup, config, db, lighten, originals, phone, scanner
 
 AWAY = "It is not connected"
 DEFAULT = {"copied": 0, "updated": 0, "archived": 0, "moved": 0, "bytes": 0, "errors": 0, "lighter": 0, "beside": 0}
@@ -122,20 +122,23 @@ def _one(conn, settings, t, progress, cancel, yes, data) -> dict:
 
 
 def _look(conn, settings, progress, cancel) -> str:
-    """Bring the index up to date. An empty string, or why some files of the sorted library may be missing in it. A lighter copy that was
+    """Bring the index up to date. An empty string, or why some files of the library may be missing in it. A lighter copy that was
     moved by hand would not be found otherwise, and nobody would notice that a drive does not have its original."""
     root = settings.organized_root
     progress(0, 0, "Looking for new and moved files")
-    if not originals.inside(root, settings.existing_roots()):
+    if not originals.inside(root, settings.library_roots):
         settings = dataclasses.replace(settings, library_roots=[*settings.library_roots, root])
     try:
-        bad = scanner.scan(settings, progress, cancel, conn)["unreadable"]
+        lighten.settle(conn, settings)  # first put right what a crash left half done
+        r = scanner.scan(settings, progress, cancel, conn)
     except InterruptedError:
         raise
     except Exception as e:  # whatever it was, the drives still get what is known. Only not a new date
         conn.rollback()
         return str(e) or e.__class__.__name__
-    bad = [p for p in bad if originals.inside(p, [root]) and os.path.relpath(p, root).split(os.sep)[0].lower() not in backup.SYSTEM]
+    if not originals.inside(root, r["roots"]):  # it is back by now, but the index knows nothing of it
+        return f"{root} was not there for a moment"
+    bad = [p for p in r["unreadable"] if not any(os.path.normcase(p) == os.path.normcase(os.path.join(top, n)) for top in r["roots"] for n in backup.SYSTEM)]
     return f"{bad[0]} could not be read" if bad else ""
 
 
@@ -157,7 +160,8 @@ def run(conn, settings, progress=_noop, cancel=None, yes=None, data=()) -> dict:
     Returns the sums over all drives as backup.run() does, and
         status      "ok" only if every chosen drive got everything, otherwise incomplete, cancelled or is waiting for your answer
         drives      [{"name", "path", "status": ok, away, ask, cancelled or failed, "message", "copied", ...}]
-        originals   how many were brought to the drives"""
+        originals   how many were brought to the drives
+        left_out    texts about library files that are in no backup. Care shows that all the time, so it is no news"""
     if not settings.phone_targets:
         return backup.run(conn, settings, progress, cancel, yes, data)
     if not os.path.isdir(settings.organized_root):
@@ -199,10 +203,10 @@ def run(conn, settings, progress=_noop, cancel=None, yes=None, data=()) -> dict:
     conn.commit()
     status = "is waiting for your answer" if ask else "cancelled" if any(d["status"] == "cancelled" for d in drives) else \
         "incomplete" if problems else "ok"
-    notices = _left_out(conn, settings) + [f"{d['name']}: {x}" for d in drives for x in d["notices"]]
+    notices = [f"{d['name']}: {x}" for d in drives for x in d["notices"]]
     return {**{k: sum(d[k] for d in drives) for k in DEFAULT}, "errors": sum(d["errors"] for d in drives) + len(problems),
             "status": status, "drives": drives, "originals": later["files"],
-            "error_list": (problems + [f"{d['name']}: {x}" for d in drives for x in d["files"]])[:200], "notices": notices,
+            "error_list": (problems + [f"{d['name']}: {x}" for d in drives for x in d["files"]])[:200], "notices": notices, "left_out": _left_out(conn, settings),
             "uncovered": [x for x, _ in uncovered(conn, settings)], "missing_sources": [], "seconds": round(time.time() - t0),
             **({"ask": "\n".join(f"{d['name']}: {d['ask']}" for d in ask), "yes": {d["key"]: d["yes"] for d in ask}} if ask else {})}
 

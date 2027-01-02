@@ -233,6 +233,7 @@ def test_the_page_says_what_else_there_is_to_know_about_a_backup():
     r = {"status": "ok", "copied": 1, "updated": 0, "originals": 0, "drives": [{"name": "Blue", "status": "ok"}], "error_list": [], "notices": []}
     done = "Backup finished on Blue, 1 file copied"
     assert _js(f"backedUp({json.dumps(r)})") == done
+    assert _js(f"backedUp({json.dumps({**r, 'left_out': ['1 file in Old is not in this backup'], 'uncovered': ['Old']})})") == done  # Care shows that
     less = "Blue: There are far fewer faces than in the last backup, 0 instead of 500. The copy from before stays there as ai until 2027-01-02.db"
     assert _js(f"backedUp({json.dumps({**r, 'notices': [less]})})") == f"{done}. {less}"
     bad = {**r, "status": "incomplete", "error_list": ["Red: It is not connected"], "notices": [less]}

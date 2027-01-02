@@ -708,7 +708,7 @@ function outcome(j) {
   if ("phone_cleared" in r) return `${count(r.phone_cleared, "file", "files")} moved to the phone's trash` + rest();
   if ("caught_up" in r) return `${count(r.caught_up, "original", "originals")} copied to the drives`;
   if (r.drives && "archived" in r) return backedUp(r);
-  if ("copied" in r) return r.status === "ok" ? `Backup finished: ${count(r.copied + r.updated, "file", "files")} copied${[...(r.notices || []), ...(r.uncovered || []).map(x => `Not in the backup: ${x}`)].map(n => `. ${n}`).join("")}` : `Backup ${r.status}. ${(r.error_list || [])[0] || ""}`;
+  if ("copied" in r) return r.status === "ok" ? `Backup finished: ${count(r.copied + r.updated, "file", "files")} copied${(r.notices || []).map(n => `. ${n}`).join("")}` : `Backup ${r.status}. ${(r.error_list || [])[0] || ""}`;
   if ("lighter" in r) return `${count(r.lighter, "lighter copy", "lighter copies")} made, ${gb(r.before - r.after)} smaller` + (r.left ? `. ${count(r.left, "file was", "files were")} left as they are` : "") + (r.status.startsWith("stopped") ? `. ${r.status}` : "");
   if ("originals" in r) return `${count(r.originals, "file has", "files have")} a known original on a drive` + (r.unreadable ? `. ${count(r.unreadable, "file", "files")} on the drive could not be read` : "");
   if ("series" in r) return r.series || r.kinds ? "Suggestions are ready" : "Nothing to tidy up";
