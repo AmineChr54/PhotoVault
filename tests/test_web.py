@@ -242,6 +242,22 @@ def test_name_a_group_and_find_the_photos(faces):
     assert ask("/api/name_group", "POST", {"cluster": 2, "name": " "})[0].status == 400
 
 
+def test_only_groups_that_look_like_somebody_are_asked_about(faces):
+    from photovault.ai import learn
+    ask, ai, conn = faces
+    ai.execute("INSERT INTO face(hash,score,emb,cluster) VALUES ('hc',.9,x'0000803f',3)")
+    sam = ai.execute("INSERT INTO person(name) VALUES ('Sam')").lastrowid
+    learn.ready(ai)
+    ai.execute("INSERT INTO question SELECT id, ?, .8 FROM face WHERE cluster=2", (sam,))
+    ai.commit()
+    d = ask("/api/people")[1]
+    assert [g["cluster"] for g in d["groups"]] == [2, 1] and d["rest"] == [] and not d["learned"]  # it has not learned yet, so all are shown
+    ai.execute("INSERT INTO meta VALUES ('learned', '{\"faces\": 0, \"version\": 1}')")
+    ai.commit()
+    d = ask("/api/people")[1]
+    assert [(g["cluster"], g["guess"]["name"]) for g in d["groups"]] == [(2, "Sam")] and d["all_groups"] == 1 and [g["cluster"] for g in d["rest"]] == [1]
+
+
 def test_hidden_person_is_kept_apart_and_can_come_back(faces):
     from photovault.ai import people
     ask, ai, conn = faces

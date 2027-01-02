@@ -3,9 +3,9 @@
 The face model itself stays as it is. On top of it, this learns from the faces named by hand
     - in which ways one and the same person looks different in this library (age, light, angle), and looks less at those
     - from every "no", and from what is no real person, whom a face must not be given to
-    - how alike is alike enough. To find out, it hides whole days, names them by itself and compares with the user's names
-Faces above that limit are named, those below are forgotten again, and those in between become questions: see questions().
-A face without eyes, nose and mouth to go by (people.NO_CLUE) never gets a name by itself: half of those were wrong."""
+    - how sure is sure enough, from all there is to know about a face and its photo: see sure.py
+Only faces it is almost certain about are named. What is more likely right than wrong becomes a question, see questions(), and nobody is
+asked about the rest. A face without eyes, nose and mouth to go by (people.NO_CLUE) never gets a name by itself: half of those were wrong."""
 import bisect
 import json
 import math
@@ -23,8 +23,6 @@ SCHEMA = (
 )
 ENOUGH = 200, 5  # faces named by hand, and people with at least 4 of them: below that there is nothing to learn from
 NOBODY = -1
-FOLDS = 5
-WRONG, UNSURE = .02, .10  # of 100 faces named by itself 2 may be wrong; it asks as long as 9 of 10 guesses are right so far
 SAME = .45  # two people who are this alike on average may be one
 
 
@@ -90,59 +88,6 @@ class Model:
         return who, sure
 
 
-def _named(conn):
-    """(vectors, owners, day and photo of each, which are NO_CLUE) of what was named by hand, and the vectors and owners of every "no"."""
-    import numpy as np
-    day = {r["hash"]: (r["date_taken"] or "")[:10] for r in conn.execute("SELECT hash, date_taken FROM photo")}
-    info = {r["id"]: r for r in conn.execute("SELECT f.id, f.hash, f.person_id, p.kind FROM face f JOIN person p ON p.id=f.person_id")}
-    ids, x = _load_faces(conn, "manual=1 AND person_id IN (SELECT id FROM person)")
-    keep = [k for k, i in enumerate(ids) if i in info]
-    own = np.array([NOBODY if info[ids[k]]["kind"] in people.NO_FACE else info[ids[k]]["person_id"] for k in keep], np.int64)
-    photos = [info[ids[k]]["hash"] for k in keep]
-    days = [day.get(h) or h for h in photos]
-    no = [(r["face_id"], r["person_id"]) for r in conn.execute("SELECT face_id, person_id FROM not_person WHERE person_id>0")]
-    no_ids, no_x = _load_faces(conn, "id IN (SELECT face_id FROM not_person WHERE person_id>0)")
-    at = {i: k for k, i in enumerate(no_ids)}
-    no = [(at[f], p) for f, p in no if f in at]
-    blank = _no_clue(conn)
-    return (_unit(x[keep]), own, days, photos, np.array([ids[k] in blank for k in keep], bool), _unit(no_x[[k for k, _ in no]]) if no else no_x[:0], np.array([p for _, p in no], np.int64))
-
-
-def _no_clue(conn) -> set:
-    return {r["id"] for r in conn.execute(f"SELECT id FROM face WHERE {people.NO_CLUE}")}
-
-
-def _limits(x, own, days, blank, no_x, no_own) -> dict:
-    """How sure is sure enough, found by naming hidden days. "found": of 100 such faces, how many it names right by itself."""
-    import numpy as np
-    sure, right, can = [], [], []
-    all_days = sorted(set(days))
-    for seed in (1, 2):
-        pick = np.random.default_rng(seed).integers(FOLDS, size=len(all_days))
-        fold = np.array([pick[k] for k in np.searchsorted(all_days, days)])
-        for f in range(FOLDS):
-            new = fold == f
-            if not new.any() or new.all():
-                continue
-            m = Model(x[~new], own[~new], no_x, no_own)
-            who, s = m.guess(x[new])
-            sure.append(np.where((who == NOBODY) | blank[new], -1, s))
-            right.append((who == own[new]) & (who != NOBODY))
-            can.append(np.isin(own[new], m.people) & (own[new] != NOBODY))
-    sure, right, can = map(np.concatenate, (sure, right, can))
-    order = np.argsort(-sure, kind="stable")
-    s, good = sure[order], right[order]
-    wrong = np.cumsum(~good) / np.arange(1, len(s) + 1)
-    at = np.flatnonzero((wrong <= WRONG) & (s > 0))
-    if not len(at) or not can.any():
-        return {"sure": 1.01, "maybe": .5, "found": 0}
-    lately = np.convolve(good, np.ones(50) / 50, "same") if len(s) >= 50 else 1 - wrong  # around here, not since the start
-    far = np.flatnonzero((lately >= .5) & (s > 0))
-    top = float(s[at[-1]])
-    return {"sure": round(top, 4), "maybe": round(min(top, max(float(s[far[-1]]), .15) if len(far) else top), 4),
-            "found": round(100 * int(good[:at[-1] + 1].sum()) / int(can.sum()))}
-
-
 def _alike_people(x, own, photo) -> list:
     """[(a, b, how alike)] of people who may be one and are never in one photo together."""
     import numpy as np
@@ -169,32 +114,34 @@ def named_by_hand(conn) -> int:
                         "+ (SELECT COUNT(*) FROM not_person WHERE person_id>0)").fetchone()[0]
 
 
-def learn(conn) -> dict | None:
+def learn(conn, write=None) -> dict | None:
     """Learn from everything said so far and look at all other faces again. What was named by hand is never changed.
     Returns {"named": faces that got a name or another one, "forgotten": that lost a wrong looking one, "questions", "same",
-    "found"}, or None if there is too little to learn from."""
+    "found"}, or None if there is too little to learn from. Nothing is locked while it thinks. write: runs the function that
+    saves the result, so that it can be taken back (undo.Log)."""
     try:
         import numpy as np
     except ImportError:
         return None
+    from . import sure
     with conn:
         ready(conn)
     n = named_by_hand(conn)
     then = dict(conn.execute("SELECT id, name FROM person").fetchall()), dict(conn.execute("SELECT id, person_id FROM face").fetchall())
-    x, own, days, photos, blank, no_x, no_own = _named(conn)
+    w = sure.World(conn)
+    own = w.own[w.hand]
     _, each = np.unique(own[own != NOBODY], return_counts=True)
-    if len(x) < ENOUGH[0] or (each >= 4).sum() < ENOUGH[1]:
+    if len(own) < ENOUGH[0] or (each >= 4).sum() < ENOUGH[1]:
         return None
-    was = state(conn)
-    if not was.get("sure") or abs(n - was["faces"]) > .02 * was["faces"]:
-        was = _limits(x, own, days, blank, no_x, no_own)
-    limits = {**was, "faces": n}
-    model = Model(x, own, no_x, no_own)
-    ids, q = _load_faces(conn, "(person_id IS NULL OR manual=0)")
-    who, sure = model.guess(_unit(q)) if ids else ([], [])
-    blank = _no_clue(conn)
-    sure = [-1 if i in blank else s for i, s in zip(ids, sure)]
-    return _save(conn, limits, then, list(map(int, ids)), [int(p) for p in who], [float(s) for s in sure], _alike_people(x, own, photos))
+    how = state(conn)
+    if how.get("version") != sure.VERSION or abs(n - how["faces"]) > .05 * how["faces"]:
+        how = sure.study(w)
+        if how is None:
+            return None
+    limits = {**how, "faces": n, "sure": sure.SURE, "keep": sure.KEEP, "maybe": sure.ASK}
+    face, who, p = sure.judge(w, how)
+    got = [int(i) for i in w.ids[face]], [int(x) for x in who], [float(x) for x in p], _alike_people(w.x[w.hand], own, w.photo[w.hand].tolist())
+    return (write or (lambda save: save()))(lambda: _save(conn, limits, then, *got))
 
 
 @_whole
@@ -203,11 +150,12 @@ def _save(conn, limits, then, ids, who, sure, alike) -> dict:
     _write(conn)
     face = {r["id"]: r for r in conn.execute("SELECT id, hash, person_id, manual, rejected, marked FROM face")}
     never = {(r["face_id"], r["person_id"]) for r in conn.execute("SELECT face_id, person_id FROM not_person")}
-    people_now = conn.execute("SELECT id, name, hidden FROM person").fetchall()
+    people_now = conn.execute("SELECT id, name, hidden, kind FROM person").fetchall()
     alive = {r["id"] for r in people_now if then[0].get(r["id"]) == r["name"]}  # an id can belong to somebody else by now
     by_hand = {r["person_id"] for r in face.values() if r["manual"] and not r["rejected"] and r["marked"] < 2}
     # hidden people stay hidden in every photo, and somebody without a face named by hand can't be recognised again
     keep = {r["id"] for r in people_now if r["hidden"] or r["id"] not in by_hand}
+    labels = {r["id"] for r in people_now if r["kind"]}  # "I don't know them": only somebody known is worth a change, otherwise it is asked about again
     taken = {(r["hash"], r["person_id"]) for r in face.values() if r["manual"] and r["person_id"] is not None}
     out = {"named": 0, "forgotten": 0, "questions": 0, "same": 0, "found": limits["found"]}
     conn.execute("DELETE FROM question")
@@ -216,8 +164,10 @@ def _save(conn, limits, then, ids, who, sure, alike) -> dict:
         if not r or r["manual"] or r["rejected"] or r["person_id"] != then[1].get(i) or r["person_id"] in keep or p != NOBODY and p not in alive:
             continue
         fits = p in alive and (i, p) not in never and (r["hash"], p) not in taken  # nobody is in a photo twice
-        stays = fits and (s >= limits["sure"] or s >= limits["maybe"] and r["person_id"] == p)
+        stays = fits and (s >= limits["sure"] or s >= limits.get("keep", limits["maybe"]) and r["person_id"] == p)
         new = p if stays else None
+        if r["person_id"] in labels and (not stays or p in labels):
+            new = r["person_id"]
         if new != r["person_id"]:  # without a group until faces are grouped the next time
             conn.execute("UPDATE face SET person_id=?, cluster=CASE WHEN ?1 IS NULL THEN -1 ELSE cluster END WHERE id=? AND manual=0", (new, i))
             out["named" if stays else "forgotten"] += 1
@@ -253,6 +203,16 @@ def questions(conn, pid=None, limit=30) -> list:
     like = {p: people.person_faces(conn, p, 3) for p in {r["person_id"] for r in rows}}
     other = _others(conn, {r["face_id"]: r["person_id"] for r in rows})
     return [{"face": r["face_id"], "person": r["person_id"], "name": r["name"], "like": like[r["person_id"]], "else": other.get(r["face_id"], [])} for r in rows]
+
+
+def guesses(conn) -> dict:
+    """{unnamed group: {"person", "name"}} for those that look like somebody with a name."""
+    ready(conn)
+    size = dict(conn.execute("SELECT cluster, COUNT(*) FROM face WHERE cluster>=0 AND person_id IS NULL AND rejected=0 GROUP BY cluster").fetchall())
+    rows = conn.execute("SELECT f.cluster, q.person_id, p.name, SUM(q.score) AS s FROM question q JOIN face f ON f.id=q.face_id JOIN person p ON p.id=q.person_id "
+                        "WHERE f.cluster>=0 AND f.person_id IS NULL AND f.rejected=0 AND p.hidden=0 AND p.kind='' AND NOT EXISTS (SELECT 1 FROM not_person n JOIN face o "
+                        "ON o.id=n.face_id WHERE n.person_id=q.person_id AND o.cluster=f.cluster AND o.person_id IS NULL) GROUP BY f.cluster, q.person_id ORDER BY s").fetchall()
+    return {r["cluster"]: {"person": r["person_id"], "name": r["name"]} for r in rows if r["s"] >= size[r["cluster"]] / 3}
 
 
 def around(conn, photos) -> dict:

@@ -30,3 +30,4 @@
 .strip .one { padding: 0; border-radius: 50%; } .strip .one:hover .round { scale: 1.06; }
 .lookat .stage { display: grid; grid-template-columns: 40px 1fr 40px; align-items: center; gap: 8px; } .lookat .big { grid-column: 2; display: grid; place-items: center; min-height: min(46vh, 420px); } .lookat .stage .ico:first-child { grid-column: 1; grid-row: 1; } .lookat .stage .ico:last-child { grid-column: 3; grid-row: 1; } .lookat .big .whole { max-width: 100%; max-height: min(54vh, 560px); } .lookat .big .round { width: 180px; } .lookat > p { text-align: center; margin: 10px 0 14px; }
 @media (prefers-reduced-motion: reduce) { .peek { animation: none; } }
+.group .line { flex-wrap: wrap; } .group .line .field { flex: 1 1 120px; } .line .guess { order: -1; flex: 1 0 100%; white-space: normal; }  /* who it looks like, above the name */

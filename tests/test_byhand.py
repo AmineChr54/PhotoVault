@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from photovault.ai import byhand, learn, moved, paths, people, sides, store
+from photovault.ai import byhand, learn, moved, paths, people, sides, store, sure
 from photovault.core import scanner
 
 from .test_ai import run_index, sandbox  # noqa: F401
@@ -144,7 +144,7 @@ def test_it_is_never_compared_with_anything(conn):  # noqa: F811
     assert people.recluster(conn) == 1 and groups(conn)[loose] in (None, -1)
     assert people.assign_known(conn) == 0  # Ada is only known from the mark
     assert people.this_is(conn, mark, "Ada")["more"] == 0
-    assert not len(learn._named(conn)[0]) and learn.named_by_hand(conn) == 0
+    assert not sure.World(conn).hand.any() and learn.named_by_hand(conn) == 0
     assert sides.waiting(conn) == [] and learn._others(conn, {loose: None}) == {}
     conn.execute("UPDATE face SET side=NULL WHERE id=?", (mark,))
     Image.new("RGB", (90, 90)).save(paths.FACE_CROPS / f"{mark}.jpg")

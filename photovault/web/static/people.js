@@ -193,22 +193,25 @@ draw.people = async id => {
     const box = h("form", { class: "group" }), input = h("input", { class: "field", placeholder: "Name", title: "Nicknames after a comma: Samuel, Sam", "aria-label": `Name for this group of ${g.size} faces`, list: "names", autocomplete: "off" });
     const done = (text, r) => { const next = box.nextElementSibling?.querySelector("input"); box.remove(); next?.focus({ preventScroll: true }); saved(text, r); if (!main.querySelector(".group")) again(); }, open = from => menu(from, groupChoices(g, done));
     const all = h("div", { class: "strip" }, ...g.faces.slice(0, 4).map((f, i) => peek(h("button", { type: "button", class: "one", "aria-label": `See the whole photo, face ${i + 1} of ${g.size}`, onclick: () => lookAt(g, f, done) }, facePic(f)), f)));
-    box.append(all, h("div", { class: "line" }, input, h("button", { class: "btn" }, "Save"), h("button", { type: "button", class: "btn", "aria-haspopup": "menu", onclick: e => open(e.currentTarget) }, "Other")));
+    box.append(all, h("div", { class: "line" }, input, h("button", { class: "btn" }, "Save"), h("button", { type: "button", class: "btn", "aria-haspopup": "menu", onclick: e => open(e.currentTarget) }, "Other"),
+      g.guess && h("button", { type: "button", class: "main-btn guess", onclick: () => { input.value = g.guess.name; box.requestSubmit(); } }, `This is ${g.guess.name}`)));
     all.oncontextmenu = rightClick(open);
     box.onsubmit = act(async e => { e.preventDefault(); const r = await api("name_group", { cluster: g.cluster, name: input.value.trim() }); done(`${r.name}: ${count(r.faces, "face", "faces")} saved`, r); });
     return box;
   };
   d.people = d.people.filter(p => p.photos);  // without photos: only in the tree
   const missing = d.photos - d.scanned, lost = d.people.filter(lostName), known = d.people.filter(p => !lostName(p)), cards = (list, more) => h("div", { class: "people" }, ...list.map(p => personCard({ ...p, ...more })));
-  if (d.behind >= 20) api("learn", {}).then(r => { if (r.busy || r.little || view !== home) return; toast(learned(r)); if (!/INPUT/.test(document.activeElement?.tagName) && !dialog.open && !$(".menu")) again(); }).catch(() => {});
+  if (d.behind >= 20) api("learn", {}).then(r => { if (r.busy || r.little || view !== home) return; saved(learned(r), r); if (!/INPUT/.test(document.activeElement?.tagName) && !dialog.open && !$(".menu")) again(); }).catch(() => {});
   redrawn(h("div", { class: "page" }, names, doors(d.top),
     d.questions || d.same ? h("div", { class: "teach" }, h("div", {}, h("b", {}, "Help me recognise people"), h("p", {}, [d.questions && `${count(d.questions, "face looks", "faces look")} like somebody you know`, d.same && `${count(d.same, "pair", "pairs")} may be the same person`].filter(Boolean).join(", ") + ". Yes or no is enough, and I learn from every answer.")), h("button", { class: "main-btn", onclick: () => go("ask") }, "Answer")) : null,
     known.length ? cards(known) : null, petsRow(),
     d.groups.length ? h("h2", {}, "Who is this?") : null, d.groups.length ? h("div", { class: "groups" }, ...d.groups.map(group)) : null,
     d.all_groups > d.groups.length ? h("p", {}, h("button", { class: "btn", onclick: act(async () => { view.groups = (view.groups || 24) + 48; await again(); }) }, `Show more (${num(d.all_groups - d.groups.length)} left)`)) : null,
-    !d.groups.length && h("p", { class: "dim" }, !d.faces ? "No faces found yet. The face scan has to run first." : d.people.length ? "Every larger group has a name." : `${count(d.faces, "face", "faces")} found. They still have to be sorted into groups.`),
-    d.sides ? h("div", { class: "teach sides" }, h("div", {}, h("b", {}, "Faces from the side"), h("p", {}, `${count(d.sides, "face", "faces")} I can't recognise by the face alone. You see each one in its whole photo${d.sides > 40 ? ", 40 at a time, the clearest first" : ""}.`)), h("button", { class: "main-btn", onclick: () => go("ask", "side") }, "Who is this?")) : null,
+    !d.groups.length && !d.rest.length && h("p", { class: "dim" }, !d.faces ? "No faces found yet. The face scan has to run first." : d.people.length ? "Every larger group has a name." : `${count(d.faces, "face", "faces")} found. They still have to be sorted into groups.`),
+    d.sides && !d.learned ? h("div", { class: "teach sides" }, h("div", {}, h("b", {}, "Faces from the side"), h("p", {}, `${count(d.sides, "face", "faces")} I can't recognise by the face alone. You see each one in its whole photo${d.sides > 40 ? ", 40 at a time, the clearest first" : ""}.`)), h("button", { class: "main-btn", onclick: () => go("ask", "side") }, "Who is this?")) : null,
     missing > 50 && d.faces ? h("p", { class: "dim" }, `${count(missing, "photo is", "photos are")} not scanned for faces yet.`) : null,
+    d.rest.length || d.learned && d.sides ? fold("rest", `${count(d.rest.reduce((n, g) => n + g.size, 0) + (d.learned ? d.sides : 0), "face looks", "faces look")} like nobody you named`, h("p", { class: "dim" }, "You don't have to do anything here."),
+      h("div", { class: "groups" }, ...d.rest.map(group)), d.learned && d.sides ? h("p", {}, h("button", { class: "btn", onclick: () => go("ask", "side") }, `See the ${count(d.sides, "face", "faces")} from the side`)) : null) : null,
     d.later.length ? fold("later", `${count(d.later.length, "group", "groups")} for later`, h("div", { class: "groups" }, ...d.later.map(g => group({ ...g, later: true })))) : null,
     lost.length ? fold("lost", `${count(lost.length, "person", "people")} whose name you forgot`, cards(lost)) : null,
     ...[["stranger", n => `${count(n, "person", "people")} you don't know`], ["nobody", n => `${count(n, "group", "groups")} without a real person`], ["unclear", n => `${count(n, "group", "groups")} where you can't tell`]].map(([kind, text]) => d[kind].length ? fold(kind, text(d[kind].length), cards(d[kind], { kind })) : null),

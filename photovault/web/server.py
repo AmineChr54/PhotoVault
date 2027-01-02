@@ -484,9 +484,14 @@ class App:
         def card(p):
             return {**p, "face": next(iter(people.person_faces(c, p["id"], 1)), None)}
         total = self.conn.execute("SELECT COUNT(*) FROM files WHERE kind='image'").fetchone()[0]
+        # Once it has learned who is who, only groups that look like somebody with a name are asked about, and large ones
+        guess, learned = learn.guesses(c), "version" in learn.state(c)
+        groups = [{**g, "guess": guess.get(g["cluster"])} for g in people.clusters(c, limit=2000, min_size=4, later=False)]
+        ask = sorted((g for g in groups if not learned or g["guess"] or g["size"] >= 20), key=lambda g: not g["guess"])
+        rest = [g for g in groups if g not in ask]
         return {"people": [{**card(p), "also": people.also_called(c, p["id"])} for p in people.persons(c)], "hidden": [card(p) for p in people.persons(c, hidden=True)],
                 **{k: [card(p) for p in people.persons(c, kind=k)] for k in people.LABELS},
-                "groups": people.clusters(c, limit=show, min_size=4, later=False), "all_groups": people.count_clusters(c, 4, later=False), "photos": total,
+                "groups": ask[:show], "all_groups": len(ask), "rest": rest[:200], "learned": learned, "photos": total,
                 "later": people.clusters(c, limit=200, min_size=4, later=True), "top": None if show == 1 else circles.top(c),  # 1: only the names are needed
                 "scanned": c.execute("SELECT COUNT(*) FROM seen").fetchone()[0],
                 "questions": learn.count(c), "same": len(learn.same(c, 50)), "found": learn.state(c).get("found"),
@@ -517,7 +522,14 @@ class App:
         if not self.learning.acquire(blocking=False):
             return {"busy": True}
         try:
-            return learn.learn(self.ai) or {"little": True}
+            undo = []
+
+            def keep(save):
+                out, n = self.said.run(self.ai, save)
+                undo.append(n)
+                return out
+            r = learn.learn(self.ai, keep)
+            return {**r, "undo": undo[0]} if r else {"little": True}
         finally:
             self.learning.release()
 
