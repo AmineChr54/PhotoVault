@@ -47,6 +47,7 @@ STATES = {
     "silent": "The phone stopped answering",
 }
 GONE, FULL = "disconnected", "full"
+FROM_PC = "From this PC"  # folder in STORE for originals that did not come from a phone or Google
 WAIT = 1800.0  # seconds to wait for a phone that dropped off in the middle
 NO_DRIVE = "no drive took the original, and this PC has only a lighter copy"
 
@@ -488,7 +489,7 @@ def _place(src, store, rel, row, cancel, tick) -> str:
         os.utime(tmp, (row["mtime"], row["mtime"]))
         _flush(tmp)
         if _read(tmp, cancel)[0] != row["sha256"]:
-            raise _Skip("what was written is not the same as on the phone")
+            raise _Skip("what was written is not the same as the original")
         _patient(os.rename, tmp, dst)  # refuses if there is a file by now
     finally:
         with contextlib.suppress(OSError):  # the drive may be gone; the next copy uses the same name
@@ -1102,25 +1103,78 @@ def run_on(conn, settings, phone, ids=None, partly=False, progress=_noop, cancel
     return all_
 
 
-def _sources(conn, settings, volumes, row, goal) -> list:
-    """Files that could have the original in full, the library first."""
+def _wanted(conn, settings) -> list:
+    """What every chosen drive should have in full, each content once: imported files, files that were here already in another way,
+    and everything of which the library only has a lighter copy. Without what is in the sorted library in full: that gets to the
+    drives as it is (core/backup.py). Imported files go there at once, so that lighter copies can be made."""
+    out = {}
+    for r in conn.execute("""SELECT MIN(state) AS state, model, path, size, mtime, hash, sha256 FROM phone_files
+                             WHERE state IN ('done', 'known') AND hash IS NOT NULL GROUP BY size, hash ORDER BY mtime, id""").fetchall():
+        if r["state"] == "done" or not _sorted_in_full(conn, settings, r["size"], r["hash"]):
+            out[r["size"], r["hash"]] = {**dict(r), "name": r["path"].rpartition("/")[2]}
+    for r in conn.execute(f"""SELECT l.orig_size AS size, l.orig_mtime AS mtime, l.orig_hash AS hash, files.path AS path,
+                              (SELECT sha256 FROM checksums c WHERE c.hash=l.orig_hash AND c.size=l.orig_size) AS sha256
+                              FROM lightened l JOIN files ON files.size=l.size AND {marks.KEY}=l.key
+                              GROUP BY l.orig_size, l.orig_hash ORDER BY l.orig_mtime, l.id""").fetchall():
+        if (r["size"], r["hash"]) not in out and _in_library(conn, r["size"], r["hash"]) and \
+                not _sorted_in_full(conn, settings, r["size"], r["hash"]):
+            root = settings.organized_root
+            rel = os.path.relpath(r["path"], root) if originals.inside(r["path"], [root]) else os.path.basename(r["path"])
+            out[r["size"], r["hash"]] = {**dict(r), "model": FROM_PC, "path": rel.replace(os.sep, "/"), "name": os.path.basename(rel)}
+    return list(out.values())
+
+
+def _sorted_in_full(conn, settings, size, h) -> bool:
+    return any((st := stat_of(r[0])) and st.st_size == size and originals.inside(r[0], [settings.organized_root])
+               for r in conn.execute("SELECT path FROM files WHERE size=? AND hash=?", (size, h)).fetchall())
+
+
+def _sources(conn, row) -> list:
+    """Files that could have the original in full, the library first. Each is checked before it counts."""
     out = [r["path"] for r in conn.execute("SELECT path FROM files WHERE size=? AND (hash=? OR hash IS NULL) ORDER BY hash IS NULL",
                                            (row["size"], row["hash"]))]
-    out += [r["path"] for r in conn.execute("SELECT volume, path FROM originals WHERE size=? AND hash=? AND volume<>?",
-                                            (row["size"], row["hash"], goal["volume"])) if volumes.get(r["volume"])]
+    out += [r["path"] for r in conn.execute("SELECT path FROM originals WHERE size=? AND hash=?", (row["size"], row["hash"]))]
     return [p for p in out if (st := stat_of(p)) and st.st_size == row["size"]]
 
 
+def _bring(conn, settings, goal, row, sources, skip, cancel, tick) -> str:
+    """Put this original on this drive. An empty string if it is there now, otherwise why not."""
+    why, stop = "", goal["problem"]
+    for src in sources:
+        if stop == GONE:
+            return GONE
+        goal["problem"] = ""
+        try:
+            if not row["sha256"]:  # until now only the hash of the index is known
+                sha, h = _learn(conn, src, row["size"], cancel)
+                if h != row["hash"]:
+                    raise _Skip("the other copy is not the same any more")
+                row["sha256"] = sha
+            if _to_drive(conn, settings, goal, row, src, cancel, tick, skip):
+                goal["problem"] = stop
+                return ""
+            why = goal["problem"]
+            stop = why if why in (GONE, FULL) else stop
+        except InterruptedError:
+            raise
+        except (_Skip, OSError) as e:
+            why = str(e)
+    goal["problem"] = stop
+    return why
+
+
 def catch_up(conn, settings, progress=_noop, cancel=None) -> dict:
-    """Bring originals of imported files to every connected drive that does not have them: from the library, if it has the file in
-    full, or from another connected drive. The library is not changed; core/lighten.py can make its files lighter afterwards.
-    Returns {"status", "files", "bytes", "drives": as in run(), "nowhere": files of which no full copy can be reached now,
-    "needed": those of them the library still has as a lighter copy}."""
+    """Bring originals to every connected drive that does not have them, see _wanted(): from the library, if it has the file in
+    full, or from any connected drive. They go into the folder STORE of that drive. The library is not changed; core/lighten.py can
+    make its files lighter afterwards.
+    Returns {"status", "files", "bytes", "drives": as in run(), each with its "volume", "folder" and "missing": [(name, why)] of what
+    is not there in full now, "nowhere": files of which no full copy can be reached now, "needed": those of them the library still
+    has as a lighter copy}. What is neither in the library nor known on one of the chosen drives is not missed by anybody."""
     lighten._ready(conn)
     volumes = _volumes(conn)
-    goals = _goals(settings, volumes)
+    goals = [{**g, "missing": []} for g in _goals(settings, volumes)]
     out = {"status": "ok", "files": 0, "bytes": 0, "drives": [], "nowhere": 0, "needed": 0}
-    todo = []
+    todo, chosen = [], {t["volume"] for t in settings.phone_targets}
     mirrors, archives = backup.places(settings, _folders(settings, volumes))
     in_mirror, in_archive = originals.within(mirrors), originals.within(archives)
 
@@ -1130,8 +1184,9 @@ def catch_up(conn, settings, progress=_noop, cancel=None) -> dict:
         return bool(st) and st.st_size == row["size"] and not in_archive(path) and \
             (not in_mirror(path) or bool(_in_library(conn, row["size"], row["hash"])))
     try:
+        wanted = _wanted(conn, settings) if goals else []
         for g in goals:
-            for row in conn.execute("SELECT * FROM phone_files WHERE state='done' GROUP BY size, hash ORDER BY mtime, id").fetchall():
+            for row in wanted:
                 _check(cancel)
                 have = conn.execute("SELECT path FROM originals WHERE volume=? AND size=? AND hash=?",
                                     (g["volume"], row["size"], row["hash"])).fetchall()
@@ -1141,26 +1196,30 @@ def catch_up(conn, settings, progress=_noop, cancel=None) -> dict:
         for i, (g, row) in enumerate(todo, 1):
             _check(cancel)
             meter.show(f"Bringing originals to the drives {i:,}/{len(todo):,}")
-            sources = _sources(conn, settings, volumes, row, g)
-            if not sources:
-                lost.add(row["id"])
-                if _in_library(conn, row["size"], row["hash"]):
-                    needed.add(row["id"])
-            skip = archives if _in_library(conn, row["size"], row["hash"]) else [*archives, *mirrors]
-            for src in sources:
-                before = g["problem"]
-                if _to_drive(conn, settings, g, row, src, cancel, meter.add, skip):
-                    g["problem"] = before if before in (GONE, FULL) else ""
+            light, sources = _in_library(conn, row["size"], row["hash"]), _sources(conn, row)
+            if sources:
+                why = _bring(conn, settings, g, row, sources, archives if light else [*archives, *mirrors], cancel, meter.add)
+                if not why:
                     out["files"] += 1
                     out["bytes"] += row["size"]
-                    break
+            else:
+                lost.add((row["size"], row["hash"]))
+                if light:
+                    needed.add((row["size"], row["hash"]))
+                away = {r[0] for r in conn.execute("SELECT volume FROM originals WHERE size=? AND hash=?",
+                                                   (row["size"], row["hash"]))} - set(volumes)
+                why = "the drive that has it is not connected" if away and light or away & chosen else \
+                    "it was not found on any connected drive" if light else ""
+            if why:
+                g["missing"].append((row["name"], why))
         out["nowhere"], out["needed"] = len(lost), len(needed)
     except InterruptedError:
         out["status"] = "cancelled"
     finally:
-        out["drives"] = [{k: g[k] for k in ("name", "path", "files", "bytes", "problem")} for g in goals]
+        out["drives"] = [{**{k: g[k] for k in ("name", "path", "files", "bytes", "volume", "folder", "missing")},
+                          "problem": g["problem"] or next((why for _, why in g["missing"]), "")} for g in goals]
         if out["files"]:
-            db.new_op(conn, "import", f"{out['files']:,} originals from the phone brought to external drives", False)
+            db.new_op(conn, "import", f"{out['files']:,} originals brought to external drives", False)
         conn.commit()
     return out
 

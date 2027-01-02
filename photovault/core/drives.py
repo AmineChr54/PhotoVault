@@ -1,7 +1,7 @@
 """One backup for every drive chosen for the originals (settings.phone_targets).
 
 Each of them gets three things into its folder:
-    1. the originals of everything that came from the phone or Google and is missing there (phone.catch_up)
+    1. the originals it does not have: of what came from the phone or Google, and of every lighter copy (phone.catch_up)
     2. a copy of the sorted library, just like on this PC (core/backup.py with its mirror and archive)
     3. what the user told the app: the index, the settings and the names of people
 Drives are found by their volume, not by their letter. What goes wrong with one never stops the other, and only a drive that got
@@ -44,8 +44,8 @@ def _problem(settings, t) -> str:
     if originals.inside(mirror, [store := os.path.join(t["path"], originals.STORE)]) or originals.inside(store, [mirror]):
         return f"The sorted library has the same name as the folder with the originals, {originals.STORE}. Rename one of them"
     problem = backup.layout_problem(view)
-    if not problem and not os.path.isdir(os.path.join(t["path"], backup.DB_DIR)) and os.path.isdir(mirror) and os.listdir(mirror):
-        # never a backup of this app: somebody's files, and a mirror would move them to the archive
+    if not problem and os.path.isdir(mirror) and os.listdir(mirror) and not backup.is_ours(mirror):
+        # somebody's files, and a mirror would move them to the archive
         problem = f"There already is a folder {mirror} with other files. Rename it first"
     return problem
 
@@ -77,7 +77,7 @@ def _left_out(conn, settings) -> list:
 
 def _one(conn, settings, t, progress, cancel, yes, data) -> dict:
     """Mirror and data of one drive. {"status", "message", numbers as in backup.run(), "files": errors with single files}"""
-    out = {"name": _name(t), "path": t["path"], "status": "failed", "message": "", "files": [], "ask": "", "yes": None, **DEFAULT}
+    out = {"name": _name(t), "path": t["path"], "status": "failed", "message": "", "files": [], "ask": "", "yes": None, "notices": [], **DEFAULT}
 
     def failed(why, status="failed"):
         out.update(status=status, message=why)
@@ -89,7 +89,6 @@ def _one(conn, settings, t, progress, cancel, yes, data) -> dict:
         return failed(AWAY, "away")
     view, new = backup.on_drive(settings, t["path"]), not db.get_meta(conn, "backup_data:" + _key(t))
     try:
-        os.makedirs(os.path.join(t["path"], backup.DB_DIR), exist_ok=True)  # from now on the mirror is ours, see _problem()
         r = backup.run(conn, view, lambda i, n, text="": progress(i, n, f"{out['name']}: {text}"), cancel, yes, part=True)
         out.update({k: r[k] for k in DEFAULT}, files=r["error_list"])
         if r.get("ask"):
@@ -112,12 +111,24 @@ def _one(conn, settings, t, progress, cancel, yes, data) -> dict:
         return failed("It was disconnected in the middle. Connect it and back up again")
     try:  # names and dates are small and can't be made again, so they also go there if something above did not work
         progress(0, 0, f"{out['name']}: Saving names, faces and dates")
-        backup.save_data(conn, t["path"], data, new)
+        out["notices"] = backup.save_data(conn, t["path"], data, new)
         db.set_meta(conn, "backup_data:" + _key(t), time.time())
     except OSError as e:
         failed(" ".join(x for x in (out["message"] and out["message"] + ".", f"Names, faces and dates were not saved: {e}") if x))
     conn.commit()
     return out
+
+
+def _not_all(missing) -> str:
+    """Why a drive is not complete although its mirror is. missing: see phone.catch_up(), None if the drive was not there then."""
+    if missing is None:
+        return "It was not connected the whole time, so originals may be missing. Back up again"
+    if not missing:
+        return ""
+    name, why = missing[0]
+    why = {phone.GONE: "it was disconnected in the middle", phone.FULL: "the drive is full"}.get(why, why)
+    return f"The original of {name} is not there: {why}" if len(missing) == 1 else \
+        f"{len(missing):,} originals are not there, for example {name}: {why}"
 
 
 def run(conn, settings, progress=_noop, cancel=None, yes=None, data=()) -> dict:
@@ -135,18 +146,18 @@ def run(conn, settings, progress=_noop, cancel=None, yes=None, data=()) -> dict:
     if not any(t["state"] == "ready" for t in goals):
         raise RuntimeError("Nothing was backed up. " + ". ".join(f"{_name(t)}: {_problem(settings, t)}" for t in goals))
     later = phone.catch_up(conn, settings, progress, cancel)
-    late = {g["path"]: "disconnected in the middle" if g["problem"] == phone.GONE else "the drive is full" if g["problem"] == phone.FULL
-            else g["problem"] for g in later["drives"] if g["problem"]}
+    got = {_key(g): g["missing"] for g in later["drives"]}
     drives = []
     for t in goals:
         if later["status"] == "cancelled" or cancel is not None and cancel.is_set():
-            drives.append({"name": _name(t), "path": t["path"], "status": "cancelled", "files": [], "ask": "", "yes": None,
+            drives.append({"name": _name(t), "path": t["path"], "status": "cancelled", "files": [], "ask": "", "yes": None, "notices": [],
                            "message": "Stopped. The next backup goes on from there", **DEFAULT})
             continue
         mine = (yes or {}).get(_key(t)) if isinstance((yes or {}).get(_key(t)), dict) else None
         d = _one(conn, settings, t, progress, cancel, mine, data)
-        if d["status"] == "ok" and t["path"] in late:
-            d.update(status="failed", message=f"Not all originals got there: {late[t['path']]}")
+        if d["status"] in ("ok", "failed", "ask") and (why := _not_all(got.get(_key(t)))):
+            d.update(status="failed" if d["status"] == "ok" else d["status"], message=". ".join(x for x in (d["message"], why) if x))
+            d["files"] += [f"{name}: the original is not there, {x}" for name, x in got.get(_key(t)) or ()]
         if d["status"] == "ok":
             db.set_meta(conn, "last_backup:" + _key(t), time.time())
         d["key"] = _key(t)
@@ -154,7 +165,7 @@ def run(conn, settings, progress=_noop, cancel=None, yes=None, data=()) -> dict:
     lost = later["needed"]
     problems = [f"{d['name']}: {d['message']}" for d in drives if d["status"] != "ok"]
     if lost:
-        problems.append(f"The originals of {lost:,} photos were not found on any connected drive")
+        problems.append(f"The originals of {lost:,} {'photo' if lost == 1 else 'photos'} were not found on any connected drive")
     ask = [d for d in drives if d["ask"]]
     last = [db.get_meta(conn, "last_backup:" + _key(t)) for t in goals]
     if all(last):  # the reminder goes by the drive that waits longest
@@ -162,7 +173,7 @@ def run(conn, settings, progress=_noop, cancel=None, yes=None, data=()) -> dict:
     conn.commit()
     status = "is waiting for your answer" if ask else "cancelled" if any(d["status"] == "cancelled" for d in drives) else \
         "incomplete" if problems else "ok"
-    notices = _left_out(conn, settings)
+    notices = _left_out(conn, settings) + [f"{d['name']}: {x}" for d in drives for x in d["notices"]]
     return {**{k: sum(d[k] for d in drives) for k in DEFAULT}, "errors": sum(d["errors"] for d in drives) + len(problems),
             "status": status, "drives": drives, "originals": later["files"],
             "error_list": (problems + [f"{d['name']}: {x}" for d in drives for x in d["files"]])[:200], "notices": notices,

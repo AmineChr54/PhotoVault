@@ -54,7 +54,9 @@ source:
 ## Backup
 If you chose drives for the originals (Care > Phone), there is nothing to set up: **Back up now** in Care brings the originals, a copy of
 your sorted folders (`Photos`) and all names, faces and dates (`_PhotoVault_Database`) to each of these drives. Care shows every drive with
-its last backup. The rest of this part is for a backup to one folder without such drives; what it says about the archive counts for both.
+its last backup. A drive only counts as backed up when all originals are on it; those that came neither from the phone nor from Google are in
+`Phone\From this PC`. If the drive already has a folder `Photos` that the app did not make, it is left alone and you are asked to rename it.
+The rest of this part is for a backup to one folder without such drives; what it says about the archive counts for both.
 
 Choose *What to back up* (**Add folder...**, **Remove selected**) and *Backup to:* (**Browse...**). The status line
 shows whether the disk is connected. **Preview** shows what would change and any problems. **Back up now** mirrors the library to the
