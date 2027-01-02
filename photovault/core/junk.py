@@ -94,6 +94,7 @@ def shared(rel) -> bool:
 
 
 OWN = 20  # so many pictures from one source are the user's own, and not single finds from the web
+KNOWN = ("me", "known")  # somebody with a name is in it
 
 
 @functools.lru_cache(1 << 17)  # asked for the whole library each time Life opens
@@ -110,13 +111,13 @@ def no_memories(conn, faces) -> tuple:
 
     Screenshots and wallpapers always count. A picture saved from the web often has the date, and even the camera, of a
     stranger's photo. That can only be told for the time before the user had a camera: later it may be from a friend.
-    faces: {path: "known", "some" or "none"}. A path that is missing was not searched for faces yet."""
+    faces: {path: "me", "known", "some" or "none"}. A path that is missing was not searched for faces yet."""
     rows = [r for r in conn.execute(f"""SELECT id, path, root, rel, camera, date_taken, date_src, {LOOKED_AFTER} AS kept FROM files
                                         WHERE kind='image' AND date_taken IS NOT NULL AND date_src<>'mtime'""")]
     shots = {}
     for r in rows:
         if r["camera"]:  # one photo of somebody the user knows is enough
-            shots[r["camera"]] = shots.get(r["camera"], 0) + (OWN if faces.get(r["path"]) == "known" else 1)
+            shots[r["camera"]] = shots.get(r["camera"], 0) + (OWN if faces.get(r["path"]) in KNOWN else 1)
     own = {c for c, n in shots.items() if n >= OWN}
     first = min((r["date_taken"][:10] for r in rows if r["camera"] in own and r["date_src"] == "exif"), default=None)
     early = {r["id"] for r in rows if first and r["date_taken"][:10] < first}
@@ -128,7 +129,7 @@ def no_memories(conn, faces) -> tuple:
             continue
         face, place = faces.get(r["path"]), _place(r["root"], r["rel"])
         sent = not r["camera"] and shared(r["rel"])
-        if face == "known" or r["camera"] in own or sent and face != "none":
+        if face in KNOWN or r["camera"] in own or sent and face != "none":
             continue
         found = r["id"] in early and not sent and r["date_src"] != "filename" and \
             (face == "none" and (r["camera"] or not scans) or not r["camera"] and r["date_src"] == "exif" and not scans)

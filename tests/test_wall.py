@@ -12,7 +12,7 @@ from urllib.parse import quote
 
 import pytest
 
-from photovault.ai import childhood, store
+from photovault.ai import childhood, family, store
 from photovault.ai import wall as taste
 from photovault.core import bestshot, db, marks, originals, periods, places, wall
 from photovault.web.search import Vectors
@@ -532,3 +532,156 @@ def test_two_different_photos_with_one_key_are_not_left_out_together(lib, tmp_pa
     with pytest.raises(ValueError):
         wall.leave_out(conn, 1)
     assert conn.execute("SELECT COUNT(*) FROM not_on_wall").fetchone()[0] == 0
+
+
+# ---------- the childhood of the user: they should be in it, and not their brothers and friends
+def _kid(add, **counts):
+    """Photos on different days: {"me": ids, "known": ids, "some": ids, "none": ids}, and the faces for a pool."""
+    ids, n = {}, 0
+    for who in ("me", "known", "some", "none"):
+        ids[who] = [add(day(n := n + 1)) for _ in range(counts.get(who, 0))]
+    return ids, {f"L:\\{i}.jpg": who for who, those in ids.items() for i in those}
+
+
+def _kid_walls(conn, pool, times=40, own=lambda p: True, **kw):
+    """[cover, the others on the wall, spare] each time."""
+    return [(p["cover"], p["pics"], p["spare"]) for p in (periods.listing(conn, pool=pool, own=own, **kw)[0] for _ in range(times))]
+
+
+@pytest.mark.parametrize("n, wall_, spare", [(50, 7, 3), (10, 7, 3), (8, 7, 1), (5, 5, 0), (4, 4, 0)])
+def test_enough_photos_of_the_user_and_nobody_else_comes_in(lib, n, wall_, spare):
+    conn, add = lib
+    ids, faces = _kid(add, me=n, known=12, some=12, none=12)
+    periods.save(conn, "Little kid", "2022-05-01", "2022-12-31")
+    pool = periods.pool(conn, faces=faces)
+    for cover, pics, more in _kid_walls(conn, pool):
+        assert {cover, *pics, *more} <= set(ids["me"]) and (1 + len(pics), len(more)) == (wall_, spare)
+    first = periods.listing(conn, pool=pool, own=lambda p: True)[0]
+    assert first["count"] == n + 36  # all of them still are in the chapter
+    for cover, pics, more in _kid_walls(conn, pool, avoid=[first["cover"], *first["pics"]]):  # "Show other pictures"
+        assert {cover, *pics, *more} <= set(ids["me"])
+
+
+def test_others_fill_up_in_order_if_there_are_few_of_the_user(lib):
+    conn, add = lib
+    ids, faces = _kid(add, me=3, known=12, some=2, none=3)
+    periods.save(conn, "Little kid", "2022-05-01", "2022-12-31")
+    for cover, pics, more in _kid_walls(conn, periods.pool(conn, faces=faces)):
+        assert cover in ids["me"] and {cover, *pics[:2]} == set(ids["me"]) and set(pics[2:4]) == set(ids["some"])
+        assert set(pics[4:]) | set(more[:1]) == set(ids["none"]) and len(more) == 3 and set(more[1:]) <= set(ids["known"])
+
+
+def test_a_childhood_without_any_photo_of_the_user(lib):
+    conn, add = lib
+    ids, faces = _kid(add, known=12, some=3, none=3)
+    add("2023-02-01 10:00:00")  # a later one, so that it is known what they look like
+    faces["L:\\19.jpg"] = "me"
+    periods.save(conn, "Little kid", "2022-05-01", "2022-12-31")
+    for cover, pics, more in _kid_walls(conn, periods.pool(conn, faces=faces)):
+        assert cover in ids["some"] and {cover, *pics[:5]} == {*ids["some"], *ids["none"]} and {*pics[5:], *more} <= set(ids["known"]) and len(more) == 3
+
+
+def test_a_name_does_not_make_the_brothers_better_than_the_others(lib):
+    """Old prints without camera data, and the AI has no opinion: only a name would lift them over the limit."""
+    conn, add = lib
+    mine, known, some = ([add(day(n + k), camera=None) for n in range(0, 24, 3)] for k in range(3))
+    path = "L:\\{}.jpg".format
+    faces = {path(i): w for w, those in (("me", mine[:3]), ("known", known), ("some", some)) for i in those}
+    periods.save(conn, "Little kid", "2022-05-01", "2022-12-31")
+    got = {i for cover, pics, _ in _kid_walls(conn, periods.pool(conn, faces=faces)) for i in (cover, *pics)}
+    assert got >= set(mine[:3]) and not got & set(known)
+
+
+def test_bad_pictures_do_not_fill_up_but_those_of_the_user_all_count(lib):
+    conn, add = lib
+    mine, dull = [add(day(n), tile=.5) for n in range(3)], [add(day(n), tile=.03) for n in range(5, 15)]
+    faces = {f"L:\\{i}.jpg": "me" for i in mine}
+    periods.save(conn, "Little kid", "2022-05-01", "2022-12-31")
+    assert {(frozenset((c, *pics)), *more) for c, pics, more in _kid_walls(conn, periods.pool(conn, faces=faces))} == {(frozenset(mine),)}
+    faces |= {f"L:\\{i}.jpg": "me" for i in dull[:4]}
+    assert all({c, *pics} == {*mine, *dull[:4]} for c, pics, _ in _kid_walls(conn, periods.pool(conn, faces=faces)))
+
+
+def test_prints_of_which_only_the_day_is_known_are_not_one_moment(lib):
+    conn, add = lib
+    mine = [add("2022-07-15 00:00:00", camera=None) for _ in range(8)]  # "2022-07-15 (1).jpg" and so on
+    other = [add(day(n)) for n in range(20)]
+    faces = {f"L:\\{i}.jpg": "me" if i in mine else "known" for i in mine + other}
+    periods.save(conn, "Little kid", "2022-05-01", "2022-12-31")
+    pool = periods.pool(conn, faces=faces)
+    assert all({c, *pics, *more} == set(mine) for c, pics, more in _kid_walls(conn, pool))
+    assert all(len({c, *pics} & set(mine)) <= 1 for c, pics, _ in _kid_walls(conn, pool, own=None))  # other times as before
+    burst = [add(f"2023-02-01 10:0{n}:00") for n in range(4)]
+    periods.save(conn, "Little kid", "2023-01-01", "2023-12-31", period_id=1)
+    pool = periods.pool(conn, faces=faces | {f"L:\\{i}.jpg": "me" for i in burst})
+    assert all(c in burst and pics == [] for c, pics, _ in _kid_walls(conn, pool))  # with a real time they still are
+
+
+def test_a_fixed_cover_stays_also_without_the_user(lib):
+    conn, add = lib
+    ids, faces = _kid(add, me=10, known=5)
+    pid = periods.save(conn, "Little kid", "2022-05-01", "2022-12-31")
+    periods.set_cover(conn, pid, ids["known"][0])
+    for cover, pics, more in _kid_walls(conn, periods.pool(conn, faces=faces)):
+        assert cover == ids["known"][0] and {*pics, *more} <= set(ids["me"]) and len(pics) == 6
+
+
+def test_without_a_me_childhood_is_like_any_other_time(lib):
+    conn, add = lib
+    ids, faces = _kid(add, known=10, some=10, none=10)
+    periods.save(conn, "Little kid", "2022-05-01", "2022-12-31")
+    pool = periods.pool(conn, faces=faces)
+    for seed in range(20):
+        random.seed(seed)
+        strict = _kid_walls(conn, pool, 1)
+        random.seed(seed)
+        assert strict == _kid_walls(conn, pool, 1, own=None)
+
+
+def test_elsewhere_photos_of_the_user_only_come_up_more_often(lib):
+    conn, add = lib
+    ids, faces = _kid(add, me=20, known=20, none=20)
+    periods.save(conn, "University", "2022-05-01", "2022-12-31")
+    pool, n = periods.pool(conn, faces=faces), collections.Counter()
+    for cover, pics, _ in _kid_walls(conn, pool, 300, own=lambda p: False):
+        n.update(faces[f"L:\\{i}.jpg"] for i in (cover, *pics))
+    assert n["me"] > 1.2 * n["known"] > 0 and n["none"] > 300
+    a, b = ids["me"][0], ids["known"][0]
+    day_ = collections.Counter(pool.pick([a, b]) for _ in range(600))  # on this day
+    assert day_[a] > day_[b] > 100
+
+
+def test_life_shows_the_user_as_a_child_as_soon_as_it_is_known_who_they_are(site, monkeypatch):  # noqa: F811
+    ask, app, conn, _ = site
+    row = dict(conn.execute("SELECT * FROM files WHERE name='a.jpg'").fetchone())
+    conn.execute("DELETE FROM files")
+    for i in range(1, 25):
+        row.update(id=i, path=f"{row['root']}\\k{i}.jpg", rel=f"k{i}.jpg", name=f"k{i}.jpg", size=1000 + i, camera="Cam", date_src="exif",
+                   date_taken=f"{1999 if i <= 12 else 2012}-07-{i:02} 10:00:00")
+        conn.execute(f"INSERT INTO files({','.join(row)}) VALUES ({','.join('?' * len(row))})", tuple(row.values()))
+    childhood.set_birth(conn, "1994-03-01")
+    kid, grown = periods.save(conn, "Little kid", "1998-01-01", "2000-12-31"), periods.save(conn, "High school", "2008-06-01", "2013-06-30")
+    ai = store.connect()
+    who = {n: ai.execute("INSERT INTO person(name) VALUES (?)", (n,)).lastrowid for n in ("Sam", "Alex")}
+    for i in range(1, 25):
+        ai.execute("INSERT INTO seen(path,hash) VALUES (?,?)", (f"{row['root']}\\k{i}.jpg", f"h{i}"))
+        ai.execute("INSERT INTO photo(hash,path) VALUES (?,?)", (f"h{i}", f"k{i}.jpg"))
+        ai.execute("INSERT INTO face(hash,emb,person_id) VALUES (?,x'00',?)", (f"h{i}", who["Sam" if 0 < i % 12 < 5 else "Alex"]))
+    ai.commit()
+    monkeypatch.setattr(app, "LOOK_AGAIN", 0)
+
+    def life(pid):
+        p = next(p for p in ask("/api/periods")[1]["periods"] if p["id"] == pid)
+        return p, {p["cover"], *(x["id"] for x in p["pics"] + p["spare"])}
+    assert len(life(kid)[1]) == 10
+    family.set_me(ai, who["Sam"])
+    life(kid)
+    app.odd["thread"].join(10)
+    sam = {1, 2, 3, 4}
+    p, got = life(kid)
+    assert got == sam and p["count"] == 12 and len(life(grown)[1]) == 10
+    w = ask(f"/api/wall?id={kid}&not=1,2,3")[1]
+    assert {w["cover"], *(x["id"] for x in w["pics"])} == sam
+    v = next(x["v"] for x in [{"id": w["cover"], "v": w["v"]}, *w["pics"]] if x["id"] == 1)
+    r = ask("/api/wall_hide", "POST", {"period": kid, "file": 1, "v": v, "shown": [2, 3, 4]})[1]
+    assert len(r["spare"]) == 3 and not {x["id"] for x in r["spare"]} & sam  # only three are left, so others may come in

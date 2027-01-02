@@ -89,12 +89,13 @@ def pool(conn, without=frozenset(), odd=frozenset(), taste=None, faces=None) -> 
     return wall.Pool(conn, REAL, without, odd, taste, faces)
 
 
-def listing(conn, without=frozenset(), odd=frozenset(), pool=None, only=None, avoid=(), keep=None) -> list:
+def listing(conn, without=frozenset(), odd=frozenset(), pool=None, only=None, avoid=(), keep=None, own=None) -> list:
     """All periods, newest first, with photo count and a cover: the photo the user chose ("fixed"), else a different one each
     time, up to six more to show beside it ("pics"), and a few to put in their place ("spare"). `without` are paths that are not shown by chance. They count all the same.
     `odd` are ids of pictures that are no memories (junk.no_memories): neither shown nor counted, but listed in "others".
     "photos": how many of those counted are pictures, not videos. pool: made by pool() with the same without and odd.
-    only: just this period. avoid: ids that were just there. keep: {period: ids} that stay as far as they still can."""
+    only: just this period. avoid: ids that were just there. keep: {period: ids} that stay as far as they still can.
+    own: says of a period whether it is the user's childhood, which should show them and not others, see wall.Pool.choose()."""
     all_ = pool or wall.Pool(conn, REAL, without, odd)
     out = []
     for p in conn.execute("SELECT * FROM periods WHERE ? IS NULL OR id=? ORDER BY first_day DESC, id DESC", (only, only)).fetchall():
@@ -104,7 +105,7 @@ def listing(conn, without=frozenset(), odd=frozenset(), pool=None, only=None, av
         stay = [i for i in (keep or {}).get(p["id"], ()) if i in there and all_.score[i] is not None]
         if fixed:
             stay = [p["cover"], *(i for i in stay if i != p["cover"])]
-        shown = [*stay, *all_.choose(p["name"], p["first_day"], p["last_day"], keep=stay, avoid=avoid)]
+        shown = [*stay, *all_.choose(p["name"], p["first_day"], p["last_day"], keep=stay, avoid=avoid, own=bool(own and own(p)))]
         out.append({"id": p["id"], "name": p["name"], "first_day": p["first_day"], "last_day": p["last_day"],
                     "kind": p["kind"], "count": n, "cover": shown[0] if shown else None, "fixed": fixed, "pics": shown[1:wall.SHOW], "spare": shown[wall.SHOW:],
                     "photos": n - videos, "others": others})

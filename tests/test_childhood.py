@@ -9,7 +9,7 @@ import time
 import pytest
 from PIL import Image
 
-from photovault.ai import childhood, store
+from photovault.ai import childhood, family, store
 from photovault.core import bestshot, config, db, edits, junk, marks, organize, periods, quarantine, scanner
 from photovault.web.search import Encoder, Vectors
 
@@ -555,3 +555,34 @@ def test_life_says_which_periods_are_childhood(site):  # noqa: F811
     assert life() == {"School": (False, 0), "Now": (False, 3)}  # no own camera, no date of birth: nobody can tell
     ask("/api/set_birth", "POST", {"date": "2000-01-01"})
     assert life() == {"School": (True, 0), "Now": (False, 3)}
+
+
+# ---------- Life shows the user as a child
+def test_which_chapters_are_their_childhood():
+    born, today = dt.date(1994, 3, 1), dt.date(2024, 1, 1)
+
+    def own(a, b, kind="chapter", born=born, first=None):
+        return childhood.is_own(born, first, {"first_day": a, "last_day": b, "kind": kind}, today)
+    assert own("1994-03-01", "1999-12-31") and own("2000-09-01", "2006-06-30") and own("2006-09-01", "2009-06-30")
+    assert own("1990-01-01", "1994-12-31") and not own("1985-01-01", "1993-12-31")  # before they were born
+    assert not own("2008-09-01", "2012-06-30") and not own("2009-09-01", "2013-06-30")  # high school
+    assert not own("1994-03-01", None) and own("1994-03-01", None, born=dt.date(2014, 1, 1))  # still going on
+    assert not own("2001-07-01", "2001-07-14", kind="trip")
+    assert own("2001-01-01", "2002-01-01", born=None, first="2006-05-01")  # no date of birth: before their first camera
+    assert not own("2001-01-01", "2007-01-01", born=None, first="2006-05-01") and not own("2001-01-01", None, born=None, first="2006-05-01")
+    assert not own("2001-01-01", "2002-01-01", born=None)
+
+
+def test_the_user_is_told_from_others_with_a_name(lib):
+    conn, ai, add = lib
+    for name, face in (("me", "Sam"), ("brother", "Alex"), ("stranger", "?"), ("view", "")):
+        add(f"x/{name}.jpg", face=face)
+    who = lambda: {os.path.basename(p)[:-4]: f for p, f in childhood.faces(ai).items()}
+    assert who() == {"me": "known", "brother": "known", "stranger": "some", "view": "none"}
+    sam = ai.execute("SELECT id FROM person WHERE name='Sam'").fetchone()[0]
+    h = ai.execute("SELECT hash FROM face WHERE person_id<>? AND person_id IS NOT NULL", (sam,)).fetchone()[0]
+    before = junk.no_memories(conn, childhood.faces(ai))
+    family.set_me(ai, sam)
+    assert who() == {"me": "me", "brother": "known", "stranger": "some", "view": "none"} and junk.no_memories(conn, childhood.faces(ai)) == before
+    ai.execute("INSERT INTO face(hash, emb, person_id) VALUES (?, x'00', ?)", (h, sam))  # both are in it
+    assert who()["brother"] == "me"

@@ -264,8 +264,13 @@ class App:
         grown = childhood.birthday(born, childhood.AGES[-1][2]).isoformat() if born else ""
         # childhood: old prints may belong here. Before the first photo from an own camera, or while they were young.
         early = lambda p: p["first_day"] < grown if born else bool(first and p["last_day"] and p["last_day"] < first)
-        return {"periods": [{**cover(p), "childhood": early(p)} for p in periods.listing(self.conn, pool=pool, keep=keep)],
+        return {"periods": [{**cover(p), "childhood": early(p)} for p in periods.listing(self.conn, pool=pool, keep=keep, own=self._own(first))],
                 "today": [cover(d) for d in periods.on_this_day(self.conn, without=hidden, no_cover=papers, odd=odd, pool=pool)]}
+
+    def _own(self, first):
+        """Says of a period whether its pictures should be of the user themselves. first: from _for_life()."""
+        born = childhood.birth(self.conn)
+        return lambda p: childhood.is_own(born, first, p)
 
     LOOK_AGAIN = 30  # seconds from one thorough look for Life to the next: a job or naming people writes all the time
 
@@ -876,7 +881,8 @@ class App:
 
     def wall(self, q):
         """Other pictures for one period. not: the ids there are now."""
-        got = periods.listing(self.conn, pool=self._for_life()["pool"], only=int(q["id"]), avoid=[int(i) for i in q.get("not", "").split(",") if i])
+        now = self._for_life()
+        got = periods.listing(self.conn, pool=now["pool"], only=int(q["id"]), avoid=[int(i) for i in q.get("not", "").split(",") if i], own=self._own(now["first"]))
         if not got:
             raise LookupError("That period no longer exists")
         return {k: v for k, v in self._covered(got[0]).items() if k in ("cover", "v", "fixed", "pics", "spare")}
@@ -889,7 +895,8 @@ class App:
         if fixed:
             periods.set_cover(self.conn, pid, None)
         p, shown = self.conn.execute("SELECT * FROM periods WHERE id=?", (pid,)).fetchone(), [int(i) for i in b.get("shown") or []]
-        more = self._for_life()["pool"].choose(p["name"], p["first_day"], p["last_day"], n=len(shown) + wall.SPARE, keep=shown) if p else []
+        now = self._for_life()
+        more = now["pool"].choose(p["name"], p["first_day"], p["last_day"], n=len(shown) + wall.SPARE, keep=shown, own=self._own(now["first"])(p)) if p else []
         return {"undo": {"key": key, "fixed": fixed}, "spare": self._with_version(more)}
 
     def wall_show(self, b):

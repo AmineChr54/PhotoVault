@@ -40,6 +40,7 @@ Things the AI cannot verify. Tick only after trying it yourself on a real machin
 
 ## Pictures on Life, faces from the side, faster lighter copies (#70)
 - [ ] Life: the pictures of a period named after a place are from there, and none is blurry, dark or a screen. "Other pictures" brings good ones too.
+- [ ] Life: the chapters of your childhood show you, also on the cover. With only a few photos of you, others fill up, your brothers and friends last. High school and later look as before.
 - [ ] "Don't show here" takes the picture away at once, and Undo brings it back.
 - [ ] Faces from the side: the ring is around the right face, and the right person is usually among the three suggestions.
 - [ ] While lighter copies are made, the PC still feels quick, also when a video plays or a photo is set aside.

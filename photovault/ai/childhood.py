@@ -9,7 +9,7 @@ import threading
 import time
 
 from ..core import db, junk, marks
-from . import store
+from . import family, store
 
 OLD = ("an old printed family photo from an album", "a faded photograph from the 2000s of a small child",
        "a photo of a printed photograph on a table", "a class photo of elementary school children",
@@ -24,6 +24,7 @@ LESS = 0.025  # with "less certain ones too"
 WORDS = "childhood_vecs_v1"  # in the meta table of ai.db: the texts never change, so the model is only needed once
 # Name, from this age on, up to this age.
 AGES = (("Baby", 0, 1), ("1–2", 1, 3), ("3–5", 3, 6), ("6–10, elementary school", 6, 11), ("11–14", 11, 15), ("15–18", 15, 19))
+CHILD = 15  # up to this age a chapter should show the user, and not their brothers and friends
 
 
 # ---------- finding them
@@ -187,6 +188,18 @@ def ages(born, today=None) -> list:
     return out
 
 
+def is_own(born, first, period, today=None) -> bool:
+    """Is this chapter about the time when the user was a child? Most of it has to be (high school may start at 14), and it ends before they were
+    grown up. Without a date of birth it is the time before first, the day of the first photo from a camera of their own
+    (junk.no_memories)."""
+    if period["kind"] != "chapter":
+        return False
+    if not born:
+        return bool(first and period["last_day"] and period["last_day"] < first)
+    a, b = (dt.date.fromisoformat(d) if d else today or dt.date.today() for d in (period["first_day"], period["last_day"]))
+    return born <= b < birthday(born, AGES[-1][2]) and a + (b - a) / 2 < birthday(born, CHILD)
+
+
 def day_for(born, age=None, year=None, today=None) -> dt.date:
     """The middle of an age (a number in AGES) or of a year: the best guess if nothing else is known."""
     today = today or dt.date.today()
@@ -209,8 +222,9 @@ def day_for(born, age=None, year=None, today=None) -> dt.date:
 
 # ---------- what the periods want to know
 def faces(ai) -> dict:
-    """{path: "known" (somebody with a name), "some" or "none"} for every picture that was searched for faces."""
-    return {r["path"]: ("none", "some", "known")[r["n"]] for r in ai.execute(
-        "SELECT s.path, MAX(CASE WHEN f.id IS NULL OR p.kind='nobody' THEN 0 WHEN p.kind='' THEN 2 ELSE 1 END) AS n FROM seen s "
+    """{path: "me" (the user, see family.me(), perhaps with others), "known" (somebody else with a name), "some" or "none"} for every
+    picture that was searched for faces."""
+    return {r["path"]: ("none", "some", "known", "me")[r["n"]] for r in ai.execute(
+        "SELECT s.path, MAX(CASE WHEN f.id IS NULL OR p.kind='nobody' THEN 0 WHEN p.id=? THEN 3 WHEN p.kind='' THEN 2 ELSE 1 END) AS n FROM seen s "
         "JOIN photo o ON o.hash=s.hash AND o.status='ok' LEFT JOIN face f ON f.hash=s.hash AND f.rejected=0 "
-        "LEFT JOIN person p ON p.id=f.person_id GROUP BY s.path")}
+        "LEFT JOIN person p ON p.id=f.person_id GROUP BY s.path", (family.me(ai),))}

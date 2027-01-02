@@ -21,6 +21,10 @@ KEEP = 16  # the best ones of each part of a period, among which chance decides
 NO_CAMERA = .3  # less without camera data: often sent by somebody
 NO_TASTE = (.5, .2)  # the score with and without camera data if the AI knows nothing
 KNOWN = .12  # more with somebody the user has named
+ME = .15  # and so much more on top with the user themselves
+FACES = {"me": 3, "known": 2, "some": 1, "none": 0}  # who is in a picture: the user, somebody else with a name, only faces without one, nobody
+INSTEAD = {3: 0, 1: 1, 0: 2, None: 2, 2: 3}  # in which order they come in their childhood. None: not searched for faces yet
+ENOUGH = 4  # with so many pictures of the user from their childhood, a smaller wall is better than one with others on it
 DULL, DARK = .12, 40  # bestshot's "tile": sharp from here on, and "light" (0-255)
 SQUASHED = .15  # blurry and dark pictures compress well: this share of each camera's pictures gets less
 OTHER_NAMES = {"usa": "united states", "america": "united states", "uk": "united kingdom", "uae": "united arab emirates", "holland": "netherlands"}
@@ -94,14 +98,15 @@ class Pool:
     How good they are takes a while to work out and may be a little old. What is there, when it was, and what the user does not
     want to see is quick: now() brings that up to date.
     real: SQL condition for files with a date. without: paths that are not shown by chance. odd: ids that are no memories
-    (junk.no_memories). taste: {path: 0 to 1}, how much a picture looks like one to remember. faces: {path: "known", "some" or "none"}."""
+    (junk.no_memories). taste: {path: 0 to 1}, how much a picture looks like one to remember. faces: {path: one of FACES}."""
 
     def __init__(self, conn, real, without=frozenset(), odd=frozenset(), taste=None, faces=None):
         self.real, self.without, self.was_odd, self.clock = real, without, odd, {}
+        self.me = "me" in (faces or {}).values()  # does anybody know what the user looks like?
         self.facts, self.id_of = self._facts(conn, taste or {}, faces or {})  # id -> size, modified time, score, good, face, place, path
         self.rows, self.marked, self.short = [], (set(),) * 6, {}  # short: period -> the best ones of each part, see _best()
         self.ids, self.days = [], []  # in the order of time
-        # by id. time: None if it is only a guess. score: None if it should never be shown by chance
+        # by id. time: None if it is only a guess. score: None if it should never be shown by chance. good: 1 if only because of who is in it, else 2
         self.day, self.time, self.score, self.good, self.face, self.place, self.wide = {}, {}, {}, {}, {}, {}, {}
         self.odd, self.videos = set(), set()
         self._update(conn, frozenset(), True)
@@ -191,10 +196,10 @@ class Pool:
             self.odd.add(i)
         if kind == "video":
             self.videos.add(i)
-        _, _, score, good, self.face[i], self.place[i], _ = fact or (0, 0, NO_TASTE[1] if camera else 0, False, None, None, "")  # a new one: only if there is nothing else
+        _, _, score, good, self.face[i], self.place[i], _ = fact or (0, 0, NO_TASTE[1] if camera else 0, 0, None, None, "")  # a new one: only if there is nothing else
         never = kind == "video" or i in self.odd or i in dropped or path in self.without or i in theirs  # by chance
         self.day[i], self.time[i], self.wide[i] = day, None if i in rough else self._clock(day), bool(wide)
-        self.score[i], self.good[i] = None if never else score, good and not never
+        self.score[i], self.good[i] = None if never else score, 0 if never else good
 
     @staticmethod
     def _same(conn, was, now, key) -> bool:
@@ -230,9 +235,9 @@ class Pool:
         self._near(where, [None if r[0] in rough or not r[3] else self._clock(r[4]) for r in rows], [r[4][:10] for r in rows])
         out = {}
         for (i, path, _, camera, _, size, mtime, width, height, key), place in zip(rows, where):
-            face, s = {"known": 2, "some": 1, "none": 0}.get(faces.get(path)), taste.get(path)
+            face, s = FACES.get(faces.get(path)), taste.get(path)
             less = NO_CAMERA if s is not None and not camera else 0
-            s = (NO_TASTE[not camera] if s is None else s) + KNOWN * (face == 2)
+            s = (NO_TASTE[not camera] if s is None else s) + KNOWN * (face in (2, 3))
             tile, light = sharp.get(key, (None, None))
             if tile is not None and tile < DULL:
                 s -= .3 if tile >= .05 else 1
@@ -240,7 +245,8 @@ class Pool:
                 s -= .3
             if camera in least and width and height and (d := full.get(key, size) / (width * height)) < least[camera]:
                 s -= .3 * (1 - d / least[camera])
-            out[i] = size, mtime, s - less, s >= GOOD, face, place, path
+            good = (s >= GOOD) + (s - KNOWN * (face in (2, 3)) >= GOOD)
+            out[i] = size, mtime, s - less + ME * (face == 3), good, face, place, path
         return out, {r[1]: r[0] for r in rows}
 
     @staticmethod
@@ -270,18 +276,24 @@ class Pool:
         return every.stop - every.start - len(others), videos.stop - videos.start, others
 
     # ----- choosing
-    def _tiers(self, name, part) -> list:
-        """[(kind, pictures)] of this time. Each group is only used if those before it don't fill the wall, and the kinds,
-        (from somewhere else, not a good one), are not mixed: the worse ones are for when there is nothing better."""
+    def _tiers(self, name, part, own=False) -> list:
+        """[(kind, pictures, all with the user)] of this time. Each group is only used if those before it don't fill the wall, and the kinds,
+        (from somewhere else, not a good one), are not mixed: the worse ones are for when there is nothing better.
+        own: first all with the user, good or not, and the others in the order of INSTEAD. The last value is False without it."""
         about, tiers = places_in(name, self.known), {}
         for i in part:
             if self.score[i] is not None:
                 p = self.place[i]
                 there = 0 if not about else 2 if not p else about.get(p, 3)  # there, near there, nobody knows, somewhere else
-                tiers.setdefault((there == 3, not self.good[i], there), []).append(i)
-        return [(k[:2], tiers[k]) for k in sorted(tiers)]
+                who = INSTEAD[self.face[i]] if own else 1
+                tiers.setdefault((who > 0, there == 3, self._poor(i, own), who, there), []).append(i)
+        return [(k[1:3], tiers[k], not k[0]) for k in sorted(tiers)]
 
-    def _best(self, part):
+    def _poor(self, i, own) -> bool:
+        """own: a name doesn't make a picture a good one there, or the brothers would come before everybody without a name."""
+        return self.good[i] < 1 + own
+
+    def _best(self, part, own=False):
         """{(part of the time, with people): [the best ones]}, few from the same moment. part is in the order of time."""
         first, last, groups = self._when(part[0]), self._when(part[-1]), {}
         for i in part:
@@ -290,7 +302,8 @@ class Pool:
         for k, those in groups.items():
             taken, best = {}, []
             for i in heapq.nlargest(KEEP * 40, those, key=self.score.__getitem__):
-                moment = i if self.time[i] is None else self.time[i] // MOMENT
+                t = self._time(i, own)
+                moment = i if t is None else t // MOMENT
                 taken[moment] = taken.get(moment, 0) + 1
                 if taken[moment] <= 2:
                     best.append(i)
@@ -299,44 +312,51 @@ class Pool:
             out[k] = best
         return out
 
+    def _time(self, i, own):
+        """None if nobody knows. own: also if only the day is known, as in the name of a scanned print: a whole birthday is no moment."""
+        return None if own and self.day[i].endswith(" 00:00:00") else self.time[i]
+
     def _when(self, i):
         """Also for those whose time is only a guess: good enough to spread them."""
         return self._clock(self.day[i])
 
-    def choose(self, name, first, last, n=SHOW + SPARE, keep=(), avoid=()) -> list:
-        """Up to n ids for a period, the cover first. keep: ids that are shown already, avoid: rather not these."""
-        key = name, first, last
+    def choose(self, name, first, last, n=SHOW + SPARE, keep=(), avoid=(), own=False) -> list:
+        """Up to n ids for a period, the cover first. keep: ids that are shown already, avoid: rather not these.
+        own: the childhood of the user, so with them in it. Others only come in if there are fewer than ENOUGH of those."""
+        own = own and self.me
+        key = name, first, last, own
         if key not in self.short:
-            tiers = self._tiers(name, self.between(first, last))
-            self.short[key] = [(kind, self._best(those)) for kind, those in tiers], {i: kind for kind, those in tiers for i in those}
+            tiers = self._tiers(name, self.between(first, last), own)
+            self.short[key] = [(kind, self._best(those, own), me) for kind, those, me in tiers], {i: kind for kind, those, _ in tiers for i in those}
         tiers, kinds = self.short[key]
         here = lambda i: i in self.day and first <= self.day[i] < _end(last)
         got = [i for i in keep if here(i)]
         keep, avoid = len(got), set(avoid)
-        for kind, best in tiers:
-            if got and kind > min((kinds[i] for i in got if i in kinds), default=kind):
+        for kind, best, me in tiers:
+            if got and not me and (kind > min((kinds[i] for i in got if i in kinds), default=kind) or own and sum(self.face[i] == 3 for i in got) >= ENOUGH):
                 break
-            best = {k: [i for i in b if here(i) and self.score[i] is not None and self.good[i] != kind[1]] for k, b in best.items()}  # some may be gone since
-            self._fill(got, best, n, avoid)
-            self._fill(got, best, n, ())
+            best = {k: [i for i in b if here(i) and self.score[i] is not None and self._poor(i, own) == kind[1]] for k, b in best.items()}  # some may be gone since
+            self._fill(got, best, n, avoid, own)
+            self._fill(got, best, n, (), own)
         new = got[keep:]
         if not new and not keep and any(here(i) and self.score[i] is not None for i in kinds):  # all of the best ones are gone since
             del self.short[key]
-            return self.choose(name, first, last, n)
+            return self.choose(name, first, last, n, own=own)
         if not keep and new:  # the large one: wide, and rather a good one
-            lead = self._one(new[:SHOW], lambda i: 2.5 if self.wide[i] else 1)
+            who = [INSTEAD[self.face[i]] if own else 0 for i in new[:SHOW]]
+            lead = self._one([i for i, w in zip(new, who) if w == min(who)], lambda i: 2.5 if self.wide[i] else 1)
             new.remove(lead)
             new.insert(0, lead)
         return new
 
-    def _fill(self, got, best, n, avoid):
+    def _fill(self, got, best, n, avoid, own=False):
         """Adds to got, first one from each part of the time, then from anywhere."""
         if len(got) >= n:
             return
         turns = sorted({k[0] for k in best}, key=lambda _: random.random())
         left = {k: [i for i in b if i not in avoid] for k, b in best.items()}
         for j in got:
-            left = self._others(left, j)
+            left = self._others(left, j, own)
         for turn in (*turns, *[None] * n):
             if len(got) >= n:
                 return
@@ -352,13 +372,13 @@ class Pool:
                         w *= .25
                     return w * (.6 if self.place[i] in towns else 1)
                 got.append(self._one(those, fits))
-                left = self._others(left, got[-1])
+                left = self._others(left, got[-1], own)
             elif turn is None:
                 return
 
-    def _others(self, left, j) -> dict:
+    def _others(self, left, j, own=False) -> dict:
         """Without j and what was taken in the same moment."""
-        t, time = self.time[j], self.time
+        t, time = self._time(j, own), {i: self._time(i, own) for b in left.values() for i in b} if own else self.time
         if t is None:
             return {k: [i for i in b if i != j] for k, b in left.items()}
         a, z = t - MOMENT, t + MOMENT
