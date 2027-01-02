@@ -109,6 +109,7 @@ class Pool:
         # by id. time: None if it is only a guess. score: None if it should never be shown by chance. good: 1 if only because of who is in it, else 2
         self.day, self.time, self.score, self.good, self.face, self.place, self.wide = {}, {}, {}, {}, {}, {}, {}
         self.odd, self.videos = set(), set()
+        self.odd_days, self.video_days = [], []
         self._update(conn, frozenset(), True)
 
     def now(self, conn, hidden=frozenset(), files=True) -> "Pool":

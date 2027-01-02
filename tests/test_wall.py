@@ -685,3 +685,13 @@ def test_life_shows_the_user_as_a_child_as_soon_as_it_is_known_who_they_are(site
     v = next(x["v"] for x in [{"id": w["cover"], "v": w["v"]}, *w["pics"]] if x["id"] == 1)
     r = ask("/api/wall_hide", "POST", {"period": kid, "file": 1, "v": v, "shown": [2, 3, 4]})[1]
     assert len(r["spare"]) == 3 and not {x["id"] for x in r["spare"]} & sam  # only three are left, so others may come in
+
+
+def test_a_chapter_before_there_is_any_photo_with_a_date(lib):
+    conn, add = lib
+    periods.save(conn, "Kid", "1998-01-01", "2000-12-31")
+    shown = lambda p: [(x["name"], x["count"], x["pics"]) for x in periods.listing(conn, pool=p)]  # noqa: E731
+    pool = periods.pool(conn)
+    assert shown(pool) == shown(pool.now(conn)) == [("Kid", 0, [])] and periods.on_this_day(conn, pool=pool) == []
+    add("1999-05-05 10:00:00")
+    assert [p["count"] for p in periods.listing(conn, pool=pool.now(conn))] == [1]
